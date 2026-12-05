@@ -47,6 +47,7 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [selectedMatch, setSelectedMatch] = useState<MatchAnalysis | null>(null);
+  const [autoSyncedOnce, setAutoSyncedOnce] = useState(false);
 
   const loadMatches = async () => {
     setLoading(true);
@@ -61,6 +62,17 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
       );
       setMatches(data.matches);
       setSyncStatus(data.sync_status);
+
+      // Se la chiave The Odds API è attiva ma in lista ci sono ancora solo partite Demo, sincronizza automaticamente
+      if (
+        !autoSyncedOnce &&
+        data.sync_status?.odds_api_configured &&
+        data.matches.length > 0 &&
+        data.matches.every((m) => m.is_demo)
+      ) {
+        setAutoSyncedOnce(true);
+        handleSync();
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -76,13 +88,33 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
     setSyncing(true);
     setSyncMsg(null);
     try {
-      const res = await apiFetch<any>('/api/matches/sync', { method: 'POST' });
+      const res = await apiFetch<any>('/api/matches/sync?force=true', { method: 'POST' });
       setSyncStatus(res.sync_status);
-      setSyncMsg(
-        res.odds?.message ||
-          `Aggiornamento completato (${res.new_value_bet_alerts} nuovi alert value bet).`
+      const updated = res.odds?.matches_updated ?? 0;
+      const errList: string[] = res.odds?.errors || [];
+      if (res.odds?.message) {
+        setSyncMsg(res.odds.message);
+      } else if (updated > 0) {
+        setSyncMsg(
+          `Scaricate ${updated} partite reali da The Odds API` +
+            (res.stats?.teams_updated ? ` • ${res.stats.teams_updated} squadre aggiornate` : '') +
+            (errList.length ? ` (avvisi: ${errList.slice(0, 2).join('; ')})` : '.')
+        );
+      } else if (errList.length) {
+        setSyncMsg(`Nessuna partita reale scaricata: ${errList.join('; ')}`);
+      } else {
+        setSyncMsg('Sincronizzazione completata, nessuna partita trovata nei campionati monitorati.');
+      }
+      const params = new URLSearchParams({
+        league,
+        only_value_bets: String(onlyValue),
+        min_edge_pct: String(minEdge),
+      });
+      const fresh = await apiFetch<{ matches: MatchAnalysis[]; sync_status: SyncStatus }>(
+        `/api/matches?${params.toString()}`
       );
-      await loadMatches();
+      setMatches(fresh.matches);
+      setSyncStatus(fresh.sync_status);
     } catch (err: any) {
       setSyncMsg(err.message);
     } finally {
@@ -111,7 +143,7 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
             <h2 className="text-lg font-bold text-white">Partite, Quote & Modello Poisson</h2>
             {syncStatus?.is_demo_mode ? (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                Modalità Demo (aggiungi chiavi API in .env per dati live)
+                Modalità Demo (inserisci The Odds API Key in Impostazioni &amp; API Key)
               </span>
             ) : (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">

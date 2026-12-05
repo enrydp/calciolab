@@ -225,6 +225,13 @@ async def sync_odds_from_the_odds_api(db: Session, force: bool = False) -> dict[
                                 snapshots_added += 1
             db.commit()
 
+    # Rimuovi le partite demo una volta scaricate partite reali
+    if matches_updated > 0:
+        demo_matches = db.query(Match).filter(Match.is_demo.is_(True)).all()
+        for dm in demo_matches:
+            db.delete(dm)
+        db.commit()
+
     summary = {
         "source": "the_odds_api",
         "status": "synced",

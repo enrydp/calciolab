@@ -217,13 +217,25 @@ export const GroupView: React.FC<Props> = ({
       setKeyChecks(res.results || {});
       const configured = Object.values(res.results || {}).filter((r) => r.status !== 'missing');
       const okCount = configured.filter((r) => r.ok).length;
+      let syncNote = '';
+      if (res.results?.the_odds_api?.ok) {
+        try {
+          const syncRes = await apiFetch<any>('/api/matches/sync?force=true', { method: 'POST' });
+          const upd = syncRes?.odds?.matches_updated ?? 0;
+          if (upd > 0) {
+            syncNote = ` • Scaricate ${upd} partite reali (partite Demo sostituite).`;
+          }
+        } catch {
+          // ignora eventuali errori di sync secondari
+        }
+      }
       if (!configured.length) {
         setApiKeysMsg('Nessuna chiave API inserita da verificare.');
       } else if (okCount === configured.length) {
-        setApiKeysMsg(`Verifica completata: tutte le ${okCount} chiavi configurate sono valide e funzionanti!`);
+        setApiKeysMsg(`Verifica completata: tutte le ${okCount} chiavi configurate sono valide e funzionanti!${syncNote}`);
       } else {
         setApiKeysMsg(
-          `Verifica completata: ${okCount}/${configured.length} chiavi valide. Controlla i dettagli accanto a ciascuna chiave.`
+          `Verifica completata: ${okCount}/${configured.length} chiavi valide. Controlla i dettagli accanto a ciascuna chiave.${syncNote}`
         );
       }
     } catch (err: any) {
