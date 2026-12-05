@@ -113,10 +113,10 @@ class AiChatRequest(BaseModel):
 class AiRecommendationsRequest(BaseModel):
     risk_profile: str = Field(default="BILANCIATO")  # PRUDENTE, BILANCIATO, AGGRESSIVO
     bet_mode: str = Field(default="SINGOLE")  # SINGOLE, MULTIPLA
-    max_picks: int = Field(default=3, ge=1, le=6)
+    max_picks: int = Field(default=3, ge=1, le=10)
     bankroll: float = Field(default=100.0, gt=0.0, le=1000000.0)
     league_name: str | None = Field(default=None, max_length=80)
-    match_ids: list[int] | None = Field(default=None, max_length=6)
+    match_ids: list[int] | None = Field(default=None, max_length=10)
 
 
 class AiSlipParseTextRequest(BaseModel):

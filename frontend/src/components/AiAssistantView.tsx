@@ -141,7 +141,7 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
   const toggleMatchSelection = (id: number) => {
     setSelectedMatchIds((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id);
-      if (prev.length >= 6) return prev;
+      if (prev.length >= 10) return prev;
       return [...prev, id];
     });
   };
@@ -407,15 +407,15 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               {/* Numero selezioni */}
               <div>
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
-                  3. Numero giocate
+                  3. Numero giocate (1–10)
                 </label>
-                <div className="grid grid-cols-4 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
-                  {[2, 3, 4, 5].map((n) => (
+                <div className="grid grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
                     <button
                       key={n}
                       type="button"
                       onClick={() => setMaxPicks(n)}
-                      className={`py-1.5 rounded-lg text-xs font-bold font-mono-num transition ${
+                      className={`py-1 rounded-lg text-xs font-bold font-mono-num transition ${
                         maxPicks === n
                           ? 'bg-emerald-600 text-white'
                           : 'text-slate-400 hover:text-slate-200'
@@ -467,13 +467,13 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    6. Scegli squadre / partite specifiche (opzionale, max 6)
+                    6. Scegli squadre / partite specifiche (opzionale, max 10)
                   </label>
                   <div className="flex items-center gap-2 text-[11px]">
                     {selectedMatchIds.length > 0 ? (
                       <>
                         <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
-                          {selectedMatchIds.length}/6 selezionate
+                          {selectedMatchIds.length}/10 selezionate
                         </span>
                         <button
                           type="button"
@@ -511,7 +511,7 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
                   ) : (
                     filteredPickerMatches.map((m) => {
                       const isSel = selectedMatchIds.includes(m.id);
-                      const disabledPick = !isSel && selectedMatchIds.length >= 6;
+                      const disabledPick = !isSel && selectedMatchIds.length >= 10;
                       return (
                         <button
                           key={m.id}

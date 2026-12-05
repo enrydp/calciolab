@@ -92,7 +92,7 @@ async def _call_llm(
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1500},
         }
         async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(url, params={"key": settings.GEMINI_API_KEY}, json=payload)
@@ -114,7 +114,7 @@ async def _call_llm(
         payload = {
             "model": settings.OPENAI_MODEL,
             "temperature": 0.2,
-            "max_tokens": 700,
+            "max_tokens": 1500,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -431,7 +431,7 @@ async def generate_bet_recommendations(
     if mode not in ("SINGOLE", "MULTIPLA"):
         mode = "SINGOLE"
 
-    explicit_ids = [int(mid) for mid in (match_ids or [])][:6]
+    explicit_ids = [int(mid) for mid in (match_ids or [])][:10]
     effective_max = len(explicit_ids) if explicit_ids else max_picks
 
     analyzed, news_map, available_leagues = _collect_upcoming_analyses(

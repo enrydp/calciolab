@@ -881,7 +881,7 @@ async function callLlmFromBrowser(
       body: JSON.stringify({
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts }],
-        generationConfig: { temperature: 0.25, maxOutputTokens: 800 },
+        generationConfig: { temperature: 0.25, maxOutputTokens: 1500 },
       }),
     });
     if (!resp.ok) {
@@ -909,7 +909,7 @@ async function callLlmFromBrowser(
       body: JSON.stringify({
         model,
         temperature: 0.25,
-        max_tokens: 800,
+        max_tokens: 1500,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userContent },
@@ -2025,11 +2025,11 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     const mode = (String(body.bet_mode || '').toUpperCase() === 'MULTIPLA'
       ? 'MULTIPLA'
       : 'SINGOLE') as 'SINGOLE' | 'MULTIPLA';
-    const maxPicks = Math.max(1, Math.min(6, Number(body.max_picks || 3)));
+    const maxPicks = Math.max(1, Math.min(10, Number(body.max_picks || 3)));
     const bankroll = Math.max(5, Number(body.bankroll || 100));
     const leagueFilter = body.league_name ? String(body.league_name).trim() : null;
     const explicitIds: number[] = Array.isArray(body.match_ids)
-      ? body.match_ids.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n)).slice(0, 6)
+      ? body.match_ids.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n)).slice(0, 10)
       : [];
     const effectiveMax = explicitIds.length > 0 ? explicitIds.length : maxPicks;
 
