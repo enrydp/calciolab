@@ -1,0 +1,2269 @@
+import {
+  AiNewsSummary,
+  AiQuotaStatus,
+  AiRecommendationsResponse,
+  AiRecommendedPick,
+  Bet,
+  BoardItem,
+  BreakdownRow,
+  GroupSettings,
+  InviteCode,
+  LeaderboardEntry,
+  MatchAnalysis,
+  NotificationItem,
+  OddsMovement,
+  SyncStatus,
+  User,
+  UserStats,
+} from '../types';
+import {
+  computeExpectedGoals,
+  computeMarketConsensus,
+  createSeededRng,
+  evaluateValueBets,
+  HistoricalMatchRow,
+  poissonMatchProbabilities,
+  runPoissonBacktest,
+  TeamStatRow,
+} from './poisson';
+
+const STORAGE_KEY = 'calciolab_browser_db_v1';
+const ALLOWED_EMOJIS = ['🔥', '👏', '👀', '💪', '🎯', '⚽'];
+const AVATAR_COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4', '#ef4444'];
+const BOOKMAKERS_ADM = ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica'];
+
+const LEAGUES = [
+  { code: 'SA', name: 'Serie A', odds_sport: 'soccer_italy_serie_a', fd_code: 'SA', apif_id: 135 },
+  { code: 'PL', name: 'Premier League', odds_sport: 'soccer_epl', fd_code: 'PL', apif_id: 39 },
+  { code: 'PD', name: 'La Liga', odds_sport: 'soccer_spain_la_liga', fd_code: 'PD', apif_id: 140 },
+  { code: 'BL1', name: 'Bundesliga', odds_sport: 'soccer_germany_bundesliga', fd_code: 'BL1', apif_id: 78 },
+  { code: 'CL', name: 'Champions League', odds_sport: 'soccer_uefa_champs_league', fd_code: 'CL', apif_id: 2 },
+];
+
+const SERIE_A_TEAMS: [string, number, number, number, number, number, string][] = [
+  ['Inter', 2.25, 0.72, 1.85, 0.85, 34, 'WWWDW'],
+  ['Napoli', 2.0, 0.75, 1.65, 0.88, 32, 'WWDWW'],
+  ['Atalanta', 2.3, 0.95, 1.9, 1.02, 31, 'WWWLW'],
+  ['Juventus', 1.72, 0.68, 1.4, 0.78, 28, 'DWWDD'],
+  ['Milan', 1.95, 0.96, 1.55, 1.08, 26, 'WLWDW'],
+  ['Lazio', 1.88, 0.92, 1.48, 1.05, 27, 'WWLWW'],
+  ['Fiorentina', 1.8, 0.86, 1.42, 0.98, 26, 'WWDWL'],
+  ['Bologna', 1.52, 0.94, 1.25, 1.05, 22, 'DWLDW'],
+  ['Roma', 1.6, 0.98, 1.2, 1.12, 20, 'LDWWL'],
+  ['Torino', 1.28, 1.02, 1.05, 1.18, 18, 'LLDWL'],
+  ['Udinese', 1.32, 1.1, 1.08, 1.22, 19, 'WLLDW'],
+  ['Genoa', 1.15, 1.15, 0.95, 1.32, 15, 'DLWDL'],
+  ['Como', 1.35, 1.26, 1.1, 1.38, 14, 'LDLLW'],
+  ['Cagliari', 1.2, 1.28, 0.92, 1.4, 13, 'DLLWL'],
+];
+
+const PREMIER_TEAMS: [string, number, number, number, number, number, string][] = [
+  ['Liverpool', 2.35, 0.76, 1.95, 0.88, 35, 'WWWWD'],
+  ['Arsenal', 2.15, 0.78, 1.75, 0.9, 31, 'WWDWW'],
+  ['Chelsea', 2.05, 0.98, 1.78, 1.08, 29, 'WDWWW'],
+  ['Manchester City', 2.2, 0.92, 1.8, 1.05, 28, 'LLWDW'],
+  ['Aston Villa', 1.78, 1.02, 1.42, 1.18, 24, 'DWLLW'],
+  ['Tottenham', 2.05, 1.15, 1.62, 1.25, 23, 'WLWLW'],
+  ['Newcastle', 1.7, 0.96, 1.35, 1.12, 23, 'WDLWD'],
+  ['Brighton', 1.65, 1.12, 1.4, 1.22, 22, 'DWWLD'],
+  ['Manchester United', 1.52, 1.08, 1.2, 1.2, 21, 'WDLWW'],
+  ['Fulham', 1.48, 1.06, 1.22, 1.18, 20, 'LDWWD'],
+];
+
+const LALIGA_TEAMS: [string, number, number, number, number, number, string][] = [
+  ['Real Madrid', 2.28, 0.78, 1.82, 0.92, 33, 'WWLWW'],
+  ['Barcelona', 2.42, 0.88, 2.05, 1.0, 34, 'WWWDL'],
+  ['Atletico Madrid', 1.82, 0.7, 1.45, 0.82, 30, 'WWWWW'],
+  ['Athletic Club', 1.68, 0.88, 1.3, 1.02, 25, 'WDDWW'],
+  ['Villarreal', 1.85, 1.15, 1.52, 1.22, 24, 'WDWLW'],
+  ['Real Sociedad', 1.45, 0.85, 1.15, 0.96, 22, 'WWLDW'],
+];
+
+const BUNDESLIGA_TEAMS: [string, number, number, number, number, number, string][] = [
+  ['Bayern Monaco', 2.55, 0.82, 2.1, 0.95, 33, 'WWWWD'],
+  ['Bayer Leverkusen', 2.18, 0.92, 1.82, 1.04, 28, 'WDWWW'],
+  ['Eintracht Francoforte', 2.08, 1.05, 1.72, 1.18, 27, 'WWWWL'],
+  ['Borussia Dortmund', 2.15, 1.02, 1.45, 1.32, 24, 'WLWDW'],
+  ['RB Lipsia', 1.8, 0.88, 1.48, 1.05, 25, 'LDWLW'],
+  ['Stoccarda', 1.92, 1.15, 1.55, 1.26, 22, 'WDLWW'],
+];
+
+interface StoredUser extends User {
+  password_hash: string;
+}
+
+interface StoredMatch {
+  id: number;
+  external_id: string;
+  league_code: string;
+  league_name: string;
+  home_team: string;
+  away_team: string;
+  commence_time: string;
+  status: string;
+  home_score: number | null;
+  away_score: number | null;
+  is_demo: boolean;
+}
+
+interface StoredSnapshot {
+  match_id: number;
+  bookmaker: string;
+  market: string;
+  selection: string;
+  odds: number;
+  captured_at: string;
+}
+
+interface StoredComment {
+  id: number;
+  bet_id: number;
+  user_id: number;
+  content: string;
+  created_at: string;
+}
+
+interface StoredReaction {
+  bet_id: number;
+  user_id: number;
+  emoji: string;
+}
+
+interface StoredSettings {
+  group_name: string;
+  value_bet_min_edge_pct: number;
+  telegram_enabled: boolean;
+  telegram_bot_token: string;
+  telegram_chat_id: string;
+  notify_value_bets: boolean;
+  gemini_api_key: string;
+  gemini_model: string;
+  openai_api_key: string;
+  openai_model: string;
+  the_odds_api_key: string;
+  football_data_api_key: string;
+  api_football_key: string;
+  ai_daily_limit: number;
+}
+
+interface StoredNews {
+  match_id: number;
+  summary: string;
+  sources: { title: string; source: string; published_at: string; url: string }[];
+  provider: string;
+  created_at: string;
+  expires_at: string;
+}
+
+interface BrowserDb {
+  nextId: number;
+  users: StoredUser[];
+  invites: InviteCode[];
+  teamStats: TeamStatRow[];
+  matches: StoredMatch[];
+  snapshots: StoredSnapshot[];
+  bets: Bet[];
+  comments: StoredComment[];
+  reactions: StoredReaction[];
+  notifications: NotificationItem[];
+  settings: StoredSettings;
+  aiUsageDates: string[];
+  newsCache: Record<number, StoredNews>;
+  syncMeta: {
+    odds_last_sync: string | null;
+    odds_next_sync: string | null;
+    odds_requests_remaining: number | null;
+    odds_requests_used: number | null;
+    stats_last_sync: string | null;
+  };
+}
+
+class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function round(v: number, digits = 2): number {
+  const f = Math.pow(10, digits);
+  return Math.round((v + Number.EPSILON) * f) / f;
+}
+
+function maskSecret(value: string): string {
+  const clean = (value || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 8) return '••••' + clean.slice(-2);
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+async function hashPassword(pwd: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const data = new TextEncoder().encode(`calciolab_salt_v1:${pwd}`);
+    const hashBuf = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return btoa(`cl:${pwd}`);
+}
+
+function buildInitialTeamStats(): TeamStatRow[] {
+  const out: TeamStatRow[] = [];
+  const packs: [string, typeof SERIE_A_TEAMS][] = [
+    ['SA', SERIE_A_TEAMS],
+    ['PL', PREMIER_TEAMS],
+    ['PD', LALIGA_TEAMS],
+    ['BL1', BUNDESLIGA_TEAMS],
+  ];
+  for (const [lgCode, teams] of packs) {
+    for (const [name, ah, dh, aa, da, points, form] of teams) {
+      const ph = 8;
+      const pa = 8;
+      out.push({
+        league_code: lgCode,
+        team_name: name,
+        played_home: ph,
+        played_away: pa,
+        goals_for_home: Math.max(4, Math.round(ah * ph)),
+        goals_against_home: Math.max(3, Math.round(dh * ph)),
+        goals_for_away: Math.max(3, Math.round(aa * pa)),
+        goals_against_away: Math.max(4, Math.round(da * pa)),
+        points,
+        form,
+      });
+    }
+  }
+  return out;
+}
+
+function seedDemoMatches(teamStats: TeamStatRow[], startId: number): {
+  matches: StoredMatch[];
+  snapshots: StoredSnapshot[];
+  nextId: number;
+} {
+  const now = Date.now();
+  const rng = createSeededRng(20261205);
+  const fixtures: [string, string, string, string, number, Record<string, number>][] = [
+    ['SA', 'Serie A', 'Inter', 'Milan', 6, { '1': -0.14, 'Over 2.5': -0.09 }],
+    ['SA', 'Serie A', 'Napoli', 'Atalanta', 10, { 'Over 2.5': -0.12, Gol: -0.08 }],
+    ['SA', 'Serie A', 'Juventus', 'Lazio', 26, { '1': 0.1, 'Under 2.5': -0.07 }],
+    ['SA', 'Serie A', 'Fiorentina', 'Bologna', 30, { '1': -0.11, Gol: -0.06 }],
+    ['SA', 'Serie A', 'Roma', 'Torino', 34, { '1': -0.08, X: 0.12 }],
+    ['SA', 'Serie A', 'Udinese', 'Cagliari', 50, { '1': -0.1 }],
+    ['PL', 'Premier League', 'Liverpool', 'Chelsea', 8, { '1': -0.09, 'Over 2.5': -0.11 }],
+    ['PL', 'Premier League', 'Arsenal', 'Newcastle', 28, { '1': -0.07, NoGol: -0.08 }],
+    ['PL', 'Premier League', 'Tottenham', 'Aston Villa', 32, { 'Over 2.5': -0.13, Gol: -0.09 }],
+    ['PD', 'La Liga', 'Real Madrid', 'Atletico Madrid', 12, { X: -0.1, 'Under 2.5': -0.08 }],
+    ['PD', 'La Liga', 'Barcelona', 'Villarreal', 36, { 'Over 2.5': -0.1, '1': -0.06 }],
+    ['BL1', 'Bundesliga', 'Bayern Monaco', 'Bayer Leverkusen', 29, { Gol: -0.09, 'Over 2.5': -0.12 }],
+  ];
+
+  const statsMap = new Map<string, TeamStatRow>();
+  for (const ts of teamStats) statsMap.set(`${ts.league_code}::${ts.team_name}`, ts);
+
+  const matches: StoredMatch[] = [];
+  const snapshots: StoredSnapshot[] = [];
+  let nid = startId;
+
+  fixtures.forEach(([lgCode, lgName, home, away, hoursAhead, drifts], i) => {
+    const idx = i + 1;
+    const matchId = nid++;
+    const kickoff = new Date(now + hoursAhead * 3600_000);
+    kickoff.setMinutes(0, 0, 0);
+
+    matches.push({
+      id: matchId,
+      external_id: `demo_${lgCode.toLowerCase()}_${String(idx).padStart(3, '0')}`,
+      league_code: lgCode,
+      league_name: lgName,
+      home_team: home,
+      away_team: away,
+      commence_time: kickoff.toISOString(),
+      status: 'SCHEDULED',
+      home_score: null,
+      away_score: null,
+      is_demo: true,
+    });
+
+    const [lamH, lamA] = computeExpectedGoals(
+      statsMap.get(`${lgCode}::${home}`),
+      statsMap.get(`${lgCode}::${away}`)
+    );
+    const pois = poissonMatchProbabilities(lamH, lamA);
+    const boostIndices = [1, 2, 4, 7, 9, 12];
+    const boostSels = ['1', 'Over 2.5', '1', 'Over 2.5', 'Gol', 'Gol'];
+    const bi = boostIndices.indexOf(idx);
+    const valueBoostSel = bi >= 0 ? boostSels[bi] : null;
+
+    const times = [
+      new Date(now - 24 * 3600_000).toISOString(),
+      new Date(now - 6 * 3600_000).toISOString(),
+      new Date(now - 5 * 60_000).toISOString(),
+    ];
+
+    BOOKMAKERS_ADM.forEach((bm, bmIdx) => {
+      const bmMargin = 1.045 + bmIdx * 0.005;
+      for (const [mktCode, sels] of Object.entries(pois.markets)) {
+        for (const [sel, info] of Object.entries(sels)) {
+          const baseFair = info.fair_odds;
+          const bmVar = -0.04 + rng() * 0.09;
+          let boost = 0;
+          if (valueBoostSel === sel && (bmIdx === 0 || bmIdx === 2)) {
+            boost = 0.1 + rng() * 0.06;
+          } else if (valueBoostSel === sel) {
+            boost = 0.05 + rng() * 0.04;
+          }
+          const driftTotal = drifts[sel] ?? (-0.04 + rng() * 0.08);
+          const currentOdd = Math.max(1.12, round((baseFair / bmMargin) * (1 + bmVar + boost), 2));
+          const openOdd = Math.max(1.12, round(currentOdd * (1 - driftTotal), 2));
+          const midOdd = Math.max(1.12, round((openOdd + currentOdd) / 2, 2));
+          const vals = [openOdd, midOdd, currentOdd];
+          times.forEach((ts, ti) => {
+            snapshots.push({
+              match_id: matchId,
+              bookmaker: bm,
+              market: mktCode,
+              selection: sel,
+              odds: vals[ti],
+              captured_at: ts,
+            });
+          });
+        }
+      }
+    });
+  });
+
+  return { matches, snapshots, nextId: nid };
+}
+
+let cachedHistorical: HistoricalMatchRow[] | null = null;
+
+function getHistoricalMatches(): HistoricalMatchRow[] {
+  if (cachedHistorical) return cachedHistorical;
+  const rng = createSeededRng(424242);
+  const poissonSample = (lam: number) => {
+    const L = Math.exp(-lam);
+    let k = 0;
+    let p = 1;
+    while (p > L) {
+      k += 1;
+      p *= rng();
+    }
+    return Math.min(6, k - 1);
+  };
+
+  const leagues: [string, string, typeof SERIE_A_TEAMS][] = [
+    ['SA', 'Serie A', SERIE_A_TEAMS.slice(0, 12)],
+    ['PL', 'Premier League', PREMIER_TEAMS.slice(0, 10)],
+  ];
+  const seasons: [string, number][] = [
+    ['2024/25', Date.UTC(2024, 7, 20, 18, 0)],
+    ['2025/26', Date.UTC(2025, 7, 20, 18, 0)],
+  ];
+
+  const rows: HistoricalMatchRow[] = [];
+  for (const [seasonLabel, startMs] of seasons) {
+    for (const [lgCode, lgName, teams] of leagues) {
+      const strengths = new Map<string, [number, number, number, number]>();
+      for (const [name, ah, dh, aa, da] of teams) {
+        strengths.set(name, [
+          ah * (0.92 + rng() * 0.16),
+          dh * (0.92 + rng() * 0.16),
+          aa * (0.92 + rng() * 0.16),
+          da * (0.92 + rng() * 0.16),
+        ]);
+      }
+      const names = teams.map((t) => t[0]);
+      const pairings: [string, string][] = [];
+      for (let i = 0; i < names.length; i++) {
+        for (let j = 0; j < names.length; j++) {
+          if (i !== j) pairings.push([names[i], names[j]]);
+        }
+      }
+      for (let i = pairings.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        [pairings[i], pairings[j]] = [pairings[j], pairings[i]];
+      }
+
+      pairings.forEach(([home, away], idx) => {
+        const matchDate = new Date(startMs + Math.floor(idx * 2.2) * 86400_000).toISOString();
+        const [hAh, hDh] = strengths.get(home)!;
+        const [, , aAa, aDa] = strengths.get(away)!;
+        const trueLamH = Math.max(0.35, Math.min(3.4, (hAh * aDa) / 1.12));
+        const trueLamA = Math.max(0.3, Math.min(3.0, (aAa * hDh) / 1.12));
+        const hg = poissonSample(trueLamH);
+        const ag = poissonSample(trueLamA);
+
+        const mktLamH = Math.max(0.35, trueLamH * (0.88 + rng() * 0.24));
+        const mktLamA = Math.max(0.3, trueLamA * (0.88 + rng() * 0.24));
+        const mktPois = poissonMatchProbabilities(mktLamH, mktLamA).markets;
+        const margin = 1.045;
+        const mkOdd = (p: number) => Math.max(1.08, round(1 / (Math.max(0.03, p) * margin), 2));
+
+        rows.push({
+          league_code: lgCode,
+          league_name: lgName,
+          season: seasonLabel,
+          match_date: matchDate,
+          home_team: home,
+          away_team: away,
+          home_goals: hg,
+          away_goals: ag,
+          odd_1: mkOdd(mktPois['1X2']['1'].prob),
+          odd_x: mkOdd(mktPois['1X2'].X.prob),
+          odd_2: mkOdd(mktPois['1X2']['2'].prob),
+          odd_over25: mkOdd(mktPois.OU25['Over 2.5'].prob),
+          odd_under25: mkOdd(mktPois.OU25['Under 2.5'].prob),
+          odd_btts_yes: mkOdd(mktPois.BTTS.Gol.prob),
+          odd_btts_no: mkOdd(mktPois.BTTS.NoGol.prob),
+        });
+      });
+    }
+  }
+  cachedHistorical = rows;
+  return rows;
+}
+
+function loadDb(): BrowserDb {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as BrowserDb;
+      if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.matches)) {
+        // Se tutte le partite demo sono scadute nel passato, rigenera date fresche
+        const hasFuture = parsed.matches.some((m) => Date.parse(m.commence_time) > Date.now());
+        if (!hasFuture && parsed.matches.every((m) => m.is_demo)) {
+          const seeded = seedDemoMatches(parsed.teamStats, parsed.nextId);
+          parsed.matches = seeded.matches;
+          parsed.snapshots = seeded.snapshots;
+          parsed.nextId = seeded.nextId;
+          saveDb(parsed);
+        }
+        return parsed;
+      }
+    }
+  } catch {
+    // ricrea DB pulito
+  }
+
+  const teamStats = buildInitialTeamStats();
+  const seeded = seedDemoMatches(teamStats, 100);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 90 * 86400_000);
+  const db: BrowserDb = {
+    nextId: seeded.nextId,
+    users: [], // Nessun account demo!
+    invites: [
+      {
+        id: 1,
+        code: 'CALCIOLAB2026',
+        max_uses: 25,
+        uses_count: 0,
+        is_active: true,
+        expires_at: expires.toISOString(),
+        created_at: now.toISOString(),
+      },
+    ],
+    teamStats,
+    matches: seeded.matches,
+    snapshots: seeded.snapshots,
+    bets: [],
+    comments: [],
+    reactions: [],
+    notifications: [],
+    settings: {
+      group_name: 'Calcio Lab — Gruppo Privato',
+      value_bet_min_edge_pct: 4.0,
+      telegram_enabled: false,
+      telegram_bot_token: '',
+      telegram_chat_id: '',
+      notify_value_bets: true,
+      gemini_api_key: '',
+      gemini_model: 'gemini-2.5-flash',
+      openai_api_key: '',
+      openai_model: 'gpt-4o-mini',
+      the_odds_api_key: '',
+      football_data_api_key: '',
+      api_football_key: '',
+      ai_daily_limit: 50,
+    },
+    aiUsageDates: [],
+    newsCache: {},
+    syncMeta: {
+      odds_last_sync: null,
+      odds_next_sync: null,
+      odds_requests_remaining: null,
+      odds_requests_used: null,
+      stats_last_sync: null,
+    },
+  };
+  saveDb(db);
+  return db;
+}
+
+function saveDb(db: BrowserDb): void {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+}
+
+function activeAiProvider(s: StoredSettings): 'gemini' | 'openai' | null {
+  if (s.gemini_api_key.trim()) return 'gemini';
+  if (s.openai_api_key.trim()) return 'openai';
+  return null;
+}
+
+function getAiQuota(db: BrowserDb): AiQuotaStatus {
+  const todayPrefix = new Date().toISOString().slice(0, 10);
+  const used = db.aiUsageDates.filter((d) => d.startsWith(todayPrefix)).length;
+  const prov = activeAiProvider(db.settings);
+  const limit = db.settings.ai_daily_limit || 50;
+  return {
+    ai_enabled: prov !== null,
+    provider: prov ?? 'locale (configura API Key in Impostazioni)',
+    model:
+      prov === 'gemini'
+        ? db.settings.gemini_model || 'gemini-2.5-flash'
+        : prov === 'openai'
+        ? db.settings.openai_model || 'gpt-4o-mini'
+        : 'parser-locale',
+    daily_limit: limit,
+    used_today: used,
+    remaining_today: Math.max(0, limit - used),
+    summary_cache_hours: 6,
+  };
+}
+
+function consumeAiQuota(db: BrowserDb): void {
+  const q = getAiQuota(db);
+  if (q.remaining_today <= 0) {
+    throw new ApiError(
+      429,
+      `Limite giornaliero di ${q.daily_limit} chiamate AI raggiunto. Puoi aumentarlo in Impostazioni & API Key.`
+    );
+  }
+  db.aiUsageDates.push(new Date().toISOString());
+  if (db.aiUsageDates.length > 500) {
+    db.aiUsageDates = db.aiUsageDates.slice(-500);
+  }
+  saveDb(db);
+}
+
+function serializeSettings(db: BrowserDb): GroupSettings {
+  const s = db.settings;
+  return {
+    group_name: s.group_name,
+    value_bet_min_edge_pct: s.value_bet_min_edge_pct,
+    telegram_enabled: s.telegram_enabled,
+    telegram_configured: Boolean(s.telegram_bot_token.trim() && s.telegram_chat_id.trim()),
+    telegram_chat_id: s.telegram_chat_id,
+    notify_value_bets: s.notify_value_bets,
+    active_ai_provider: activeAiProvider(s),
+    gemini_configured: Boolean(s.gemini_api_key.trim()),
+    gemini_api_key_masked: maskSecret(s.gemini_api_key),
+    gemini_model: s.gemini_model || 'gemini-2.5-flash',
+    openai_configured: Boolean(s.openai_api_key.trim()),
+    openai_api_key_masked: maskSecret(s.openai_api_key),
+    openai_model: s.openai_model || 'gpt-4o-mini',
+    the_odds_api_configured: Boolean(s.the_odds_api_key.trim()),
+    the_odds_api_key_masked: maskSecret(s.the_odds_api_key),
+    football_data_configured: Boolean(s.football_data_api_key.trim()),
+    football_data_api_key_masked: maskSecret(s.football_data_api_key),
+    api_football_configured: Boolean(s.api_football_key.trim()),
+    api_football_key_masked: maskSecret(s.api_football_key),
+    ai_daily_limit: s.ai_daily_limit || 50,
+  };
+}
+
+function getSyncStatus(db: BrowserDb): SyncStatus {
+  const hasOdds = Boolean(db.settings.the_odds_api_key.trim());
+  const hasStats = Boolean(db.settings.football_data_api_key.trim() || db.settings.api_football_key.trim());
+  return {
+    sync_interval_minutes: 15,
+    odds_api_configured: hasOdds,
+    stats_api_configured: hasStats,
+    ai_provider: activeAiProvider(db.settings),
+    is_demo_mode: !hasOdds,
+    odds_last_sync: db.syncMeta.odds_last_sync,
+    odds_next_sync: db.syncMeta.odds_next_sync,
+    odds_requests_remaining: db.syncMeta.odds_requests_remaining,
+    odds_requests_used: db.syncMeta.odds_requests_used,
+    stats_last_sync: db.syncMeta.stats_last_sync,
+  };
+}
+
+function findTeamStat(stats: TeamStatRow[], leagueCode: string, teamName: string): TeamStatRow | undefined {
+  const target = teamName.toLowerCase().trim();
+  const inLg = stats.filter((s) => s.league_code === leagueCode);
+  return (
+    inLg.find((s) => s.team_name.toLowerCase() === target) ||
+    inLg.find((s) => s.team_name.toLowerCase().includes(target) || target.includes(s.team_name.toLowerCase())) ||
+    stats.find((s) => s.team_name.toLowerCase() === target)
+  );
+}
+
+function leagueGoalAvgs(stats: TeamStatRow[], leagueCode: string): [number, number] {
+  const rows = stats.filter((s) => s.league_code === leagueCode && s.played_home + s.played_away > 0);
+  if (!rows.length) return [1.5, 1.18];
+  const ph = rows.reduce((a, b) => a + b.played_home, 0);
+  const pa = rows.reduce((a, b) => a + b.played_away, 0);
+  const gfh = rows.reduce((a, b) => a + b.goals_for_home, 0);
+  const gfa = rows.reduce((a, b) => a + b.goals_for_away, 0);
+  return [ph ? gfh / ph : 1.5, pa ? gfa / pa : 1.18];
+}
+
+function buildMatchAnalysis(db: BrowserDb, match: StoredMatch, minEdgePct = 2.0): MatchAnalysis {
+  const snaps = db.snapshots
+    .filter((s) => s.match_id === match.id)
+    .sort((a, b) => a.captured_at.localeCompare(b.captured_at));
+
+  const grouped = new Map<string, StoredSnapshot[]>();
+  for (const s of snaps) {
+    const k = `${s.market}||${s.bookmaker}||${s.selection}`;
+    const arr = grouped.get(k) || [];
+    arr.push(s);
+    grouped.set(k, arr);
+  }
+
+  const latestByMkt: Record<string, Record<string, Record<string, number>>> = {};
+  const openByMktSel = new Map<string, number[]>();
+  const currByMktSel = new Map<string, number[]>();
+  const timelineByMktSel = new Map<string, Map<string, number[]>>();
+
+  for (const [key, series] of grouped.entries()) {
+    const [mkt, bm, sel] = key.split('||');
+    const first = series[0];
+    const last = series[series.length - 1];
+    if (!latestByMkt[mkt]) latestByMkt[mkt] = {};
+    if (!latestByMkt[mkt][bm]) latestByMkt[mkt][bm] = {};
+    latestByMkt[mkt][bm][sel] = round(last.odds, 2);
+
+    const msKey = `${mkt}||${sel}`;
+    openByMktSel.set(msKey, [...(openByMktSel.get(msKey) || []), first.odds]);
+    currByMktSel.set(msKey, [...(currByMktSel.get(msKey) || []), last.odds]);
+
+    let tMap = timelineByMktSel.get(msKey);
+    if (!tMap) {
+      tMap = new Map();
+      timelineByMktSel.set(msKey, tMap);
+    }
+    for (const snap of series) {
+      const dt = new Date(snap.captured_at);
+      const bucket = `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(
+        2,
+        '0'
+      )} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+      tMap.set(bucket, [...(tMap.get(bucket) || []), snap.odds]);
+    }
+  }
+
+  const marketsOdds = {
+    '1X2': computeMarketConsensus(latestByMkt['1X2'] || {}),
+    OU25: computeMarketConsensus(latestByMkt.OU25 || {}),
+    BTTS: computeMarketConsensus(latestByMkt.BTTS || {}),
+  };
+
+  const hStats = findTeamStat(db.teamStats, match.league_code, match.home_team);
+  const aStats = findTeamStat(db.teamStats, match.league_code, match.away_team);
+  const [avgH, avgA] = leagueGoalAvgs(db.teamStats, match.league_code);
+  const [lamH, lamA, minSample] = computeExpectedGoals(hStats, aStats, avgH, avgA);
+  const poisson = poissonMatchProbabilities(lamH, lamA);
+  const value_bets = evaluateValueBets(poisson, marketsOdds, minSample > 0 ? minSample : 8, minEdgePct);
+
+  const movements: OddsMovement[] = [];
+  for (const [msKey, openList] of openByMktSel.entries()) {
+    const currList = currByMktSel.get(msKey) || [];
+    if (!openList.length || !currList.length) continue;
+    const [market, selection] = msKey.split('||');
+    const avgOpen = openList.reduce((a, b) => a + b, 0) / openList.length;
+    const avgCurr = currList.reduce((a, b) => a + b, 0) / currList.length;
+    const diff = avgCurr - avgOpen;
+    const pctChange = avgOpen > 0 ? (diff / avgOpen) * 100 : 0;
+    const direction: OddsMovement['direction'] =
+      pctChange <= -3 ? 'CALO' : pctChange >= 3 ? 'RIALZO' : 'STABILE';
+
+    const tMap = timelineByMktSel.get(msKey) || new Map();
+    const history = Array.from(tMap.entries()).map(([time, vals]) => ({
+      time,
+      avg_odds: round(vals.reduce((a: number, b: number) => a + b, 0) / vals.length, 2),
+    }));
+
+    movements.push({
+      match_id: match.id,
+      match_label: `${match.home_team} - ${match.away_team}`,
+      league_name: match.league_name,
+      commence_time: match.commence_time,
+      market,
+      selection,
+      opening_avg_odds: round(avgOpen, 2),
+      current_avg_odds: round(avgCurr, 2),
+      delta: round(diff, 2),
+      pct_change: round(pctChange, 2),
+      direction,
+      history,
+    });
+  }
+  movements.sort((a, b) => Math.abs(b.pct_change) - Math.abs(a.pct_change));
+
+  return {
+    id: match.id,
+    external_id: match.external_id,
+    league_code: match.league_code,
+    league_name: match.league_name,
+    home_team: match.home_team,
+    away_team: match.away_team,
+    commence_time: match.commence_time,
+    status: match.status,
+    home_score: match.home_score,
+    away_score: match.away_score,
+    is_demo: match.is_demo,
+    home_form: hStats?.form || '',
+    away_form: aStats?.form || '',
+    poisson,
+    markets: marketsOdds,
+    value_bets,
+    movements,
+  };
+}
+
+function computeBetProfit(status: string, odds: number, stake: number): number {
+  const st = status.toUpperCase();
+  if (st === 'WON') return round(stake * (odds - 1), 2);
+  if (st === 'LOST') return round(-stake, 2);
+  return 0;
+}
+
+function computeClv(betOdds: number, closingOdds: number | null, closingFair: number | null): [number | null, number | null] {
+  if (!closingOdds || closingOdds <= 1) return [null, null];
+  const fair = closingFair ?? round(closingOdds * 0.96, 3);
+  const clvPct = round((betOdds / fair - 1) * 100, 2);
+  return [fair, clvPct];
+}
+
+function lookupClosingLine(db: BrowserDb, matchId: number, market: string, selection: string): [number | null, number | null] {
+  const m = db.matches.find((x) => x.id === matchId);
+  if (!m) return [null, null];
+  const analysis = buildMatchAnalysis(db, m);
+  const mkt = (analysis.markets as Record<string, any>)[market];
+  const cons = mkt?.consensus?.[selection];
+  if (!cons) return [null, null];
+  return [cons.best_odds, cons.fair_odds];
+}
+
+function computeBreakdown(bets: Bet[], keyFn: (b: Bet) => string): BreakdownRow[] {
+  const map = new Map<string, Bet[]>();
+  for (const b of bets) {
+    const k = keyFn(b) || 'Altro';
+    map.set(k, [...(map.get(k) || []), b]);
+  }
+  return Array.from(map.entries())
+    .map(([name, list]) => {
+      const settled = list.filter((b) => b.status === 'WON' || b.status === 'LOST' || b.status === 'VOID');
+      const wins = settled.filter((b) => b.status === 'WON').length;
+      const losses = settled.filter((b) => b.status === 'LOST').length;
+      const staked = settled.filter((b) => b.status !== 'VOID').reduce((a, b) => a + b.stake, 0);
+      const profit = settled.reduce((a, b) => a + b.profit, 0);
+      const clvs = list.map((b) => b.clv_pct).filter((c): c is number => c !== null);
+      return {
+        name,
+        bets: list.length,
+        wins,
+        losses,
+        win_rate_pct: wins + losses ? round((wins / (wins + losses)) * 100, 2) : 0,
+        staked: round(staked, 2),
+        profit: round(profit, 2),
+        roi_pct: staked > 0 ? round((profit / staked) * 100, 2) : 0,
+        avg_clv_pct: clvs.length ? round(clvs.reduce((a, b) => a + b, 0) / clvs.length, 2) : null,
+      };
+    })
+    .sort((a, b) => b.profit - a.profit);
+}
+
+function computeUserStats(bets: Bet[]): UserStats {
+  const sorted = [...bets].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const settled = sorted.filter((b) => b.status === 'WON' || b.status === 'LOST' || b.status === 'VOID');
+  const pending = sorted.filter((b) => b.status === 'PENDING');
+  const wins = settled.filter((b) => b.status === 'WON').length;
+  const losses = settled.filter((b) => b.status === 'LOST').length;
+  const voids = settled.filter((b) => b.status === 'VOID').length;
+  const totalStaked = settled.filter((b) => b.status !== 'VOID').reduce((a, b) => a + b.stake, 0);
+  const totalProfit = settled.reduce((a, b) => a + b.profit, 0);
+  const roiPct = totalStaked > 0 ? round((totalProfit / totalStaked) * 100, 2) : 0;
+  const winRatePct = wins + losses > 0 ? round((wins / (wins + losses)) * 100, 2) : 0;
+
+  let curStreak = 0;
+  let bestStreak = 0;
+  for (const b of settled) {
+    if (b.status === 'WON') {
+      curStreak += 1;
+      if (curStreak > bestStreak) bestStreak = curStreak;
+    } else if (b.status === 'LOST') {
+      curStreak = 0;
+    }
+  }
+
+  const clvs = sorted.map((b) => b.clv_pct).filter((c): c is number => c !== null);
+  const beatCount = clvs.filter((c) => c > 0).length;
+  const avgClv = clvs.length ? round(clvs.reduce((a, b) => a + b, 0) / clvs.length, 2) : null;
+  let verdict = 'Registra quote di chiusura per attivare la diagnosi CLV.';
+  if (avgClv !== null) {
+    if (avgClv >= 1.5) verdict = 'Eccellente: batti regolarmente la quota di chiusura del mercato.';
+    else if (avgClv >= 0) verdict = 'Positivo: stai prendendo quote leggermente migliori della chiusura.';
+    else verdict = 'Sotto la linea di chiusura: cerca di anticipare i movimenti di quota.';
+  }
+
+  let cumP = 0;
+  let cumS = 0;
+  const timeline = settled.map((b, idx) => {
+    cumP += b.profit;
+    if (b.status !== 'VOID') cumS += b.stake;
+    const d = new Date(b.created_at);
+    return {
+      index: idx + 1,
+      date: `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`,
+      iso_date: b.created_at,
+      match_label: b.match_label,
+      profit_delta: round(b.profit, 2),
+      cumulative_profit: round(cumP, 2),
+      cumulative_roi_pct: cumS > 0 ? round((cumP / cumS) * 100, 2) : 0,
+    };
+  });
+
+  return {
+    total_bets: sorted.length,
+    settled_bets: settled.length,
+    pending_bets: pending.length,
+    wins,
+    losses,
+    voids,
+    total_staked: round(totalStaked, 2),
+    total_profit: round(totalProfit, 2),
+    roi_pct: roiPct,
+    win_rate_pct: winRatePct,
+    avg_odds: sorted.length ? round(sorted.reduce((a, b) => a + b.odds, 0) / sorted.length, 2) : 0,
+    avg_stake: sorted.length ? round(sorted.reduce((a, b) => a + b.stake, 0) / sorted.length, 2) : 0,
+    current_win_streak: curStreak,
+    best_win_streak: bestStreak,
+    clv: {
+      tracked_bets: clvs.length,
+      avg_clv_pct: avgClv,
+      beat_closing_line_count: beatCount,
+      beat_closing_line_pct: clvs.length ? round((beatCount / clvs.length) * 100, 1) : null,
+      verdict,
+    },
+    timeline,
+    by_league: computeBreakdown(sorted, (b) => b.league_name),
+    by_market: computeBreakdown(sorted, (b) => b.market),
+    by_bookmaker: computeBreakdown(sorted, (b) => b.bookmaker),
+  };
+}
+
+async function callLlmFromBrowser(
+  db: BrowserDb,
+  systemPrompt: string,
+  userPrompt: string,
+  imageBase64?: string,
+  imageMime = 'image/jpeg'
+): Promise<string> {
+  const provider = activeAiProvider(db.settings);
+  if (provider === 'gemini') {
+    const model = db.settings.gemini_model || 'gemini-2.5-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(db.settings.gemini_api_key.trim())}`;
+    const parts: any[] = [{ text: userPrompt }];
+    if (imageBase64) {
+      parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: { temperature: 0.25, maxOutputTokens: 800 },
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(`Gemini HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    }
+    const data = await resp.json();
+    return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  }
+
+  if (provider === 'openai') {
+    const model = db.settings.openai_model || 'gpt-4o-mini';
+    const userContent: any = imageBase64
+      ? [
+          { type: 'text', text: userPrompt },
+          { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
+        ]
+      : userPrompt;
+    const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${db.settings.openai_api_key.trim()}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.25,
+        max_tokens: 800,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(`OpenAI HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    }
+    const data = await resp.json();
+    return String(data?.choices?.[0]?.message?.content || '').trim();
+  }
+
+  throw new Error('Nessuna API Key AI configurata.');
+}
+
+const ADVISORY_SYSTEM_PROMPT = `Sei l'Assistente AI di "Calcio Lab", una web app italiana di analisi statistica e registro personale per scommesse responsabili presso bookmaker con licenza ADM (18+).
+REGOLE:
+1. Calcio Lab NON accetta denaro e NON piazza scommesse; fornisci analisi e consigli ragionati basati solo sui dati reali nel contesto JSON.
+2. Puoi consigliare giocate (singole o multiple) e stake prudente in unità/% bankroll (Kelly frazionario), senza mai inventare partite o quote assenti dal contesto.
+3. Rispondi sempre in italiano chiaro, conciso e trasparente sui rischi.`;
+
+async function syncOddsFromBrowser(db: BrowserDb): Promise<any> {
+  const apiKey = db.settings.the_odds_api_key.trim();
+  if (!apiKey) {
+    return {
+      source: 'demo',
+      status: 'no_api_key',
+      message: 'Inserisci The Odds API Key in Impostazioni & API Key per scaricare quote reali.',
+      matches_updated: 0,
+    };
+  }
+
+  const now = new Date();
+  let matchesUpdated = 0;
+  let snapshotsAdded = 0;
+  let reqRemaining: number | null = null;
+  let reqUsed: number | null = null;
+  const errors: string[] = [];
+
+  for (const lg of LEAGUES) {
+    const url = `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/odds/?apiKey=${encodeURIComponent(
+      apiKey
+    )}&regions=eu&markets=h2h,totals&oddsFormat=decimal`;
+    try {
+      const resp = await fetch(url);
+      const rem = resp.headers.get('x-requests-remaining');
+      const used = resp.headers.get('x-requests-used');
+      if (rem) reqRemaining = Math.floor(Number(rem));
+      if (used) reqUsed = Math.floor(Number(used));
+      if (!resp.ok) {
+        errors.push(`${lg.name}: HTTP ${resp.status}`);
+        continue;
+      }
+      const events: any[] = await resp.json();
+      for (const ev of events.slice(0, 10)) {
+        const extId = `oddsapi_${ev.id}`;
+        let match = db.matches.find((m) => m.external_id === extId);
+        if (!match) {
+          match = {
+            id: db.nextId++,
+            external_id: extId,
+            league_code: lg.code,
+            league_name: lg.name,
+            home_team: ev.home_team || '',
+            away_team: ev.away_team || '',
+            commence_time: ev.commence_time,
+            status: Date.parse(ev.commence_time) > now.getTime() ? 'SCHEDULED' : 'LIVE',
+            home_score: null,
+            away_score: null,
+            is_demo: false,
+          };
+          db.matches.push(match);
+        } else {
+          match.commence_time = ev.commence_time;
+          match.is_demo = false;
+        }
+        matchesUpdated += 1;
+
+        for (const bm of (ev.bookmakers || []).slice(0, 8)) {
+          const bmTitle = bm.title || bm.key || 'Bookmaker';
+          for (const mkt of bm.markets || []) {
+            if (mkt.key === 'h2h') {
+              for (const out of mkt.outcomes || []) {
+                const sel =
+                  out.name === match.home_team
+                    ? '1'
+                    : out.name === match.away_team
+                    ? '2'
+                    : 'X';
+                if (out.price > 1) {
+                  db.snapshots.push({
+                    match_id: match.id,
+                    bookmaker: bmTitle,
+                    market: '1X2',
+                    selection: sel,
+                    odds: round(Number(out.price), 2),
+                    captured_at: now.toISOString(),
+                  });
+                  snapshotsAdded += 1;
+                }
+              }
+            } else if (mkt.key === 'totals') {
+              for (const out of mkt.outcomes || []) {
+                if (Math.abs(Number(out.point || 0) - 2.5) < 0.01 && out.price > 1) {
+                  const sel = String(out.name || '').toLowerCase().startsWith('over')
+                    ? 'Over 2.5'
+                    : 'Under 2.5';
+                  db.snapshots.push({
+                    match_id: match.id,
+                    bookmaker: bmTitle,
+                    market: 'OU25',
+                    selection: sel,
+                    odds: round(Number(out.price), 2),
+                    captured_at: now.toISOString(),
+                  });
+                  snapshotsAdded += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      errors.push(`${lg.name}: ${err.message || 'errore rete'}`);
+    }
+  }
+
+  // Rimuovi partite demo se ora abbiamo partite reali
+  if (matchesUpdated > 0) {
+    const liveIds = new Set(db.matches.filter((m) => !m.is_demo).map((m) => m.id));
+    db.matches = db.matches.filter((m) => !m.is_demo);
+    db.snapshots = db.snapshots.filter((s) => liveIds.has(s.match_id));
+  }
+
+  db.syncMeta.odds_last_sync = now.toISOString();
+  db.syncMeta.odds_next_sync = new Date(now.getTime() + 15 * 60_000).toISOString();
+  db.syncMeta.odds_requests_remaining = reqRemaining;
+  db.syncMeta.odds_requests_used = reqUsed;
+  saveDb(db);
+
+  return {
+    source: 'the_odds_api',
+    status: 'synced',
+    matches_updated: matchesUpdated,
+    snapshots_added: snapshotsAdded,
+    requests_remaining: reqRemaining,
+    requests_used: reqUsed,
+    errors,
+  };
+}
+
+async function syncStatsFromBrowser(db: BrowserDb): Promise<any> {
+  const fdKey = db.settings.football_data_api_key.trim();
+  const apifKey = db.settings.api_football_key.trim();
+  if (!fdKey && !apifKey) {
+    return {
+      source: 'demo',
+      status: 'no_api_key',
+      message: 'Nessuna chiave statistiche configurata.',
+    };
+  }
+  const now = new Date();
+  let teamsUpdated = 0;
+  const errors: string[] = [];
+
+  if (apifKey) {
+    const seasonYear = now.getUTCMonth() >= 6 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+    for (const lg of LEAGUES) {
+      if (lg.code === 'CL') continue;
+      try {
+        const resp = await fetch(
+          `https://v3.football.api-sports.io/standings?league=${lg.apif_id}&season=${seasonYear}`,
+          { headers: { 'x-apisports-key': apifKey } }
+        );
+        if (!resp.ok) {
+          errors.push(`${lg.name}: HTTP ${resp.status}`);
+          continue;
+        }
+        const data = await resp.json();
+        const entries: any[] = data?.response?.[0]?.league?.standings?.[0] || [];
+        for (const row of entries) {
+          const tname = row?.team?.name;
+          if (!tname) continue;
+          const idx = db.teamStats.findIndex(
+            (t) => t.league_code === lg.code && t.team_name.toLowerCase() === tname.toLowerCase()
+          );
+          const statObj: TeamStatRow = {
+            league_code: lg.code,
+            team_name: tname,
+            played_home: Number(row?.home?.played || 0),
+            played_away: Number(row?.away?.played || 0),
+            goals_for_home: Number(row?.home?.goals?.for || 0),
+            goals_against_home: Number(row?.home?.goals?.against || 0),
+            goals_for_away: Number(row?.away?.goals?.for || 0),
+            goals_against_away: Number(row?.away?.goals?.against || 0),
+            points: Number(row?.points || 0),
+            form: String(row?.form || '').slice(0, 5),
+          };
+          if (idx >= 0) db.teamStats[idx] = statObj;
+          else db.teamStats.push(statObj);
+          teamsUpdated += 1;
+        }
+      } catch (err: any) {
+        errors.push(`${lg.name}: ${err.message}`);
+      }
+    }
+  } else if (fdKey) {
+    for (const lg of LEAGUES) {
+      if (lg.code === 'CL') continue;
+      try {
+        const resp = await fetch(`https://api.football-data.org/v4/competitions/${lg.fd_code}/standings`, {
+          headers: { 'X-Auth-Token': fdKey },
+        });
+        if (!resp.ok) {
+          errors.push(`${lg.name}: HTTP ${resp.status}`);
+          continue;
+        }
+        const data = await resp.json();
+        const standings: any[] = data?.standings || [];
+        const total = standings.find((s) => s.type === 'TOTAL')?.table || [];
+        const home = new Map<string, any>(
+          (standings.find((s) => s.type === 'HOME')?.table || []).map((r: any) => [
+            r.team?.shortName || r.team?.name,
+            r,
+          ])
+        );
+        const away = new Map<string, any>(
+          (standings.find((s) => s.type === 'AWAY')?.table || []).map((r: any) => [
+            r.team?.shortName || r.team?.name,
+            r,
+          ])
+        );
+        for (const tot of total) {
+          const tname = tot.team?.shortName || tot.team?.name;
+          if (!tname) continue;
+          const h = home.get(tname) || {};
+          const a = away.get(tname) || {};
+          const ph = Number(h.playedGames ?? Math.max(1, Math.floor((tot.playedGames || 0) / 2)));
+          const pa = Number(a.playedGames ?? Math.max(0, (tot.playedGames || 0) - ph));
+          const gfh = Number(h.goalsFor ?? Math.floor((tot.goalsFor || 0) / 2));
+          const gah = Number(h.goalsAgainst ?? Math.floor((tot.goalsAgainst || 0) / 2));
+          const statObj: TeamStatRow = {
+            league_code: lg.code,
+            team_name: tname,
+            played_home: ph,
+            played_away: pa,
+            goals_for_home: gfh,
+            goals_against_home: gah,
+            goals_for_away: Number(a.goalsFor ?? Math.max(0, (tot.goalsFor || 0) - gfh)),
+            goals_against_away: Number(a.goalsAgainst ?? Math.max(0, (tot.goalsAgainst || 0) - gah)),
+            points: Number(tot.points || 0),
+            form: String(tot.form || '').replace(/,/g, '').slice(0, 5),
+          };
+          const idx = db.teamStats.findIndex(
+            (t) => t.league_code === lg.code && t.team_name.toLowerCase() === tname.toLowerCase()
+          );
+          if (idx >= 0) db.teamStats[idx] = statObj;
+          else db.teamStats.push(statObj);
+          teamsUpdated += 1;
+        }
+      } catch {
+        errors.push(
+          `${lg.name}: Football-Data.org blocca le richieste dirette da browser (CORS); in modalità GitHub Pages usa API-Football Key.`
+        );
+        break;
+      }
+    }
+  }
+
+  db.syncMeta.stats_last_sync = now.toISOString();
+  saveDb(db);
+  return { source: apifKey ? 'api-football' : 'football-data.org', teams_updated: teamsUpdated, errors };
+}
+
+function regexParseSlipText(text: string) {
+  const raw = text.trim();
+  const matchRe = raw.match(/([A-Za-zÀ-ÿ0-9.\s]{2,30})\s*(?:-|vs\.?|v\.?)\s*([A-Za-zÀ-ÿ0-9.\s]{2,30})/i);
+  let match_label = raw.split('\n')[0].slice(0, 80);
+  if (matchRe) {
+    const h = matchRe[1].trim().replace(/^[,;:\-\s]+|[,;:\-\s]+$/g, '');
+    let a = matchRe[2].split(/[,;\n|@]/)[0].trim();
+    a = a
+      .split(/\b(over|under|gol|nogol|quota|stake|su|snai|sisal|bet365|eurobet|lottomatica|1x2)\b/i)[0]
+      .trim();
+    match_label = `${h} - ${a}`;
+  }
+
+  let bookmaker = 'Snai';
+  for (const bm of ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica', 'GoldBet', 'Betflag', 'Planetwin365']) {
+    if (new RegExp(`\\b${bm}\\b`, 'i').test(raw)) {
+      bookmaker = bm;
+      break;
+    }
+  }
+
+  const low = raw.toLowerCase();
+  let market = '1X2';
+  let selection = '1';
+  if (low.includes('over 2.5') || low.includes('over 2,5') || low.includes('o2.5')) {
+    market = 'OU25';
+    selection = 'Over 2.5';
+  } else if (low.includes('under 2.5') || low.includes('under 2,5') || low.includes('u2.5')) {
+    market = 'OU25';
+    selection = 'Under 2.5';
+  } else if (low.includes('nogol') || low.includes('no gol') || /\bng\b/.test(low)) {
+    market = 'BTTS';
+    selection = 'NoGol';
+  } else if (/\b(gol|gg|btts)\b/.test(low)) {
+    market = 'BTTS';
+    selection = 'Gol';
+  } else if (/\b(1x|x2|12)\b/.test(low)) {
+    market = 'Doppia Chance';
+    selection = low.match(/\b(1x|x2|12)\b/)![1].toUpperCase();
+  } else {
+    const m1 = raw.match(/(?:esito|segno|giocata|,)\s*(1|X|2)\b/i);
+    if (m1) selection = m1[1].toUpperCase();
+  }
+
+  let odds = 1.9;
+  const mOdds = raw.match(/(?:quota|@|a)\s*(\d+[.,]\d+)/i);
+  if (mOdds) {
+    odds = parseFloat(mOdds[1].replace(',', '.'));
+  } else {
+    const decs = raw.match(/\b(\d+[.,]\d{2})\b/g) || [];
+    for (const dStr of decs) {
+      const d = parseFloat(dStr.replace(',', '.'));
+      if (d >= 1.05 && d <= 30 && Math.abs(d - 2.5) > 0.001) {
+        odds = d;
+        break;
+      }
+    }
+  }
+
+  let stake = 10;
+  const mStake =
+    raw.match(/(?:stake|puntata|importo|euro|€|unita|unità)\s*[:=]?\s*(\d+(?:[.,]\d+)?)/i) ||
+    raw.match(/(\d+(?:[.,]\d+)?)\s*(?:€|euro|u\b|unità)/i);
+  if (mStake) stake = parseFloat(mStake[1].replace(',', '.'));
+
+  let league_name = 'Serie A';
+  for (const lg of ['Serie A', 'Premier League', 'La Liga', 'Bundesliga', 'Champions League', 'Europa League', 'Serie B']) {
+    if (low.includes(lg.toLowerCase())) {
+      league_name = lg;
+      break;
+    }
+  }
+
+  return {
+    match_label,
+    league_name,
+    market,
+    selection,
+    odds: round(odds, 2),
+    stake: round(stake, 2),
+    bookmaker,
+    notes: 'Estratto da testo (verifica e conferma prima di salvare)',
+  };
+}
+
+function getAuthUser(db: BrowserDb, token: string | null): StoredUser {
+  if (!token) throw new ApiError(401, 'Autenticazione richiesta. Effettua il login.');
+  const match = token.match(/^local_user_(\d+)$/);
+  if (!match) throw new ApiError(401, 'Sessione non valida. Effettua nuovamente il login.');
+  const user = db.users.find((u) => u.id === Number(match[1]));
+  if (!user) throw new ApiError(401, 'Utente non trovato.');
+  return user;
+}
+
+function stripUser(u: StoredUser): User {
+  return {
+    id: u.id,
+    username: u.username,
+    is_admin: u.is_admin,
+    avatar_color: u.avatar_color,
+    favorite_bookmaker: u.favorite_bookmaker,
+    created_at: u.created_at,
+  };
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const idx = res.indexOf(',');
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Errore lettura file immagine.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function handleLocalApi<T = any>(
+  rawPath: string,
+  options: RequestInit = {},
+  token: string | null
+): Promise<T> {
+  const db = loadDb();
+  const method = (options.method || 'GET').toUpperCase();
+  const url = new URL(rawPath, 'https://calciolab.local');
+  const path = url.pathname;
+  const qp = url.searchParams;
+
+  const readBody = (): any => {
+    if (!options.body || options.body instanceof FormData) return {};
+    return JSON.parse(String(options.body));
+  };
+
+  // ==================== AUTH ====================
+  if (path === '/api/auth/bootstrap-status' && method === 'GET') {
+    const has_users = db.users.length > 0;
+    return { has_users, requires_invite: has_users } as T;
+  }
+
+  if (path === '/api/auth/register' && method === 'POST') {
+    const body = readBody();
+    const uname = String(body.username || '').trim();
+    const pwd = String(body.password || '');
+    if (uname.length < 2) throw new ApiError(400, 'Il nome utente deve contenere almeno 2 caratteri.');
+    if (pwd.length < 6) throw new ApiError(400, 'La password deve contenere almeno 6 caratteri.');
+    if (db.users.some((u) => u.username.toLowerCase() === uname.toLowerCase())) {
+      throw new ApiError(400, 'Esiste già un account con questo nome utente.');
+    }
+
+    const isFirst = db.users.length === 0;
+    let invite: InviteCode | undefined;
+    if (!isFirst) {
+      const code = String(body.invite_code || '').trim().toUpperCase();
+      if (!code) throw new ApiError(400, 'Codice invito obbligatorio.');
+      invite = db.invites.find((i) => i.code === code);
+      if (!invite || !invite.is_active) {
+        throw new ApiError(400, 'Codice invito non valido o disattivato.');
+      }
+      if (invite.uses_count >= invite.max_uses) {
+        throw new ApiError(400, 'Questo codice invito ha raggiunto il numero massimo di utilizzi.');
+      }
+      if (invite.expires_at && Date.parse(invite.expires_at) < Date.now()) {
+        throw new ApiError(400, 'Codice invito scaduto.');
+      }
+    }
+
+    const newUser: StoredUser = {
+      id: db.nextId++,
+      username: uname,
+      password_hash: await hashPassword(pwd),
+      is_admin: isFirst,
+      avatar_color: AVATAR_COLORS[db.users.length % AVATAR_COLORS.length],
+      favorite_bookmaker: String(body.favorite_bookmaker || 'Snai').trim() || 'Snai',
+      created_at: new Date().toISOString(),
+    };
+    db.users.push(newUser);
+    if (invite) invite.uses_count += 1;
+    saveDb(db);
+    return { access_token: `local_user_${newUser.id}`, token_type: 'bearer', user: stripUser(newUser) } as T;
+  }
+
+  if (path === '/api/auth/login' && method === 'POST') {
+    const body = readBody();
+    const uname = String(body.username || '').trim().toLowerCase();
+    const pwd = String(body.password || '');
+    const user = db.users.find((u) => u.username.toLowerCase() === uname);
+    const pwdHash = await hashPassword(pwd);
+    if (!user || user.password_hash !== pwdHash) {
+      throw new ApiError(401, 'Nome utente o password non corretti.');
+    }
+    return { access_token: `local_user_${user.id}`, token_type: 'bearer', user: stripUser(user) } as T;
+  }
+
+  // Tutti gli altri endpoint richiedono autenticazione
+  const currentUser = getAuthUser(db, token);
+
+  if (path === '/api/auth/me' && method === 'GET') {
+    return stripUser(currentUser) as T;
+  }
+
+  if (path === '/api/auth/invites' && method === 'GET') {
+    return [...db.invites].reverse() as T;
+  }
+
+  if (path === '/api/auth/invites' && method === 'POST') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const body = readBody();
+    const rand = Math.random().toString(16).slice(2, 8).toUpperCase();
+    const inv: InviteCode = {
+      id: db.nextId++,
+      code: `CLAB-${rand}`,
+      max_uses: Number(body.max_uses || 5),
+      uses_count: 0,
+      is_active: true,
+      expires_at: body.expires_days
+        ? new Date(Date.now() + Number(body.expires_days) * 86400_000).toISOString()
+        : null,
+      created_at: new Date().toISOString(),
+    };
+    db.invites.push(inv);
+    saveDb(db);
+    return inv as T;
+  }
+
+  // ==================== MATCHES & BACKTEST ====================
+  if (path === '/api/matches' && method === 'GET') {
+    const league = qp.get('league');
+    const onlyVb = qp.get('only_value_bets') === 'true';
+    const minEdge = Number(qp.get('min_edge_pct') || 2.0);
+
+    let list = [...db.matches].sort((a, b) => a.commence_time.localeCompare(b.commence_time));
+    if (league && league !== 'ALL') list = list.filter((m) => m.league_code === league);
+    let results = list.map((m) => buildMatchAnalysis(db, m, minEdge));
+    if (onlyVb) results = results.filter((a) => a.value_bets.length > 0);
+    return { matches: results, sync_status: getSyncStatus(db) } as T;
+  }
+
+  if (path === '/api/matches/sync' && method === 'POST') {
+    const odds = await syncOddsFromBrowser(db);
+    const stats = await syncStatsFromBrowser(db);
+    return { odds, stats, new_value_bet_alerts: 0, sync_status: getSyncStatus(db) } as T;
+  }
+
+  if (path === '/api/matches/movements/all' && method === 'GET') {
+    const minAbs = Number(qp.get('min_abs_pct') || 3.0);
+    const dir = qp.get('direction');
+    const allMoves: OddsMovement[] = [];
+    for (const m of db.matches) {
+      const a = buildMatchAnalysis(db, m);
+      for (const mv of a.movements) {
+        if (Math.abs(mv.pct_change) < minAbs) continue;
+        if (dir && mv.direction !== dir) continue;
+        allMoves.push(mv);
+      }
+    }
+    allMoves.sort((a, b) => Math.abs(b.pct_change) - Math.abs(a.pct_change));
+    return { movements: allMoves } as T;
+  }
+
+  if (path === '/api/matches/backtest/options' && method === 'GET') {
+    const hist = getHistoricalMatches();
+    const seasons = Array.from(new Set(hist.map((h) => h.season))).sort();
+    const lgMap = new Map<string, string>();
+    for (const h of hist) lgMap.set(h.league_code, h.league_name);
+    return {
+      total_historical_matches: hist.length,
+      seasons,
+      leagues: Array.from(lgMap.entries()).map(([code, name]) => ({ code, name })),
+    } as T;
+  }
+
+  if (path === '/api/matches/backtest' && method === 'POST') {
+    const body = readBody();
+    let rows = getHistoricalMatches();
+    if (body.league_code && body.league_code !== 'ALL') {
+      rows = rows.filter((r) => r.league_code === body.league_code);
+    }
+    if (body.season && body.season !== 'ALL') {
+      rows = rows.filter((r) => r.season === body.season);
+    }
+    return runPoissonBacktest(
+      rows,
+      Number(body.min_edge_pct ?? 3.0),
+      String(body.market || 'ALL'),
+      Number(body.min_history_matches ?? 4)
+    ) as T;
+  }
+
+  // ==================== BETS ====================
+  if (path === '/api/bets' && method === 'GET') {
+    const st = qp.get('status');
+    let list = db.bets.filter((b) => b.user_id === currentUser.id);
+    if (st && st !== 'ALL') list = list.filter((b) => b.status === st.toUpperCase());
+    list.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return { bets: list } as T;
+  }
+
+  if (path === '/api/bets/stats/me' && method === 'GET') {
+    const myBets = db.bets.filter((b) => b.user_id === currentUser.id);
+    return computeUserStats(myBets) as T;
+  }
+
+  if (path === '/api/bets' && method === 'POST') {
+    const body = readBody();
+    const st = String(body.status || 'PENDING').toUpperCase() as Bet['status'];
+    const nowIso = new Date().toISOString();
+    let commence = body.commence_time || null;
+    let leagueName = String(body.league_name || 'Serie A');
+    let matchLabel = String(body.match_label || '').trim();
+    let closingOdds: number | null = body.closing_odds ? Number(body.closing_odds) : null;
+    let closingFair: number | null = null;
+
+    if (body.match_id) {
+      const m = db.matches.find((x) => x.id === Number(body.match_id));
+      if (m) {
+        commence = m.commence_time;
+        leagueName = m.league_name;
+        if (!matchLabel) matchLabel = `${m.home_team} - ${m.away_team}`;
+        const [mc, mf] = lookupClosingLine(db, m.id, body.market, body.selection);
+        if (closingOdds === null && mc !== null) {
+          closingOdds = mc;
+          closingFair = mf;
+        }
+      }
+    }
+
+    if (body.is_shared) {
+      if (commence && Date.parse(commence) <= Date.now()) {
+        throw new ApiError(400, "Puoi condividere in bacheca solo giocate prima del calcio d'inizio.");
+      }
+      if (st !== 'PENDING') {
+        throw new ApiError(400, 'Solo le giocate in attesa (pre-match) possono essere condivise in bacheca.');
+      }
+    }
+
+    const odds = round(Number(body.odds), 2);
+    const stake = round(Number(body.stake), 2);
+    const [fair, clv] = computeClv(odds, closingOdds, closingFair);
+    const bet: Bet = {
+      id: db.nextId++,
+      user_id: currentUser.id,
+      match_id: body.match_id ? Number(body.match_id) : null,
+      league_name: leagueName,
+      match_label: matchLabel,
+      commence_time: commence,
+      market: String(body.market || '1X2'),
+      selection: String(body.selection || '1').trim(),
+      odds,
+      stake,
+      bookmaker: String(body.bookmaker || currentUser.favorite_bookmaker).trim(),
+      status: st,
+      profit: computeBetProfit(st, odds, stake),
+      closing_odds: closingOdds,
+      closing_fair_odds: fair,
+      clv_pct: clv,
+      notes: body.notes ? String(body.notes).trim() : null,
+      is_shared: Boolean(body.is_shared),
+      shared_at: body.is_shared ? nowIso : null,
+      created_at: nowIso,
+      settled_at: st !== 'PENDING' ? nowIso : null,
+    };
+    db.bets.push(bet);
+    saveDb(db);
+    return bet as T;
+  }
+
+  const betMatch = path.match(/^\/api\/bets\/(\d+)$/);
+  if (betMatch) {
+    const betId = Number(betMatch[1]);
+    const idx = db.bets.findIndex((b) => b.id === betId && b.user_id === currentUser.id);
+    if (idx < 0) throw new ApiError(404, 'Giocata non trovata.');
+    if (method === 'DELETE') {
+      db.bets.splice(idx, 1);
+      saveDb(db);
+      return { ok: true } as T;
+    }
+    if (method === 'PATCH') {
+      const body = readBody();
+      const bet = db.bets[idx];
+      const nowIso = new Date().toISOString();
+      if (body.odds != null) bet.odds = round(Number(body.odds), 2);
+      if (body.stake != null) bet.stake = round(Number(body.stake), 2);
+      if (body.notes !== undefined) bet.notes = body.notes ? String(body.notes).trim() : null;
+      if (body.closing_odds != null) {
+        bet.closing_odds = round(Number(body.closing_odds), 2);
+        bet.closing_fair_odds = null;
+      }
+      if (body.status) {
+        bet.status = String(body.status).toUpperCase() as Bet['status'];
+        bet.settled_at = bet.status !== 'PENDING' ? nowIso : null;
+      }
+      if (body.is_shared !== undefined) {
+        if (body.is_shared && !bet.is_shared) {
+          if (bet.commence_time && Date.parse(bet.commence_time) <= Date.now()) {
+            throw new ApiError(400, "La partita è già iniziata: non puoi più condividerla in bacheca.");
+          }
+          if (bet.status !== 'PENDING') {
+            throw new ApiError(400, 'Puoi condividere solo giocate pre-match in attesa.');
+          }
+          bet.is_shared = true;
+          bet.shared_at = nowIso;
+        } else if (!body.is_shared) {
+          bet.is_shared = false;
+        }
+      }
+      const [fair, clv] = computeClv(bet.odds, bet.closing_odds, bet.closing_fair_odds);
+      bet.closing_fair_odds = fair;
+      bet.clv_pct = clv;
+      bet.profit = computeBetProfit(bet.status, bet.odds, bet.stake);
+      saveDb(db);
+      return bet as T;
+    }
+  }
+
+  // ==================== GROUP, BOARD, SETTINGS ====================
+  if (path === '/api/group/leaderboard' && method === 'GET') {
+    const period = qp.get('period') || 'all';
+    const sortBy = qp.get('sort_by') || 'roi';
+    const cutoff =
+      period === 'week'
+        ? Date.now() - 7 * 86400_000
+        : period === 'month'
+        ? Date.now() - 30 * 86400_000
+        : 0;
+
+    const entries: LeaderboardEntry[] = db.users.map((u) => {
+      const ub = db.bets.filter(
+        (b) => b.user_id === u.id && (!cutoff || Date.parse(b.created_at) >= cutoff)
+      );
+      const st = computeUserStats(ub);
+      return {
+        rank: 1,
+        user_id: u.id,
+        username: u.username,
+        avatar_color: u.avatar_color,
+        favorite_bookmaker: u.favorite_bookmaker,
+        total_bets: st.total_bets,
+        settled_bets: st.settled_bets,
+        wins: st.wins,
+        losses: st.losses,
+        win_rate_pct: st.win_rate_pct,
+        total_profit: st.total_profit,
+        roi_pct: st.roi_pct,
+        current_win_streak: st.current_win_streak,
+        best_win_streak: st.best_win_streak,
+        avg_clv_pct: st.clv.avg_clv_pct,
+        beat_closing_line_pct: st.clv.beat_closing_line_pct,
+      };
+    });
+
+    entries.sort((a, b) => {
+      if (sortBy === 'profit') return b.total_profit - a.total_profit;
+      if (sortBy === 'streak') return b.current_win_streak - a.current_win_streak;
+      if (sortBy === 'clv') return (b.avg_clv_pct ?? -999) - (a.avg_clv_pct ?? -999);
+      return b.roi_pct - a.roi_pct;
+    });
+    entries.forEach((e, i) => (e.rank = i + 1));
+    return { period, sort_by: sortBy, leaderboard: entries } as T;
+  }
+
+  if (path === '/api/group/board' && method === 'GET') {
+    const shared = db.bets
+      .filter((b) => b.is_shared)
+      .sort((a, b) => (b.shared_at || b.created_at).localeCompare(a.shared_at || a.created_at));
+    const items: BoardItem[] = shared.map((b) => {
+      const author = db.users.find((u) => u.id === b.user_id);
+      const comments = db.comments
+        .filter((c) => c.bet_id === b.id)
+        .map((c) => {
+          const cu = db.users.find((u) => u.id === c.user_id);
+          return {
+            id: c.id,
+            user_id: c.user_id,
+            username: cu?.username || 'Utente',
+            avatar_color: cu?.avatar_color || '#10b981',
+            content: c.content,
+            created_at: c.created_at,
+          };
+        });
+      const rxList = db.reactions.filter((r) => r.bet_id === b.id);
+      return {
+        id: b.id,
+        author: {
+          id: author?.id || b.user_id,
+          username: author?.username || 'Utente',
+          avatar_color: author?.avatar_color || '#10b981',
+        },
+        match_id: b.match_id,
+        league_name: b.league_name,
+        match_label: b.match_label,
+        commence_time: b.commence_time,
+        market: b.market,
+        selection: b.selection,
+        odds: b.odds,
+        stake: b.stake,
+        bookmaker: b.bookmaker,
+        status: b.status,
+        profit: b.profit,
+        clv_pct: b.clv_pct,
+        notes: b.notes,
+        shared_at: b.shared_at || b.created_at,
+        is_prematch_verified: Boolean(
+          b.shared_at && b.commence_time && Date.parse(b.shared_at) < Date.parse(b.commence_time)
+        ),
+        kickoff_passed: Boolean(b.commence_time && Date.parse(b.commence_time) <= Date.now()),
+        comments,
+        reactions: ALLOWED_EMOJIS.map((emoji) => ({
+          emoji,
+          count: rxList.filter((r) => r.emoji === emoji).length,
+          reacted_by_me: rxList.some((r) => r.emoji === emoji && r.user_id === currentUser.id),
+        })),
+      };
+    });
+    return { items, allowed_emojis: ALLOWED_EMOJIS } as T;
+  }
+
+  const commentMatch = path.match(/^\/api\/group\/board\/(\d+)\/comments$/);
+  if (commentMatch && method === 'POST') {
+    const betId = Number(commentMatch[1]);
+    const body = readBody();
+    const c: StoredComment = {
+      id: db.nextId++,
+      bet_id: betId,
+      user_id: currentUser.id,
+      content: String(body.content || '').trim(),
+      created_at: new Date().toISOString(),
+    };
+    db.comments.push(c);
+    saveDb(db);
+    return {
+      ...c,
+      username: currentUser.username,
+      avatar_color: currentUser.avatar_color,
+    } as T;
+  }
+
+  const rxMatch = path.match(/^\/api\/group\/board\/(\d+)\/reactions$/);
+  if (rxMatch && method === 'POST') {
+    const betId = Number(rxMatch[1]);
+    const emoji = String(readBody().emoji || '').trim();
+    const idx = db.reactions.findIndex(
+      (r) => r.bet_id === betId && r.user_id === currentUser.id && r.emoji === emoji
+    );
+    let reacted = false;
+    if (idx >= 0) {
+      db.reactions.splice(idx, 1);
+    } else {
+      db.reactions.push({ bet_id: betId, user_id: currentUser.id, emoji });
+      reacted = true;
+    }
+    saveDb(db);
+    return { emoji, reacted } as T;
+  }
+
+  if (path === '/api/group/notifications' && method === 'GET') {
+    const unread = db.notifications.filter((n) => !n.is_read).length;
+    return { unread_count: unread, notifications: db.notifications } as T;
+  }
+
+  if (path === '/api/group/notifications/read-all' && method === 'POST') {
+    db.notifications.forEach((n) => (n.is_read = true));
+    saveDb(db);
+    return { ok: true } as T;
+  }
+
+  if (path === '/api/group/settings' && method === 'GET') {
+    return serializeSettings(db) as T;
+  }
+
+  if (path === '/api/group/settings' && method === 'PATCH') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const body = readBody();
+    const s = db.settings;
+    if (body.group_name !== undefined) s.group_name = String(body.group_name).trim();
+    if (body.value_bet_min_edge_pct !== undefined) s.value_bet_min_edge_pct = Number(body.value_bet_min_edge_pct);
+    if (body.telegram_enabled !== undefined) s.telegram_enabled = Boolean(body.telegram_enabled);
+    if (body.telegram_bot_token !== undefined) s.telegram_bot_token = String(body.telegram_bot_token).trim();
+    if (body.telegram_chat_id !== undefined) s.telegram_chat_id = String(body.telegram_chat_id).trim();
+    if (body.notify_value_bets !== undefined) s.notify_value_bets = Boolean(body.notify_value_bets);
+    if (body.gemini_api_key !== undefined) s.gemini_api_key = String(body.gemini_api_key).trim();
+    if (body.gemini_model !== undefined && String(body.gemini_model).trim()) {
+      s.gemini_model = String(body.gemini_model).trim();
+    }
+    if (body.openai_api_key !== undefined) s.openai_api_key = String(body.openai_api_key).trim();
+    if (body.openai_model !== undefined && String(body.openai_model).trim()) {
+      s.openai_model = String(body.openai_model).trim();
+    }
+    if (body.the_odds_api_key !== undefined) s.the_odds_api_key = String(body.the_odds_api_key).trim();
+    if (body.football_data_api_key !== undefined) s.football_data_api_key = String(body.football_data_api_key).trim();
+    if (body.api_football_key !== undefined) s.api_football_key = String(body.api_football_key).trim();
+    if (body.ai_daily_limit !== undefined) s.ai_daily_limit = Math.max(1, Number(body.ai_daily_limit));
+    saveDb(db);
+    return { ok: true, ...serializeSettings(db) } as T;
+  }
+
+  if (path === '/api/group/telegram/test' && method === 'POST') {
+    const tokenTg = db.settings.telegram_bot_token.trim();
+    const chatId = db.settings.telegram_chat_id.trim();
+    if (!tokenTg || !chatId) {
+      return { sent: false, reason: 'Inserisci Bot Token e Chat ID nelle impostazioni.' } as T;
+    }
+    try {
+      const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tokenTg)}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `✅ <b>Calcio Lab</b> — Test notifiche riuscito (da ${currentUser.username}).`,
+          parse_mode: 'HTML',
+        }),
+      });
+      if (resp.ok) return { sent: true, status_code: 200 } as T;
+      return { sent: false, reason: (await resp.text()).slice(0, 160) } as T;
+    } catch (err: any) {
+      return { sent: false, reason: err.message || 'Errore di rete' } as T;
+    }
+  }
+
+  // ==================== AI ASSISTANT ====================
+  if (path === '/api/ai/status' && method === 'GET') {
+    return getAiQuota(db) as T;
+  }
+
+  const newsMatch = path.match(/^\/api\/ai\/news\/(\d+)$/);
+  if (newsMatch && method === 'GET') {
+    const matchId = Number(newsMatch[1]);
+    const force = qp.get('force') === 'true';
+    const match = db.matches.find((m) => m.id === matchId);
+    if (!match) throw new ApiError(404, 'Partita non trovata.');
+    const cached = db.newsCache[matchId];
+    if (cached && !force && Date.parse(cached.expires_at) > Date.now()) {
+      return { ...cached, cached: true, quota: getAiQuota(db) } as T;
+    }
+
+    const analysis = buildMatchAnalysis(db, match);
+    const p = analysis.poisson;
+    const m1 = p.markets['1X2'];
+    let summary = [
+      `• Analisi Poisson: gol attesi ${match.home_team} ${p.lambda_home} vs ${match.away_team} ${p.lambda_away} (1: ${m1['1'].prob_pct}%, X: ${m1.X.prob_pct}%, 2: ${m1['2'].prob_pct}%).`,
+      analysis.value_bets.length
+        ? `• Miglior valore rilevato: ${analysis.value_bets[0].market} ${analysis.value_bets[0].selection} @ ${analysis.value_bets[0].best_odds} (${analysis.value_bets[0].best_bookmaker}, edge +${analysis.value_bets[0].edge_pct}%).`
+        : '• Nessun disallineamento netto sopra soglia sulle quote attuali.',
+      '• Modalità GitHub Pages (browser): i feed RSS diretti sono limitati dal CORS; configura Gemini/OpenAI in Impostazioni per sintesi AI estese.',
+    ].join('\n');
+    let provider = 'locale';
+
+    if (activeAiProvider(db.settings)) {
+      consumeAiQuota(db);
+      try {
+        const prompt = `Partita: ${match.home_team} vs ${match.away_team} (${match.league_name}).
+Gol attesi Poisson: ${p.lambda_home} vs ${p.lambda_away}. 1X2: 1=${m1['1'].prob_pct}%, X=${m1.X.prob_pct}%, 2=${m1['2'].prob_pct}%.
+Value bet trovate: ${JSON.stringify(analysis.value_bets.slice(0, 3))}.
+Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave tattici/statistici e i rischi principali.`;
+        const raw = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, prompt);
+        summary = raw
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 5)
+          .join('\n');
+        provider = activeAiProvider(db.settings)!;
+      } catch {
+        provider = 'locale-fallback';
+      }
+    }
+
+    const now = new Date();
+    const entry: StoredNews = {
+      match_id: matchId,
+      summary,
+      sources: [],
+      provider,
+      created_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + 6 * 3600_000).toISOString(),
+    };
+    db.newsCache[matchId] = entry;
+    saveDb(db);
+    return { ...entry, cached: false, quota: getAiQuota(db) } as AiNewsSummary as T;
+  }
+
+  if (path === '/api/ai/recommendations' && method === 'POST') {
+    const body = readBody();
+    const profile = (['PRUDENTE', 'BILANCIATO', 'AGGRESSIVO'].includes(
+      String(body.risk_profile || '').toUpperCase()
+    )
+      ? String(body.risk_profile).toUpperCase()
+      : 'BILANCIATO') as 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
+    const mode = (String(body.bet_mode || '').toUpperCase() === 'MULTIPLA'
+      ? 'MULTIPLA'
+      : 'SINGOLE') as 'SINGOLE' | 'MULTIPLA';
+    const maxPicks = Math.max(1, Math.min(6, Number(body.max_picks || 3)));
+    const bankroll = Math.max(5, Number(body.bankroll || 100));
+    const leagueFilter = body.league_name ? String(body.league_name).trim() : null;
+
+    const nowMs = Date.now();
+    let poolMatches = db.matches.filter((m) => m.status !== 'FINISHED' && Date.parse(m.commence_time) > nowMs);
+    if (!poolMatches.length) poolMatches = db.matches.filter((m) => m.status !== 'FINISHED');
+    if (!poolMatches.length) poolMatches = [...db.matches];
+
+    const available_leagues = Array.from(new Set(poolMatches.map((m) => m.league_name))).sort();
+    if (leagueFilter && leagueFilter.toUpperCase() !== 'ALL') {
+      poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
+    }
+
+    const cfgMap = {
+      PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
+      BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
+      AGGRESSIVO: { mult: 1.35, minPct: 1.5, maxPct: 7.0 },
+    };
+    const cfg = cfgMap[profile];
+
+    interface Cand extends AiRecommendedPick {
+      _score: number;
+      _inBand: boolean;
+    }
+
+    const candidates: Cand[] = [];
+    for (const m of poolMatches) {
+      const a = buildMatchAnalysis(db, m);
+      const matchLabel = `${a.home_team} - ${a.away_team}`;
+      const mvMap = new Map(a.movements.map((mv) => [`${mv.market}||${mv.selection}`, mv]));
+      const vbs = [...a.value_bets];
+
+      if (!vbs.length) {
+        for (const [mktCode, sels] of Object.entries(a.poisson.markets)) {
+          const consMap = (a.markets as Record<string, any>)[mktCode]?.consensus || {};
+          for (const [sel, pInfo] of Object.entries(sels)) {
+            const c = consMap[sel];
+            if (!c) continue;
+            const prob = pInfo.prob;
+            const edge = round((prob * c.best_odds - 1) * 100, 2);
+            if (prob >= 0.48 && edge >= -2.5) {
+              const kf = ((c.best_odds - 1) * prob - (1 - prob)) / Math.max(c.best_odds - 1, 0.01);
+              vbs.push({
+                market: mktCode,
+                selection: sel,
+                model_prob_pct: round(prob * 100, 2),
+                model_fair_odds: pInfo.fair_odds,
+                market_fair_prob_pct: c.fair_prob_pct,
+                market_fair_odds: c.fair_odds,
+                best_odds: c.best_odds,
+                best_bookmaker: c.best_bookmaker,
+                ev_product: round(prob * c.best_odds, 4),
+                edge_pct: edge,
+                confidence: prob >= 0.55 ? 'Medio' : 'Basso',
+                confidence_score: prob >= 0.55 ? 58 : 42,
+                kelly_quarter_pct: round(Math.max(0, kf * 0.25) * 100, 2),
+              });
+            }
+          }
+        }
+      }
+
+      for (const vb of vbs) {
+        const odds = vb.best_odds;
+        const probPct = vb.model_prob_pct;
+        const edgePct = vb.edge_pct;
+        const confScore = vb.confidence_score;
+
+        let inBand = false;
+        let score = 0;
+        if (profile === 'PRUDENTE') {
+          inBand = odds >= 1.25 && odds <= 2.25 && probPct >= 44 && edgePct >= 0;
+          score = probPct * 1.15 + confScore * 0.85 + edgePct * 2.2 - Math.max(0, odds - 2.2) * 18;
+        } else if (profile === 'AGGRESSIVO') {
+          inBand = odds >= 1.95 && edgePct >= 3;
+          score = edgePct * 3.8 + odds * 11 + confScore * 0.4;
+        } else {
+          inBand = odds >= 1.45 && odds <= 3.15 && edgePct >= 2;
+          score = edgePct * 2.8 + confScore * 0.85 + probPct * 0.55;
+        }
+        if (inBand) score += 25;
+
+        const mv = mvMap.get(`${vb.market}||${vb.selection}`);
+        if (mv?.direction === 'CALO') score += 6;
+
+        const baseK = vb.kelly_quarter_pct > 0 ? vb.kelly_quarter_pct : cfg.minPct;
+        const stakePct = round(Math.max(cfg.minPct, Math.min(cfg.maxPct, baseK * cfg.mult)), 2);
+        const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
+        const stakeAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
+
+        const localRat = [
+          `Il modello Poisson stima ${probPct}% (quota fair ${vb.model_fair_odds}) contro il ${vb.market_fair_prob_pct}% del mercato; miglior quota ${odds.toFixed(2)} su ${vb.best_bookmaker} con edge ${edgePct >= 0 ? '+' : ''}${edgePct}% [fiducia ${vb.confidence}].`,
+          mv && Math.abs(mv.pct_change) >= 2
+            ? `Quota ${mv.pct_change < 0 ? 'in calo' : 'in rialzo'} (${mv.pct_change > 0 ? '+' : ''}${mv.pct_change}%).`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        candidates.push({
+          match_id: a.id,
+          league_name: a.league_name,
+          match_label: matchLabel,
+          commence_time: a.commence_time,
+          market: vb.market,
+          selection: vb.selection,
+          best_odds: round(odds, 2),
+          best_bookmaker: vb.best_bookmaker,
+          model_prob_pct: probPct,
+          model_fair_odds: vb.model_fair_odds,
+          market_fair_prob_pct: vb.market_fair_prob_pct,
+          edge_pct: edgePct,
+          confidence: vb.confidence,
+          confidence_score: confScore,
+          kelly_quarter_pct: vb.kelly_quarter_pct,
+          suggested_stake_pct: stakePct,
+          suggested_stake_units: stakeUnits,
+          suggested_stake_amount: stakeAmount,
+          movement: mv
+            ? {
+                opening_avg_odds: mv.opening_avg_odds,
+                current_avg_odds: mv.current_avg_odds,
+                pct_change: mv.pct_change,
+                direction: mv.direction,
+              }
+            : null,
+          rationale: localRat,
+          _score: score,
+          _inBand: inBand,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => Number(b._inBand) - Number(a._inBand) || b._score - a._score);
+    const selected: Cand[] = [];
+    const used = new Set<number>();
+    for (const c of candidates) {
+      if (used.has(c.match_id)) continue;
+      used.add(c.match_id);
+      selected.push(c);
+      if (selected.length >= maxPicks) break;
+    }
+
+    let accumulator: AiRecommendationsResponse['accumulator'] = null;
+    if (mode === 'MULTIPLA' && selected.length >= 2) {
+      let combOdds = 1;
+      let combProb = 1;
+      for (const p of selected) {
+        combOdds *= p.best_odds;
+        combProb *= p.model_prob_pct / 100;
+      }
+      const combEdge = (combProb * combOdds - 1) * 100;
+      const kellyAcc = ((combOdds - 1) * combProb - (1 - combProb)) / Math.max(combOdds - 1, 0.01);
+      const accPct = round(Math.max(0.5, Math.min(2.5, Math.max(0, kellyAcc * 0.25) * 100)), 2);
+      const accUnits = round(Math.max(0.5, Math.min(2.5, Math.round(accPct * 2) / 2)), 1);
+      const accAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * accPct) / 100), 2);
+      accumulator = {
+        legs_count: selected.length,
+        combined_odds: round(combOdds, 2),
+        combined_model_prob_pct: round(combProb * 100, 2),
+        combined_edge_pct: round(combEdge, 2),
+        suggested_stake_pct: accPct,
+        suggested_stake_units: accUnits,
+        suggested_stake_amount: accAmount,
+        potential_return: round(accAmount * combOdds, 2),
+      };
+    }
+
+    let strategySummary = !selected.length
+      ? 'Nessuna partita disponibile per i filtri selezionati.'
+      : accumulator
+      ? `Multipla da ${accumulator.legs_count} selezioni (${profile}): quota totale ${accumulator.combined_odds}, probabilità Poisson ${accumulator.combined_model_prob_pct}%, stake suggerito ${accumulator.suggested_stake_amount}€ (${accumulator.suggested_stake_units}u).`
+      : `Selezionate ${selected.length} giocate singole (${profile}) con edge medio +${round(
+          selected.reduce((a, b) => a + b.edge_pct, 0) / selected.length,
+          2
+        )}% e gestione stake tramite Kelly frazionario.`;
+    let riskWarning =
+      'Gioca responsabilmente (18+, bookmaker ADM): la varianza sul singolo evento resta alta; rispetta sempre il budget.';
+    let provider = 'motore-statistico-locale';
+
+    if (activeAiProvider(db.settings) && selected.length) {
+      consumeAiQuota(db);
+      try {
+        const llmPrompt = `Profilo: ${profile}, Modalità: ${mode}, Bankroll: ${bankroll}€.
+Giocate selezionate dal modello Poisson/De-Vig (NON cambiare quote o numeri):
+${JSON.stringify(
+  selected.map((p) => ({
+    match_id: p.match_id,
+    partita: p.match_label,
+    mercato: p.market,
+    esito: p.selection,
+    quota: p.best_odds,
+    bookmaker: p.best_bookmaker,
+    prob_poisson: p.model_prob_pct,
+    edge_pct: p.edge_pct,
+    fiducia: p.confidence,
+    stake_euro: p.suggested_stake_amount,
+  }))
+)}
+Rispondi SOLO con JSON valido:
+{"strategy_summary":"2 frasi","risk_warning":"1 frase","pick_rationales":[{"match_id":123,"rationale":"1-2 frasi"}]}`;
+        const raw = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, llmPrompt);
+        const cleaned = raw.replace(/^```(?:json)?|```$/gm, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (parsed.strategy_summary) strategySummary = String(parsed.strategy_summary);
+        if (parsed.risk_warning) riskWarning = String(parsed.risk_warning);
+        const rMap = new Map<number, string>();
+        for (const item of parsed.pick_rationales || []) {
+          if (item?.match_id != null && item?.rationale) rMap.set(Number(item.match_id), String(item.rationale));
+        }
+        for (const p of selected) {
+          if (rMap.has(p.match_id)) p.rationale = rMap.get(p.match_id)!;
+        }
+        provider = activeAiProvider(db.settings)!;
+      } catch {
+        provider = 'motore-statistico-locale-fallback';
+      }
+    }
+
+    const cleanPicks: AiRecommendedPick[] = selected.map(({ _score, _inBand, ...rest }) => rest);
+    return {
+      risk_profile: profile,
+      bet_mode: mode,
+      bankroll,
+      league_filter: leagueFilter || 'ALL',
+      strategy_summary: strategySummary,
+      risk_warning: riskWarning,
+      picks: cleanPicks,
+      accumulator,
+      available_leagues,
+      provider,
+      quota: getAiQuota(db),
+    } as AiRecommendationsResponse as T;
+  }
+
+  if (path === '/api/ai/chat' && method === 'POST') {
+    const body = readBody();
+    const msg = String(body.message || '').trim();
+    const history: { role: string; content: string }[] = body.history || [];
+    const analyses = db.matches.slice(0, 15).map((m) => buildMatchAnalysis(db, m));
+    const userStats = computeUserStats(db.bets.filter((b) => b.user_id === currentUser.id));
+
+    const ctx = {
+      utente: {
+        nome: currentUser.username,
+        giocate: userStats.total_bets,
+        roi_pct: userStats.roi_pct,
+        profitto: userStats.total_profit,
+        win_rate_pct: userStats.win_rate_pct,
+        clv_medio_pct: userStats.clv.avg_clv_pct,
+      },
+      partite: analyses.map((a) => ({
+        partita: `${a.home_team} - ${a.away_team}`,
+        campionato: a.league_name,
+        poisson_1x2: {
+          '1': a.poisson.markets['1X2']['1'].prob_pct,
+          X: a.poisson.markets['1X2'].X.prob_pct,
+          '2': a.poisson.markets['1X2']['2'].prob_pct,
+        },
+        migliori_quote_1x2: a.markets['1X2'].best_odds,
+        value_bet: a.value_bets.slice(0, 3),
+      })),
+    };
+
+    if (activeAiProvider(db.settings)) {
+      consumeAiQuota(db);
+      try {
+        const histTxt = history
+          .slice(-6)
+          .map((h) => `${h.role}: ${h.content}`)
+          .join('\n');
+        const prompt = `DATI ATTUALI CALCIO LAB (JSON):
+${JSON.stringify(ctx)}
+${histTxt ? `\nCRONOLOGIA:\n${histTxt}` : ''}
+DOMANDA (${currentUser.username}): ${msg}
+Rispondi in italiano basandoti solo sui dati forniti.`;
+        const reply = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, prompt);
+        return { reply, provider: activeAiProvider(db.settings)!, quota: getAiQuota(db) } as T;
+      } catch {
+        // fallback locale sotto
+      }
+    }
+
+    const q = msg.toLowerCase();
+    let reply = '';
+    if (/multipl|schedin|bollett|tripl/.test(q)) {
+      const legs = analyses
+        .filter((a) => a.value_bets.length)
+        .map((a) => ({ label: `${a.home_team} - ${a.away_team}`, vb: a.value_bets[0] }))
+        .slice(0, 3);
+      if (legs.length < 2) {
+        reply = 'Non ci sono abbastanza value bet per una multipla al momento.';
+      } else {
+        const comb = legs.reduce((acc, x) => acc * x.vb.best_odds, 1);
+        reply = [
+          'Proposta Multipla (3 selezioni):',
+          ...legs.map(
+            (x) =>
+              `• ${x.label}: ${x.vb.market} ${x.vb.selection} @ ${x.vb.best_odds} (${x.vb.best_bookmaker}) — edge +${x.vb.edge_pct}%`
+          ),
+          `\nQuota totale: ${comb.toFixed(2)} | Stake prudente: 0.5–1.5% bankroll.`,
+        ].join('\n');
+      }
+    } else if (/roi|clv|statistich|mie|mio|profitto/.test(q)) {
+      reply = `Riepilogo personale (${currentUser.username}):\n• Giocate: ${userStats.total_bets} | Win Rate: ${userStats.win_rate_pct}%\n• Profitto: ${userStats.total_profit.toFixed(2)} | ROI: ${userStats.roi_pct}%\n• CLV medio: ${userStats.clv.avg_clv_pct ?? 'n/d'}%`;
+    } else if (/consigl|giocar|oggi|value|edge|miglior|scommess/.test(q)) {
+      const top = analyses
+        .flatMap((a) => a.value_bets.map((vb) => ({ label: `${a.home_team} - ${a.away_team}`, vb })))
+        .sort((a, b) => b.vb.edge_pct - a.vb.edge_pct)
+        .slice(0, 4);
+      reply = top.length
+        ? [
+            'Migliori giocate consigliate oggi (modello Poisson + confronto quote):',
+            ...top.map(
+              (x) =>
+                `• ${x.label}: ${x.vb.market} ${x.vb.selection} @ ${x.vb.best_odds} (${x.vb.best_bookmaker}) — Poisson ${x.vb.model_prob_pct}%, edge +${x.vb.edge_pct}% [Fiducia ${x.vb.confidence}]`
+            ),
+            '\nUsa il generatore "Consigli Giocate AI" per scegliere profilo e salvare nel Registro.',
+          ].join('\n')
+        : 'Nessuna value bet attiva al momento.';
+    } else {
+      reply =
+        'Posso aiutarti su:\n• Consigli di giornata ("Cosa mi consigli di giocare oggi?")\n• Proposte di multipla ("Fammi una multipla")\n• Statistiche personali ("Analizza il mio ROI e CLV")\nPer risposte LLM complete inserisci una chiave Gemini o OpenAI in Impostazioni & API Key.';
+    }
+    return { reply, provider: 'locale', quota: getAiQuota(db) } as T;
+  }
+
+  if (path === '/api/ai/parse-slip/text' && method === 'POST') {
+    const text = String(readBody().text || '');
+    if (activeAiProvider(db.settings)) {
+      consumeAiQuota(db);
+      try {
+        const raw = await callLlmFromBrowser(
+          db,
+          ADVISORY_SYSTEM_PROMPT,
+          `Estrai i dettagli della giocata da questo testo e rispondi SOLO con JSON valido con chiavi match_label, league_name, market, selection, odds, stake, bookmaker, notes:\n"""${text}"""`
+        );
+        const parsed = JSON.parse(raw.replace(/^```(?:json)?|```$/gm, '').trim());
+        return {
+          parsed,
+          provider: activeAiProvider(db.settings),
+          requires_confirmation: true,
+          quota: getAiQuota(db),
+        } as T;
+      } catch {
+        // fallback regex
+      }
+    }
+    return {
+      parsed: regexParseSlipText(text),
+      provider: 'locale',
+      requires_confirmation: true,
+      quota: getAiQuota(db),
+    } as T;
+  }
+
+  if (path === '/api/ai/parse-slip/image' && method === 'POST') {
+    if (!activeAiProvider(db.settings)) {
+      return {
+        parsed: null,
+        provider: 'none',
+        requires_confirmation: true,
+        message: 'Inserisci una Gemini o OpenAI API Key in Impostazioni & API Key per leggere le foto delle schedine.',
+        quota: getAiQuota(db),
+      } as T;
+    }
+    const fd = options.body as FormData;
+    const file = fd?.get('file') as File | null;
+    if (!file) throw new ApiError(400, 'Nessuna immagine caricata.');
+    consumeAiQuota(db);
+    const b64 = await fileToBase64(file);
+    const raw = await callLlmFromBrowser(
+      db,
+      ADVISORY_SYSTEM_PROMPT,
+      'Leggi questa foto di una schedina calcistica italiana ed estrai SOLO un JSON valido con chiavi: match_label, league_name, market, selection, odds, stake, bookmaker, notes.',
+      b64,
+      file.type || 'image/jpeg'
+    );
+    const parsed = JSON.parse(raw.replace(/^```(?:json)?|```$/gm, '').trim());
+    return {
+      parsed,
+      provider: activeAiProvider(db.settings),
+      requires_confirmation: true,
+      quota: getAiQuota(db),
+    } as T;
+  }
+
+  throw new ApiError(404, `Endpoint non trovato: ${method} ${path}`);
+}

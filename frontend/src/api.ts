@@ -1,4 +1,10 @@
+import { handleLocalApi } from './local/browserBackend';
+
 const TOKEN_KEY = 'calciolab_token';
+
+export const IS_STATIC_MODE =
+  import.meta.env.VITE_STATIC_MODE === 'true' ||
+  (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io'));
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -16,6 +22,17 @@ export async function apiFetch<T = any>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
+  if (IS_STATIC_MODE) {
+    try {
+      return await handleLocalApi<T>(path, options, getToken());
+    } catch (err: any) {
+      if (err?.status === 401) {
+        setToken(null);
+      }
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   const token = getToken();
   const headers = new Headers(options.headers || {});
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
