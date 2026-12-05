@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Lock, User as UserIcon, KeyRound, Trophy, ArrowRight, Sparkles, Sun, Moon } from 'lucide-react';
-import { apiFetch, setToken } from '../api';
+import { API_BASE_URL, apiFetch, IS_STATIC_MODE, setToken } from '../api';
 import { AppTheme } from '../theme';
 import { User } from '../types';
 
@@ -291,8 +291,19 @@ export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onTog
         </div>
       </div>
 
-      <footer className="text-center text-[11px] text-slate-500 mt-8">
-        Calcio Lab • Gioco responsabile 18+ • Strumento di analisi statistica privo di transazioni monetarie
+      <footer className="text-center text-[11px] text-slate-500 mt-8 space-y-1">
+        <div>
+          Calcio Lab • Gioco responsabile 18+ • Strumento di analisi statistica privo di transazioni monetarie
+        </div>
+        <div className="text-[10px]">
+          {IS_STATIC_MODE ? (
+            <span className="text-amber-400">Modalità: Solo Browser (dati locali su questo dispositivo)</span>
+          ) : (
+            <span className="text-emerald-400">
+              Modalità: Server Condiviso {API_BASE_URL ? `(${API_BASE_URL})` : '(locale)'}
+            </span>
+          )}
+        </div>
       </footer>
     </div>
   );
