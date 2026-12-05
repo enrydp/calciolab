@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Lock, User as UserIcon, KeyRound, Trophy, ArrowRight, Sparkles } from 'lucide-react';
+import { ShieldCheck, Lock, User as UserIcon, KeyRound, Trophy, ArrowRight, Sparkles, Sun, Moon } from 'lucide-react';
 import { apiFetch, setToken } from '../api';
+import { AppTheme } from '../theme';
 import { User } from '../types';
 
 interface Props {
   onAuthSuccess: (user: User) => void;
+  theme?: AppTheme;
+  onToggleTheme?: () => void;
 }
 
 const BOOKMAKERS = ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica', 'GoldBet', 'Betflag'];
 
-export const AuthView: React.FC<Props> = ({ onAuthSuccess }) => {
+export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onToggleTheme }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [requiresInvite, setRequiresInvite] = useState(true);
   const [isFirstSetup, setIsFirstSetup] = useState(false);
@@ -67,6 +70,29 @@ export const AuthView: React.FC<Props> = ({ onAuthSuccess }) => {
     <div className="min-h-screen bg-slate-950 flex flex-col justify-between p-4 sm:p-6 relative overflow-hidden">
       {/* Sfondo radiale elegante */}
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.12),_transparent_55%)]" />
+
+      {onToggleTheme && (
+        <div className="fixed top-4 right-4 z-20">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={theme === 'dark' ? 'Passa al tema chiaro' : 'Passa al tema scuro'}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-slate-300 transition shadow"
+          >
+            {theme === 'dark' ? (
+              <>
+                <Sun className="w-4 h-4 text-amber-400" />
+                Tema chiaro
+              </>
+            ) : (
+              <>
+                <Moon className="w-4 h-4 text-sky-400" />
+                Tema scuro
+              </>
+            )}
+          </button>
+        </div>
+      )}
 
       <div className="max-w-5xl w-full mx-auto my-auto grid lg:grid-cols-12 gap-8 items-center relative z-10">
         {/* Colonna sinistra: Presentazione */}

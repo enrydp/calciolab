@@ -1,5 +1,7 @@
 # Ambiente e segreti
 .env
+keybackup.json
+key.txt
 backend/*.db
 backend/*.sqlite3
 

@@ -1756,6 +1756,28 @@ export async function handleLocalApi<T = any>(
     return serializeSettings(db) as T;
   }
 
+  if (path === '/api/group/settings/keybackup' && method === 'GET') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const s = db.settings;
+    return {
+      app: 'Calcio Lab',
+      version: 1,
+      exported_at: new Date().toISOString(),
+      keys: {
+        gemini_api_key: s.gemini_api_key || '',
+        gemini_model: s.gemini_model || 'gemini-2.5-flash',
+        openai_api_key: s.openai_api_key || '',
+        openai_model: s.openai_model || 'gpt-4o-mini',
+        the_odds_api_key: s.the_odds_api_key || '',
+        football_data_api_key: s.football_data_api_key || '',
+        api_football_key: s.api_football_key || '',
+        ai_daily_limit: s.ai_daily_limit || 50,
+        telegram_bot_token: s.telegram_bot_token || '',
+        telegram_chat_id: s.telegram_chat_id || '',
+      },
+    } as T;
+  }
+
   if (path === '/api/group/settings' && method === 'PATCH') {
     if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
     const body = readBody();

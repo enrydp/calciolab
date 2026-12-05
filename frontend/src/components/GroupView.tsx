@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Trophy,
   MessageSquare,
@@ -13,8 +13,13 @@ import {
   Sparkles,
   Trash2,
   Database,
+  Download,
+  Upload,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { AppTheme } from '../theme';
 import { BoardItem, GroupSettings, InviteCode, LeaderboardEntry, User } from '../types';
 
 interface Props {
@@ -22,6 +27,8 @@ interface Props {
   onEnablePush: () => void;
   pushPermission: string;
   openSettingsCounter?: number;
+  theme?: AppTheme;
+  onChangeTheme?: (t: AppTheme) => void;
 }
 
 export const GroupView: React.FC<Props> = ({
@@ -29,6 +36,8 @@ export const GroupView: React.FC<Props> = ({
   onEnablePush,
   pushPermission,
   openSettingsCounter = 0,
+  theme = 'dark',
+  onChangeTheme,
 }) => {
   const [subTab, setSubTab] = useState<'leaderboard' | 'board' | 'settings'>(
     openSettingsCounter > 0 ? 'settings' : 'leaderboard'
@@ -60,6 +69,7 @@ export const GroupView: React.FC<Props> = ({
   const [apifKey, setApifKey] = useState('');
   const [apiKeysMsg, setApiKeysMsg] = useState<string | null>(null);
   const [savingApiKeys, setSavingApiKeys] = useState(false);
+  const keyBackupInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadLeaderboard = async () => {
     const res = await apiFetch<{ leaderboard: LeaderboardEntry[] }>(
@@ -166,37 +176,113 @@ export const GroupView: React.FC<Props> = ({
     );
   };
 
+  const savePendingApiKeys = async () => {
+    const body: Record<string, any> = {
+      gemini_model: geminiModel.trim() || 'gemini-2.5-flash',
+      openai_model: openaiModel.trim() || 'gpt-4o-mini',
+      ai_daily_limit: Math.max(1, Number(aiDailyLimit) || 50),
+    };
+    if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
+    if (openaiKey.trim()) body.openai_api_key = openaiKey.trim();
+    if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
+    if (fdKey.trim()) body.football_data_api_key = fdKey.trim();
+    if (apifKey.trim()) body.api_football_key = apifKey.trim();
+
+    await apiFetch('/api/group/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    setGeminiKey('');
+    setOpenaiKey('');
+    setOddsKey('');
+    setFdKey('');
+    setApifKey('');
+  };
+
   const handleSaveApiKeys = async (e: React.FormEvent) => {
     e.preventDefault();
     setApiKeysMsg(null);
     setSavingApiKeys(true);
     try {
-      const body: Record<string, any> = {
-        gemini_model: geminiModel.trim() || 'gemini-2.5-flash',
-        openai_model: openaiModel.trim() || 'gpt-4o-mini',
-        ai_daily_limit: Math.max(1, Number(aiDailyLimit) || 50),
-      };
-      if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
-      if (openaiKey.trim()) body.openai_api_key = openaiKey.trim();
-      if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
-      if (fdKey.trim()) body.football_data_api_key = fdKey.trim();
-      if (apifKey.trim()) body.api_football_key = apifKey.trim();
-
-      await apiFetch('/api/group/settings', {
-        method: 'PATCH',
-        body: JSON.stringify(body),
-      });
-      setGeminiKey('');
-      setOpenaiKey('');
-      setOddsKey('');
-      setFdKey('');
-      setApifKey('');
+      await savePendingApiKeys();
       setApiKeysMsg('Chiavi API salvate e attivate subito (nessun riavvio necessario).');
       await loadInvitesAndSettings();
     } catch (err: any) {
       setApiKeysMsg(err.message || 'Errore nel salvataggio delle chiavi API.');
     } finally {
       setSavingApiKeys(false);
+    }
+  };
+
+  const handleDownloadKeyBackup = async () => {
+    setApiKeysMsg(null);
+    setSavingApiKeys(true);
+    try {
+      // Se ci sono chiavi appena digitate nel form, le salva prima di esportare
+      if (geminiKey.trim() || openaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+        await savePendingApiKeys();
+        await loadInvitesAndSettings();
+      }
+      const backup = await apiFetch<Record<string, any>>('/api/group/settings/keybackup');
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'keybackup.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setApiKeysMsg('File keybackup.json salvato con successo! Conservalo al sicuro (non caricarlo online).');
+    } catch (err: any) {
+      setApiKeysMsg(err.message || 'Errore durante l’esportazione di keybackup.json.');
+    } finally {
+      setSavingApiKeys(false);
+    }
+  };
+
+  const handleImportKeyBackup = async (file: File) => {
+    setApiKeysMsg(null);
+    setSavingApiKeys(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const src = parsed?.keys && typeof parsed.keys === 'object' ? parsed.keys : parsed;
+      if (!src || typeof src !== 'object') {
+        throw new Error('Formato file keybackup.json non valido.');
+      }
+      const allowedFields = [
+        'gemini_api_key',
+        'gemini_model',
+        'openai_api_key',
+        'openai_model',
+        'the_odds_api_key',
+        'football_data_api_key',
+        'api_football_key',
+        'ai_daily_limit',
+        'telegram_bot_token',
+        'telegram_chat_id',
+      ];
+      const payload: Record<string, any> = {};
+      for (const k of allowedFields) {
+        if (src[k] !== undefined && src[k] !== null) {
+          payload[k] = src[k];
+        }
+      }
+      if (!Object.keys(payload).length) {
+        throw new Error('Nessuna chiave API valida trovata nel file selezionato.');
+      }
+      await apiFetch('/api/group/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setApiKeysMsg('Chiavi API ripristinate da keybackup.json e attivate subito!');
+      await loadInvitesAndSettings();
+    } catch (err: any) {
+      setApiKeysMsg(err.message || 'Impossibile leggere il file keybackup.json.');
+    } finally {
+      setSavingApiKeys(false);
+      if (keyBackupInputRef.current) keyBackupInputRef.current.value = '';
     }
   };
 
@@ -540,6 +626,51 @@ export const GroupView: React.FC<Props> = ({
       {/* TAB 3: IMPOSTAZIONI, API KEY, INVITI & NOTIFICHE */}
       {subTab === 'settings' && (
         <div className="space-y-5">
+          {/* Card Aspetto / Tema */}
+          {onChangeTheme && (
+            <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  {theme === 'dark' ? (
+                    <Moon className="w-4 h-4 text-sky-400" />
+                  ) : (
+                    <Sun className="w-4 h-4 text-amber-400" />
+                  )}
+                  Aspetto dell&apos;interfaccia
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Scegli tra tema scuro o tema chiaro (salvato automaticamente nel browser).
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme('dark')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    theme === 'dark'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  Scuro
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeTheme('light')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    theme === 'light'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                  Chiaro
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Card Chiavi API (AI & Dati Live) */}
           <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -793,7 +924,7 @@ export const GroupView: React.FC<Props> = ({
               </div>
 
               {currentUser.is_admin && (
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="submit"
                     disabled={savingApiKeys}
@@ -801,8 +932,42 @@ export const GroupView: React.FC<Props> = ({
                   >
                     {savingApiKeys ? 'Salvataggio...' : 'Salva Chiavi API'}
                   </button>
+
+                  <button
+                    type="button"
+                    disabled={savingApiKeys}
+                    onClick={handleDownloadKeyBackup}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold border border-slate-700 transition"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-400" />
+                    Scarica keybackup.json
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={savingApiKeys}
+                    onClick={() => keyBackupInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold border border-slate-700 transition"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-sky-400" />
+                    Ripristina keybackup.json
+                  </button>
+
+                  <input
+                    ref={keyBackupInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleImportKeyBackup(f);
+                    }}
+                  />
+
                   {apiKeysMsg && (
-                    <span className="text-emerald-300 text-xs">{apiKeysMsg}</span>
+                    <div className="w-full p-2.5 rounded-xl bg-slate-950 border border-emerald-500/30 text-emerald-300 text-xs">
+                      {apiKeysMsg}
+                    </div>
                   )}
                 </div>
               )}

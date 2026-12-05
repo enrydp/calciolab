@@ -100,6 +100,10 @@ def run_tests():
             assert r_ai_st.json()["provider"] == "gemini"
             assert r_ai_st.json()["daily_limit"] == 75
 
+            r_kb = client.get("/api/group/settings/keybackup", headers=headers)
+            assert r_kb.status_code == 200, r_kb.text
+            assert r_kb.json()["keys"]["gemini_api_key"] == "AIzaTestKey1234567890"
+
             # Rimuovi la chiave fittizia per testare i flussi AI locali senza chiamate esterne
             r_set_clr = client.patch(
                 "/api/group/settings",

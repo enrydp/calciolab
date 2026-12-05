@@ -242,6 +242,31 @@ def get_settings_endpoint(
     return _serialize_group_settings(gs)
 
 
+@router.get("/settings/keybackup")
+def export_keybackup_endpoint(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    gs = get_or_create_group_settings(db)
+    return {
+        "app": "Calcio Lab",
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "keys": {
+            "gemini_api_key": gs.gemini_api_key or "",
+            "gemini_model": gs.gemini_model or "gemini-2.5-flash",
+            "openai_api_key": gs.openai_api_key or "",
+            "openai_model": gs.openai_model or "gpt-4o-mini",
+            "the_odds_api_key": gs.the_odds_api_key or "",
+            "football_data_api_key": gs.football_data_api_key or "",
+            "api_football_key": gs.api_football_key or "",
+            "ai_daily_limit": gs.ai_daily_limit or 50,
+            "telegram_bot_token": gs.telegram_bot_token or "",
+            "telegram_chat_id": gs.telegram_chat_id or "",
+        },
+    }
+
+
 @router.patch("/settings")
 def update_settings_endpoint(
     payload: GroupSettingsUpdateRequest,

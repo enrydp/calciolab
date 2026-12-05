@@ -5,12 +5,86 @@
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     background-color: #020617;
     color: #f1f5f9;
+    transition: background-color 0.2s ease, color 0.2s ease;
   }
 
   .font-mono-num {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* ==================== TEMA CHIARO ==================== */
+html.theme-light {
+  color-scheme: light;
+  --color-slate-950: #f1f5f9;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #e2e8f0;
+  --color-slate-700: #cbd5e1;
+  --color-slate-600: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-400: #475569;
+  --color-slate-300: #334155;
+  --color-slate-200: #1e293b;
+  --color-slate-100: #0f172a;
+
+  /* Contrasto testo su sfondi chiari */
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-950: #ecfdf5;
+  --color-teal-950: #f0fdfa;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-sky-200: #075985;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+}
+
+html.theme-light body {
+  background-color: #f1f5f9;
+  color: #0f172a;
+}
+
+/* Mantiene leggibili i testi .text-white su card chiare, preservando bianco su pulsanti/avatar colorati */
+html.theme-light .text-white {
+  color: #0f172a;
+}
+
+html.theme-light .bg-emerald-600,
+html.theme-light .bg-emerald-500,
+html.theme-light .bg-rose-600,
+html.theme-light .bg-sky-600,
+html.theme-light .bg-amber-600,
+html.theme-light .bg-gradient-to-br,
+html.theme-light [style*="background-color"] {
+  color: #ffffff;
+}
+
+html.theme-light .bg-emerald-600 .text-white,
+html.theme-light .bg-emerald-500 .text-white,
+html.theme-light .bg-rose-600 .text-white,
+html.theme-light .bg-sky-600 .text-white,
+html.theme-light .bg-gradient-to-br .text-white,
+html.theme-light .bg-emerald-600.text-white,
+html.theme-light .bg-emerald-500.text-white,
+html.theme-light .bg-rose-600.text-white,
+html.theme-light .bg-sky-600.text-white,
+html.theme-light [style*="background-color"].text-white {
+  color: #ffffff;
+}
+
+html.theme-light .bg-slate-800.text-white,
+html.theme-light .bg-slate-800:hover.text-white {
+  color: #0f172a;
+}
+
+html.theme-light .hover\:bg-emerald-600:hover.text-white {
+  color: #ffffff;
 }
 
 /* Custom scrollbar */
@@ -27,4 +101,14 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
+}
+
+html.theme-light ::-webkit-scrollbar-track {
+  background: #e2e8f0;
+}
+html.theme-light ::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+}
+html.theme-light ::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
 }

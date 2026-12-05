@@ -14,8 +14,11 @@ import {
   Menu,
   X,
   Settings,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { apiFetch, getToken, setToken } from './api';
+import { applyTheme, AppTheme, getSavedTheme } from './theme';
 import { NotificationItem, User } from './types';
 import { AuthView } from './components/AuthView';
 import { MatchesView } from './components/MatchesView';
@@ -53,6 +56,13 @@ export default function App() {
   // Prefill rapido da scheda partita -> registro personale
   const [quickPrefill, setQuickPrefill] = useState<QuickBetPrefill | null>(null);
   const [openSettingsCounter, setOpenSettingsCounter] = useState(0);
+  const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
 
   useEffect(() => {
     const token = getToken();
@@ -120,7 +130,13 @@ export default function App() {
   }
 
   if (!user) {
-    return <AuthView onAuthSuccess={(u) => setUser(u)} />;
+    return (
+      <AuthView
+        onAuthSuccess={(u) => setUser(u)}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+      />
+    );
   }
 
   return (
@@ -177,6 +193,14 @@ export default function App() {
 
           {/* Azioni utente + Notifiche */}
           <div className="flex items-center gap-2 relative">
+            <button
+              onClick={toggleTheme}
+              title={theme === 'dark' ? 'Passa al tema chiaro' : 'Passa al tema scuro'}
+              className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-amber-400 transition"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
             <button
               onClick={() => {
                 setActiveTab('group');
@@ -319,6 +343,8 @@ export default function App() {
             onEnablePush={handleEnablePush}
             pushPermission={pushPermission}
             openSettingsCounter={openSettingsCounter}
+            theme={theme}
+            onChangeTheme={setTheme}
           />
         )}
         {activeTab === 'ai' && (
