@@ -29,17 +29,10 @@ jobs:
       - name: Build bundle for GitHub Pages
         working-directory: frontend
         env:
-          VITE_API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL || vars.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL }}
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL || 'https://calciolab-api.onrender.com' }}
+          VITE_STATIC_MODE: 'false'
           VITE_BASE_PATH: '/calciolab/'
-        run: |
-          if [ -n "$VITE_API_BASE_URL" ]; then
-            export VITE_STATIC_MODE=false
-            echo "Building connected to backend server"
-          else
-            export VITE_STATIC_MODE=true
-            echo "Building in standalone browser mode (API_BASE_URL not set)"
-          fi
-          npm run build
+        run: npm run build
 
       - name: Publish to gh-pages branch
         run: |
