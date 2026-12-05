@@ -21,6 +21,7 @@ import {
   XCircle,
   AlertTriangle,
   RefreshCw,
+  Users,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AppTheme } from '../theme';
@@ -51,6 +52,7 @@ export const GroupView: React.FC<Props> = ({
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [board, setBoard] = useState<BoardItem[]>([]);
   const [invites, setInvites] = useState<InviteCode[]>([]);
+  const [members, setMembers] = useState<User[]>([]);
   const [settings, setSettings] = useState<GroupSettings | null>(null);
   const [commentInputs, setCommentInputs] = useState<Record<number, string>>({});
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -92,11 +94,13 @@ export const GroupView: React.FC<Props> = ({
   };
 
   const loadInvitesAndSettings = async () => {
-    const [invRes, setRes] = await Promise.all([
+    const [invRes, setRes, memRes] = await Promise.all([
       apiFetch<InviteCode[]>('/api/auth/invites'),
       apiFetch<GroupSettings>('/api/group/settings'),
+      apiFetch<User[]>('/api/auth/members').catch(() => [] as User[]),
     ]);
     setInvites(invRes);
+    setMembers(memRes);
     setSettings(setRes);
     setTgEnabled(setRes.telegram_enabled);
     setTgChatId(setRes.telegram_chat_id || '');
@@ -1110,6 +1114,49 @@ export const GroupView: React.FC<Props> = ({
           </div>
 
           <div className="grid lg:grid-cols-2 gap-5">
+            {/* Membri del Gruppo */}
+            <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-3 lg:col-span-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-400" />
+                    Membri Registrati ({members.length})
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Tutti gli utenti iscritti nel gruppo condiviso (nome utente, ruolo e bookmaker preferito).
+                  </p>
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {members.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="w-8 h-8 rounded-full inline-flex items-center justify-center text-xs font-bold text-white shrink-0"
+                        style={{ backgroundColor: m.avatar_color }}
+                      >
+                        {m.username.slice(0, 1).toUpperCase()}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate flex items-center gap-1.5">
+                          <span>{m.username}</span>
+                          {m.is_admin && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                              Admin
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400">{m.favorite_bookmaker}</div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
           {/* Codici invito */}
           <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">

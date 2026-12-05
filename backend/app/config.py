@@ -24,6 +24,12 @@ class Settings:
     if DATABASE_URL.startswith("sqlite:///./"):
         rel = DATABASE_URL.replace("sqlite:///./", "")
         DATABASE_URL = f"sqlite:///{(ROOT_DIR / 'backend' / rel).as_posix()}"
+    elif DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL[len("postgres://"):]
+    elif DATABASE_URL.startswith("postgresql://"):
+        DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL[len("postgresql://"):]
+
+    CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "https://enrydp.github.io").strip()
 
     INITIAL_INVITE_CODE: str = os.getenv("INITIAL_INVITE_CODE", "CALCIOLAB2026")
 

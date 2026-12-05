@@ -1387,6 +1387,10 @@ export async function handleLocalApi<T = any>(
     return stripUser(currentUser) as T;
   }
 
+  if (path === '/api/auth/members' && method === 'GET') {
+    return db.users.map(stripUser) as T;
+  }
+
   if (path === '/api/auth/invites' && method === 'GET') {
     return [...db.invites].reverse() as T;
   }

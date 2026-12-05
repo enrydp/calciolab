@@ -2,9 +2,12 @@ import { handleLocalApi } from './local/browserBackend';
 
 const TOKEN_KEY = 'calciolab_token';
 
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
 export const IS_STATIC_MODE =
-  import.meta.env.VITE_STATIC_MODE === 'true' ||
-  (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io'));
+  !API_BASE_URL &&
+  (import.meta.env.VITE_STATIC_MODE === 'true' ||
+    (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')));
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -42,7 +45,18 @@ export async function apiFetch<T = any>(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const resp = await fetch(path, { ...options, headers });
+  const targetUrl = API_BASE_URL ? `${API_BASE_URL}${path}` : path;
+  let resp: Response;
+  try {
+    resp = await fetch(targetUrl, { ...options, headers });
+  } catch {
+    throw new Error(
+      API_BASE_URL
+        ? 'Server backend non raggiungibile o in fase di risveglio (su Render Free attende ~30-50s al primo accesso). Riprova tra pochi secondi.'
+        : 'Impossibile contattare il server backend.'
+    );
+  }
+
   if (resp.status === 401) {
     setToken(null);
   }
