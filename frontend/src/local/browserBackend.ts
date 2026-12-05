@@ -2028,6 +2028,10 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     const maxPicks = Math.max(1, Math.min(6, Number(body.max_picks || 3)));
     const bankroll = Math.max(5, Number(body.bankroll || 100));
     const leagueFilter = body.league_name ? String(body.league_name).trim() : null;
+    const explicitIds: number[] = Array.isArray(body.match_ids)
+      ? body.match_ids.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n)).slice(0, 6)
+      : [];
+    const effectiveMax = explicitIds.length > 0 ? explicitIds.length : maxPicks;
 
     const nowMs = Date.now();
     let poolMatches = db.matches.filter((m) => m.status !== 'FINISHED' && Date.parse(m.commence_time) > nowMs);
@@ -2035,7 +2039,10 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     if (!poolMatches.length) poolMatches = [...db.matches];
 
     const available_leagues = Array.from(new Set(poolMatches.map((m) => m.league_name))).sort();
-    if (leagueFilter && leagueFilter.toUpperCase() !== 'ALL') {
+    if (explicitIds.length > 0) {
+      const wanted = new Set(explicitIds);
+      poolMatches = db.matches.filter((m) => wanted.has(m.id));
+    } else if (leagueFilter && leagueFilter.toUpperCase() !== 'ALL') {
       poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
     }
 
@@ -2066,7 +2073,7 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
             if (!c) continue;
             const prob = pInfo.prob;
             const edge = round((prob * c.best_odds - 1) * 100, 2);
-            if (prob >= 0.48 && edge >= -2.5) {
+            if (explicitIds.length > 0 || (prob >= 0.48 && edge >= -2.5)) {
               const kf = ((c.best_odds - 1) * prob - (1 - prob)) / Math.max(c.best_odds - 1, 0.01);
               vbs.push({
                 market: mktCode,
@@ -2166,7 +2173,7 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       if (used.has(c.match_id)) continue;
       used.add(c.match_id);
       selected.push(c);
-      if (selected.length >= maxPicks) break;
+      if (selected.length >= effectiveMax) break;
     }
 
     let accumulator: AiRecommendationsResponse['accumulator'] = null;

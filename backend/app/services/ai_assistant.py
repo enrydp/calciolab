@@ -316,8 +316,9 @@ def _build_local_news_summary(
 
 def _collect_upcoming_analyses(
     db: Session,
-    limit: int = 15,
+    limit: int = 30,
     league_name: str | None = None,
+    match_ids: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, str], list[str]]:
     now = datetime.now(timezone.utc)
     all_matches = (
@@ -338,19 +339,33 @@ def _collect_upcoming_analyses(
 
     available_leagues = sorted({m.league_name for m in all_matches if m.league_name})
 
-    filtered = all_matches
-    if league_name and league_name.strip() and league_name.upper() != "ALL":
-        target = league_name.strip().lower()
-        filtered = [m for m in all_matches if m.league_name.lower() == target]
+    if match_ids:
+        wanted = set(match_ids)
+        # Cerca anche tra tutti i match in DB se l'utente ha selezionato id specifici
+        selected_matches = [m for m in all_matches if m.id in wanted]
+        if len(selected_matches) < len(wanted):
+            extra = db.query(Match).filter(Match.id.in_(wanted)).all()
+            seen = {m.id for m in selected_matches}
+            for em in extra:
+                if em.id not in seen:
+                    selected_matches.append(em)
+        # Mantieni l'ordine scelto dall'utente
+        order_idx = {mid: idx for idx, mid in enumerate(match_ids)}
+        selected_matches.sort(key=lambda m: order_idx.get(m.id, 999))
+    else:
+        filtered = all_matches
+        if league_name and league_name.strip() and league_name.upper() != "ALL":
+            target = league_name.strip().lower()
+            filtered = [m for m in all_matches if m.league_name.lower() == target]
+        selected_matches = filtered[:limit]
 
-    selected_matches = filtered[:limit]
     team_stats = db.query(TeamStats).all()
     analyzed: list[dict[str, Any]] = []
-    match_ids = [m.id for m in selected_matches]
+    sel_ids = [m.id for m in selected_matches]
 
     news_map: dict[int, str] = {}
-    if match_ids:
-        cached_news = db.query(AiNewsSummary).filter(AiNewsSummary.match_id.in_(match_ids)).all()
+    if sel_ids:
+        cached_news = db.query(AiNewsSummary).filter(AiNewsSummary.match_id.in_(sel_ids)).all()
         for cn in cached_news:
             news_map[cn.match_id] = cn.summary_text
 
@@ -406,6 +421,7 @@ async def generate_bet_recommendations(
     max_picks: int = 3,
     bankroll: float = 100.0,
     league_name: str | None = None,
+    match_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     profile = risk_profile.strip().upper()
     if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
@@ -415,8 +431,11 @@ async def generate_bet_recommendations(
     if mode not in ("SINGOLE", "MULTIPLA"):
         mode = "SINGOLE"
 
+    explicit_ids = [int(mid) for mid in (match_ids or [])][:6]
+    effective_max = len(explicit_ids) if explicit_ids else max_picks
+
     analyzed, news_map, available_leagues = _collect_upcoming_analyses(
-        db, limit=25, league_name=league_name
+        db, limit=30, league_name=league_name, match_ids=explicit_ids or None
     )
 
     # Costruisci pool candidati (max 1 selezione migliore per partita per evitare correlazioni)
@@ -428,8 +447,10 @@ async def generate_bet_recommendations(
         }
         pool: list[dict[str, Any]] = list(a.get("value_bets", []))
 
-        # Se mancano value bet pure, aggiungi come riserva le selezioni ad alta probabilità vicino al fair
+        # Se mancano value bet pure (o la partita è stata scelta manualmente dall'utente),
+        # aggiungi le selezioni migliori disponibili dai mercati con quote
         if not pool:
+            fallback_items: list[dict[str, Any]] = []
             for mkt_code, sels in a["poisson"]["markets"].items():
                 cons_map = a["markets"].get(mkt_code, {}).get("consensus", {})
                 for sel, p_info in sels.items():
@@ -439,23 +460,27 @@ async def generate_bet_recommendations(
                     prob = float(p_info["prob"])
                     best_odd = float(c["best_odds"])
                     edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
-                    if prob >= 0.48 and edge_pct >= -2.5:
-                        kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
-                        pool.append({
-                            "market": mkt_code,
-                            "selection": sel,
-                            "model_prob_pct": round(prob * 100.0, 2),
-                            "model_fair_odds": p_info["fair_odds"],
-                            "market_fair_prob_pct": c["fair_prob_pct"],
-                            "market_fair_odds": c["fair_odds"],
-                            "best_odds": best_odd,
-                            "best_bookmaker": c["best_bookmaker"],
-                            "ev_product": round(prob * best_odd, 4),
-                            "edge_pct": edge_pct,
-                            "confidence": "Medio" if prob >= 0.55 else "Basso",
-                            "confidence_score": 58 if prob >= 0.55 else 42,
-                            "kelly_quarter_pct": round(max(0.0, kelly_full * 0.25) * 100.0, 2),
-                        })
+                    kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
+                    item = {
+                        "market": mkt_code,
+                        "selection": sel,
+                        "model_prob_pct": round(prob * 100.0, 2),
+                        "model_fair_odds": p_info["fair_odds"],
+                        "market_fair_prob_pct": c["fair_prob_pct"],
+                        "market_fair_odds": c["fair_odds"],
+                        "best_odds": best_odd,
+                        "best_bookmaker": c["best_bookmaker"],
+                        "ev_product": round(prob * best_odd, 4),
+                        "edge_pct": edge_pct,
+                        "confidence": "Medio" if prob >= 0.55 and edge_pct >= -1.5 else "Basso",
+                        "confidence_score": 58 if prob >= 0.55 and edge_pct >= -1.5 else 40,
+                        "kelly_quarter_pct": round(max(0.0, kelly_full * 0.25) * 100.0, 2),
+                    }
+                    if explicit_ids or (prob >= 0.48 and edge_pct >= -2.5):
+                        fallback_items.append(item)
+            if fallback_items:
+                fallback_items.sort(key=lambda x: (x["edge_pct"], x["model_prob_pct"]), reverse=True)
+                pool.extend(fallback_items[:3])
 
         for vb in pool:
             odds = float(vb["best_odds"])
@@ -528,7 +553,7 @@ async def generate_bet_recommendations(
             continue
         used_matches.add(c["match_id"])
         selected.append(c)
-        if len(selected) >= max_picks:
+        if len(selected) >= effective_max:
             break
 
     accumulator: dict[str, Any] | None = None
@@ -678,7 +703,7 @@ async def chat_with_assistant(
     history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     # Raccogli dati strutturati reali dal DB
-    analyzed, news_map, _ = _collect_upcoming_analyses(db, limit=15)
+    analyzed, news_map, _ = _collect_upcoming_analyses(db, limit=30)
 
     user_stats = compute_user_stats(user.bets)
     leaderboard = compute_group_leaderboard(db)

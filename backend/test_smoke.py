@@ -232,6 +232,22 @@ def run_tests():
             rec_m = r_rec_m.json()
             assert rec_m["accumulator"] is not None and rec_m["accumulator"]["combined_odds"] > 1.0
 
+            # Test selezione esplicita di partite/squadre
+            picked_ids = [matches[0]["id"], matches[1]["id"]]
+            r_rec_sel = client.post(
+                "/api/ai/recommendations",
+                headers=headers,
+                json={
+                    "risk_profile": "BILANCIATO",
+                    "bet_mode": "SINGOLE",
+                    "bankroll": 100.0,
+                    "match_ids": picked_ids,
+                },
+            )
+            assert r_rec_sel.status_code == 200, r_rec_sel.text
+            got_ids = {p["match_id"] for p in r_rec_sel.json()["picks"]}
+            assert got_ids == set(picked_ids), f"Expected {picked_ids}, got {got_ids}"
+
             r_parse = client.post(
                 "/api/ai/parse-slip/text",
                 headers=headers,

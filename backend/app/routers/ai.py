@@ -67,6 +67,7 @@ async def ai_recommendations(
             max_picks=payload.max_picks,
             bankroll=payload.bankroll,
             league_name=payload.league_name,
+            match_ids=payload.match_ids,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))

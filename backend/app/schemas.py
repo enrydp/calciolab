@@ -116,6 +116,7 @@ class AiRecommendationsRequest(BaseModel):
     max_picks: int = Field(default=3, ge=1, le=6)
     bankroll: float = Field(default=100.0, gt=0.0, le=1000000.0)
     league_name: str | None = Field(default=None, max_length=80)
+    match_ids: list[int] | None = Field(default=None, max_length=6)
 
 
 class AiSlipParseTextRequest(BaseModel):
