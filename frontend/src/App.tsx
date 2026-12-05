@@ -65,6 +65,14 @@ export default function App() {
   const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
 
   useEffect(() => {
+    const onExpired = () => {
+      setUser(null);
+    };
+    window.addEventListener('calciolab:auth-expired', onExpired);
+    return () => window.removeEventListener('calciolab:auth-expired', onExpired);
+  }, []);
+
+  useEffect(() => {
     const token = getToken();
     if (!token) {
       setCheckingAuth(false);

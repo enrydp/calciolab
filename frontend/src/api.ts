@@ -1,13 +1,13 @@
 import { handleLocalApi } from './local/browserBackend';
 
-const TOKEN_KEY = 'calciolab_token';
-
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
 export const IS_STATIC_MODE =
   !API_BASE_URL &&
   (import.meta.env.VITE_STATIC_MODE === 'true' ||
     (typeof window !== 'undefined' && window.location.hostname.endsWith('github.io')));
+
+const TOKEN_KEY = IS_STATIC_MODE ? 'calciolab_static_token' : 'calciolab_server_token';
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -21,22 +21,36 @@ export function setToken(token: string | null) {
   }
 }
 
+function handleUnauthorized(path: string, sentToken: string | null) {
+  if (path.startsWith('/api/auth/login') || path.startsWith('/api/auth/register')) {
+    return;
+  }
+  // Cancella il token solo se corrisponde a quello inviato (evita di cancellare un login più recente)
+  if (!sentToken || getToken() === sentToken) {
+    setToken(null);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('calciolab:auth-expired'));
+    }
+  }
+}
+
 export async function apiFetch<T = any>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const token = getToken();
+
   if (IS_STATIC_MODE) {
     try {
-      return await handleLocalApi<T>(path, options, getToken());
+      return await handleLocalApi<T>(path, options, token);
     } catch (err: any) {
       if (err?.status === 401) {
-        setToken(null);
+        handleUnauthorized(path, token);
       }
       throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
-  const token = getToken();
   const headers = new Headers(options.headers || {});
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -58,7 +72,7 @@ export async function apiFetch<T = any>(
   }
 
   if (resp.status === 401) {
-    setToken(null);
+    handleUnauthorized(path, token);
   }
   if (!resp.ok) {
     let detail = `Errore HTTP ${resp.status}`;
