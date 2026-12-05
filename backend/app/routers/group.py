@@ -1,6 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
+import httpx
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_admin
@@ -265,6 +266,139 @@ def export_keybackup_endpoint(
             "telegram_chat_id": gs.telegram_chat_id or "",
         },
     }
+
+
+@router.post("/settings/test-keys")
+async def test_api_keys_endpoint(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    gs = get_or_create_group_settings(db)
+    results: dict[str, dict] = {}
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        # 1. Google Gemini (endpoint metadati modello: 0 token consumati)
+        gem_key = (gs.gemini_api_key or "").strip()
+        gem_model = (gs.gemini_model or "gemini-2.5-flash").strip()
+        if not gem_key:
+            results["gemini"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{gem_model}",
+                    params={"key": gem_key},
+                )
+                if resp.status_code == 200:
+                    results["gemini"] = {"status": "ok", "ok": True, "message": f"Valida ({gem_model})"}
+                else:
+                    results["gemini"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave o modello non valido (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["gemini"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 2. OpenAI (lista modelli: 0 token consumati)
+        oai_key = (gs.openai_api_key or "").strip()
+        if not oai_key:
+            results["openai"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.openai.com/v1/models",
+                    headers={"Authorization": f"Bearer {oai_key}"},
+                )
+                if resp.status_code == 200:
+                    results["openai"] = {"status": "ok", "ok": True, "message": "Valida"}
+                else:
+                    results["openai"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["openai"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 3. The Odds API (/v4/sports: 0 crediti consumati)
+        odds_key = (gs.the_odds_api_key or "").strip()
+        if not odds_key:
+            results["the_odds_api"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.the-odds-api.com/v4/sports/",
+                    params={"apiKey": odds_key},
+                )
+                if resp.status_code == 200:
+                    rem = resp.headers.get("x-requests-remaining")
+                    msg = f"Valida ({rem} crediti residui)" if rem else "Valida"
+                    results["the_odds_api"] = {"status": "ok", "ok": True, "message": msg}
+                else:
+                    results["the_odds_api"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["the_odds_api"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 4. Football-Data.org
+        fd_key = (gs.football_data_api_key or "").strip()
+        if not fd_key:
+            results["football_data"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.football-data.org/v4/competitions/SA",
+                    headers={"X-Auth-Token": fd_key},
+                )
+                if resp.status_code == 200:
+                    results["football_data"] = {"status": "ok", "ok": True, "message": "Valida (Serie A accessibile)"}
+                else:
+                    results["football_data"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["football_data"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 5. API-Football (/status: 0 richieste consumate)
+        apif_key = (gs.api_football_key or "").strip()
+        if not apif_key:
+            results["api_football"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://v3.football.api-sports.io/status",
+                    headers={"x-apisports-key": apif_key},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    errs = payload.get("errors")
+                    if errs and (isinstance(errs, dict) and len(errs) > 0 or isinstance(errs, list) and len(errs) > 0):
+                        results["api_football"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave rifiutata: {str(errs)[:80]}",
+                        }
+                    else:
+                        req_info = payload.get("response", {}).get("requests", {})
+                        cur = req_info.get("current")
+                        lim = req_info.get("limit_day")
+                        msg = f"Valida ({cur}/{lim} oggi)" if cur is not None and lim is not None else "Valida"
+                        results["api_football"] = {"status": "ok", "ok": True, "message": msg}
+                else:
+                    results["api_football"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["api_football"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+    return {"checked_at": datetime.now(timezone.utc).isoformat(), "results": results}
 
 
 @router.patch("/settings")

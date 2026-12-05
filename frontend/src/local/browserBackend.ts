@@ -1778,6 +1778,128 @@ export async function handleLocalApi<T = any>(
     } as T;
   }
 
+  if (path === '/api/group/settings/test-keys' && method === 'POST') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const s = db.settings;
+    const results: Record<string, { status: 'ok' | 'error' | 'warning' | 'missing'; ok: boolean; message: string }> = {};
+
+    // 1. Gemini (0 token)
+    const gemKey = s.gemini_api_key.trim();
+    const gemModel = (s.gemini_model || 'gemini-2.5-flash').trim();
+    if (!gemKey) {
+      results.gemini = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gemModel)}?key=${encodeURIComponent(gemKey)}`
+        );
+        results.gemini = r.ok
+          ? { status: 'ok', ok: true, message: `Valida (${gemModel})` }
+          : { status: 'error', ok: false, message: `Chiave o modello non valido (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.gemini = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    // 2. OpenAI (0 token)
+    const oaiKey = s.openai_api_key.trim();
+    if (!oaiKey) {
+      results.openai = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch('https://api.openai.com/v1/models', {
+          headers: { Authorization: `Bearer ${oaiKey}` },
+        });
+        results.openai = r.ok
+          ? { status: 'ok', ok: true, message: 'Valida' }
+          : { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.openai = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    // 3. The Odds API (/v4/sports: 0 crediti)
+    const oddsKey = s.the_odds_api_key.trim();
+    if (!oddsKey) {
+      results.the_odds_api = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch(`https://api.the-odds-api.com/v4/sports/?apiKey=${encodeURIComponent(oddsKey)}`);
+        if (r.ok) {
+          const rem = r.headers.get('x-requests-remaining');
+          results.the_odds_api = {
+            status: 'ok',
+            ok: true,
+            message: rem ? `Valida (${rem} crediti residui)` : 'Valida',
+          };
+        } else {
+          results.the_odds_api = { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+        }
+      } catch (e: any) {
+        results.the_odds_api = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    // 4. Football-Data.org
+    const fdKey = s.football_data_api_key.trim();
+    if (!fdKey) {
+      results.football_data = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch('https://api.football-data.org/v4/competitions/SA', {
+          headers: { 'X-Auth-Token': fdKey },
+        });
+        results.football_data = r.ok
+          ? { status: 'ok', ok: true, message: 'Valida (Serie A accessibile)' }
+          : { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+      } catch {
+        results.football_data = {
+          status: 'warning',
+          ok: false,
+          message: 'Bloccata da CORS su GitHub Pages (usa API-Football su web, o avvia in locale con start.bat)',
+        };
+      }
+    }
+
+    // 5. API-Football (/status: 0 richieste)
+    const apifKey = s.api_football_key.trim();
+    if (!apifKey) {
+      results.api_football = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch('https://v3.football.api-sports.io/status', {
+          headers: { 'x-apisports-key': apifKey },
+        });
+        if (r.ok) {
+          const payload = await r.json();
+          const errs = payload?.errors;
+          const hasErr =
+            errs && ((Array.isArray(errs) && errs.length > 0) || (!Array.isArray(errs) && Object.keys(errs).length > 0));
+          if (hasErr) {
+            results.api_football = {
+              status: 'error',
+              ok: false,
+              message: `Chiave rifiutata: ${JSON.stringify(errs).slice(0, 80)}`,
+            };
+          } else {
+            const reqInfo = payload?.response?.requests;
+            const msg =
+              reqInfo?.current != null && reqInfo?.limit_day != null
+                ? `Valida (${reqInfo.current}/${reqInfo.limit_day} oggi)`
+                : 'Valida';
+            results.api_football = { status: 'ok', ok: true, message: msg };
+          }
+        } else {
+          results.api_football = { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+        }
+      } catch (e: any) {
+        results.api_football = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    return { checked_at: new Date().toISOString(), results } as T;
+  }
+
   if (path === '/api/group/settings' && method === 'PATCH') {
     if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
     const body = readBody();

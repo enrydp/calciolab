@@ -17,6 +17,10 @@ import {
   Upload,
   Sun,
   Moon,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AppTheme } from '../theme';
@@ -69,6 +73,10 @@ export const GroupView: React.FC<Props> = ({
   const [apifKey, setApifKey] = useState('');
   const [apiKeysMsg, setApiKeysMsg] = useState<string | null>(null);
   const [savingApiKeys, setSavingApiKeys] = useState(false);
+  const [testingKeys, setTestingKeys] = useState(false);
+  const [keyChecks, setKeyChecks] = useState<
+    Record<string, { status: 'ok' | 'error' | 'warning' | 'missing'; ok: boolean; message: string }>
+  >({});
   const keyBackupInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadLeaderboard = async () => {
@@ -199,19 +207,65 @@ export const GroupView: React.FC<Props> = ({
     setApifKey('');
   };
 
+  const runVerifyApiKeys = async () => {
+    setTestingKeys(true);
+    try {
+      const res = await apiFetch<{
+        checked_at: string;
+        results: Record<string, { status: 'ok' | 'error' | 'warning' | 'missing'; ok: boolean; message: string }>;
+      }>('/api/group/settings/test-keys', { method: 'POST' });
+      setKeyChecks(res.results || {});
+      const configured = Object.values(res.results || {}).filter((r) => r.status !== 'missing');
+      const okCount = configured.filter((r) => r.ok).length;
+      if (!configured.length) {
+        setApiKeysMsg('Nessuna chiave API inserita da verificare.');
+      } else if (okCount === configured.length) {
+        setApiKeysMsg(`Verifica completata: tutte le ${okCount} chiavi configurate sono valide e funzionanti!`);
+      } else {
+        setApiKeysMsg(
+          `Verifica completata: ${okCount}/${configured.length} chiavi valide. Controlla i dettagli accanto a ciascuna chiave.`
+        );
+      }
+    } catch (err: any) {
+      setApiKeysMsg(err.message || 'Errore durante la verifica delle chiavi API.');
+    } finally {
+      setTestingKeys(false);
+    }
+  };
+
+  const handleTestApiKeysClick = async () => {
+    setApiKeysMsg(null);
+    if (geminiKey.trim() || openaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+      setSavingApiKeys(true);
+      try {
+        await savePendingApiKeys();
+        await loadInvitesAndSettings();
+      } catch (err: any) {
+        setApiKeysMsg(err.message || 'Errore nel salvataggio prima della verifica.');
+        setSavingApiKeys(false);
+        return;
+      } finally {
+        setSavingApiKeys(false);
+      }
+    }
+    await runVerifyApiKeys();
+  };
+
   const handleSaveApiKeys = async (e: React.FormEvent) => {
     e.preventDefault();
     setApiKeysMsg(null);
     setSavingApiKeys(true);
     try {
       await savePendingApiKeys();
-      setApiKeysMsg('Chiavi API salvate e attivate subito (nessun riavvio necessario).');
       await loadInvitesAndSettings();
     } catch (err: any) {
       setApiKeysMsg(err.message || 'Errore nel salvataggio delle chiavi API.');
+      setSavingApiKeys(false);
+      return;
     } finally {
       setSavingApiKeys(false);
     }
+    await runVerifyApiKeys();
   };
 
   const handleDownloadKeyBackup = async () => {
@@ -276,8 +330,8 @@ export const GroupView: React.FC<Props> = ({
         method: 'PATCH',
         body: JSON.stringify(payload),
       });
-      setApiKeysMsg('Chiavi API ripristinate da keybackup.json e attivate subito!');
       await loadInvitesAndSettings();
+      await runVerifyApiKeys();
     } catch (err: any) {
       setApiKeysMsg(err.message || 'Impossibile leggere il file keybackup.json.');
     } finally {
@@ -308,6 +362,33 @@ export const GroupView: React.FC<Props> = ({
     }
   };
 
+  const renderKeyCheckBadge = (keyId: string) => {
+    const info = keyChecks[keyId];
+    if (!info || info.status === 'missing') return null;
+    if (info.status === 'ok') {
+      return (
+        <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span>{info.message}</span>
+        </div>
+      );
+    }
+    if (info.status === 'warning') {
+      return (
+        <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] font-semibold text-amber-200">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>{info.message}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] font-semibold text-rose-300">
+        <XCircle className="w-3.5 h-3.5 shrink-0" />
+        <span>{info.message}</span>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-5">
       {/* Sub-navigation */}
@@ -319,7 +400,34 @@ export const GroupView: React.FC<Props> = ({
             { id: 'settings', label: 'Impostazioni & API Key', icon: KeyRound },
           ].map((t) => {
             const Icon = t.icon;
-            return (
+            const renderKeyCheckBadge = (keyId: string) => {
+    const info = keyChecks[keyId];
+    if (!info || info.status === 'missing') return null;
+    if (info.status === 'ok') {
+      return (
+        <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span>{info.message}</span>
+        </div>
+      );
+    }
+    if (info.status === 'warning') {
+      return (
+        <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] font-semibold text-amber-200">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>{info.message}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] font-semibold text-rose-300">
+        <XCircle className="w-3.5 h-3.5 shrink-0" />
+        <span>{info.message}</span>
+      </div>
+    );
+  };
+
+  return (
               <button
                 key={t.id}
                 onClick={() => setSubTab(t.id as any)}
@@ -756,6 +864,7 @@ export const GroupView: React.FC<Props> = ({
                         className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
                       />
                     </div>
+                    {renderKeyCheckBadge('gemini')}
                   </div>
 
                   {/* OpenAI */}
@@ -803,6 +912,7 @@ export const GroupView: React.FC<Props> = ({
                         className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
                       />
                     </div>
+                    {renderKeyCheckBadge('openai')}
                   </div>
                 </div>
 
@@ -859,6 +969,7 @@ export const GroupView: React.FC<Props> = ({
                       placeholder={settings?.the_odds_api_configured ? '•••••••• (attiva)' : 'Chiave quote live'}
                       className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num"
                     />
+                    {renderKeyCheckBadge('the_odds_api')}
                   </div>
 
                   <div>
@@ -889,6 +1000,7 @@ export const GroupView: React.FC<Props> = ({
                       placeholder={settings?.football_data_configured ? '•••••••• (attiva)' : 'Chiave classifiche'}
                       className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num"
                     />
+                    {renderKeyCheckBadge('football_data')}
                   </div>
 
                   <div>
@@ -919,6 +1031,7 @@ export const GroupView: React.FC<Props> = ({
                       placeholder={settings?.api_football_configured ? '•••••••• (attiva)' : 'Alternativa stats'}
                       className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num"
                     />
+                    {renderKeyCheckBadge('api_football')}
                   </div>
                 </div>
               </div>
@@ -927,15 +1040,25 @@ export const GroupView: React.FC<Props> = ({
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="submit"
-                    disabled={savingApiKeys}
+                    disabled={savingApiKeys || testingKeys}
                     className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
                   >
-                    {savingApiKeys ? 'Salvataggio...' : 'Salva Chiavi API'}
+                    {savingApiKeys ? 'Salvataggio...' : testingKeys ? 'Verifica in corso...' : 'Salva e Verifica Chiavi'}
                   </button>
 
                   <button
                     type="button"
-                    disabled={savingApiKeys}
+                    disabled={savingApiKeys || testingKeys}
+                    onClick={handleTestApiKeysClick}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold border border-slate-700 transition"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${testingKeys ? 'animate-spin' : ''}`} />
+                    Verifica Chiavi
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={savingApiKeys || testingKeys}
                     onClick={handleDownloadKeyBackup}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold border border-slate-700 transition"
                   >

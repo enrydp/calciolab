@@ -114,6 +114,10 @@ def run_tests():
             assert r_set_clr.json()["gemini_configured"] is False
             assert r_set_clr.json()["active_ai_provider"] is None
 
+            r_tk = client.post("/api/group/settings/test-keys", headers=headers)
+            assert r_tk.status_code == 200, r_tk.text
+            assert r_tk.json()["results"]["gemini"]["status"] == "missing"
+
             # 5. Matches, Poisson, Value Bets, Movements
             r = client.get("/api/matches", headers=headers)
             assert r.status_code == 200, r.text
