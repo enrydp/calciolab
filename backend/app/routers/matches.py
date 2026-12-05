@@ -1,0 +1,169 @@
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.auth import get_current_user
+from app.database import get_db
+from app.models import HistoricalMatch, Match, OddsSnapshot, TeamStats, User
+from app.schemas import BacktestRequest
+from app.services.data_sync import (
+    build_match_analysis,
+    get_sync_status,
+    sync_odds_from_the_odds_api,
+    sync_stats_from_football_api,
+)
+from app.services.notifications import notify_new_value_bets
+from app.services.poisson import run_poisson_backtest
+
+router = APIRouter(prefix="/api/matches", tags=["Partite, Quote e Analisi"])
+
+
+@router.get("")
+def list_matches(
+    league: str | None = Query(default=None),
+    only_value_bets: bool = Query(default=False),
+    min_edge_pct: float = Query(default=2.0, ge=0.0, le=30.0),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    q = db.query(Match).order_by(Match.commence_time.asc())
+    if league and league != "ALL":
+        q = q.filter(Match.league_code == league)
+    matches = q.all()
+    all_stats = db.query(TeamStats).all()
+
+    results = []
+    for m in matches:
+        snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all()
+        analysis = build_match_analysis(m, snaps, all_stats, min_edge_pct=min_edge_pct)
+        if only_value_bets and not analysis["value_bets"]:
+            continue
+        results.append(analysis)
+
+    return {
+        "matches": results,
+        "sync_status": get_sync_status(db),
+    }
+
+
+@router.get("/sync/status")
+def sync_status(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    return get_sync_status(db)
+
+
+@router.post("/sync")
+async def trigger_sync(
+    force: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    odds_res = await sync_odds_from_the_odds_api(db, force=force)
+    stats_res = await sync_stats_from_football_api(db, force=force)
+
+    # Verifica nuove value bet per notifiche
+    matches = db.query(Match).order_by(Match.commence_time.asc()).all()
+    all_stats = db.query(TeamStats).all()
+    analyzed = [
+        build_match_analysis(m, db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all(), all_stats)
+        for m in matches
+    ]
+    alerts_created = await notify_new_value_bets(db, analyzed)
+
+    return {
+        "odds": odds_res,
+        "stats": stats_res,
+        "new_value_bet_alerts": alerts_created,
+        "sync_status": get_sync_status(db),
+    }
+
+
+@router.get("/movements/all")
+def list_all_movements(
+    min_abs_pct: float = Query(default=3.0, ge=0.0, le=50.0),
+    direction: str | None = Query(default=None),  # CALO, RIALZO
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    matches = db.query(Match).order_by(Match.commence_time.asc()).all()
+    all_stats = db.query(TeamStats).all()
+    all_moves = []
+    for m in matches:
+        snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all()
+        analysis = build_match_analysis(m, snaps, all_stats)
+        for mv in analysis["movements"]:
+            if abs(mv["pct_change"]) < min_abs_pct:
+                continue
+            if direction and mv["direction"] != direction:
+                continue
+            all_moves.append(mv)
+
+    all_moves.sort(key=lambda x: abs(x["pct_change"]), reverse=True)
+    return {"movements": all_moves}
+
+
+@router.get("/backtest/options")
+def backtest_options(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    seasons = sorted({r[0] for r in db.query(HistoricalMatch.season).distinct().all()})
+    leagues = sorted(
+        {(r[0], r[1]) for r in db.query(HistoricalMatch.league_code, HistoricalMatch.league_name).distinct().all()}
+    )
+    total = db.query(HistoricalMatch).count()
+    return {
+        "total_historical_matches": total,
+        "seasons": seasons,
+        "leagues": [{"code": c, "name": n} for c, n in leagues],
+    }
+
+
+@router.post("/backtest")
+def execute_backtest(
+    payload: BacktestRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    q = db.query(HistoricalMatch)
+    if payload.league_code and payload.league_code != "ALL":
+        q = q.filter(HistoricalMatch.league_code == payload.league_code)
+    if payload.season and payload.season != "ALL":
+        q = q.filter(HistoricalMatch.season == payload.season)
+    rows = q.order_by(HistoricalMatch.match_date.asc()).all()
+
+    hist_dicts = [
+        {
+            "league_code": r.league_code,
+            "league_name": r.league_name,
+            "season": r.season,
+            "match_date": r.match_date,
+            "home_team": r.home_team,
+            "away_team": r.away_team,
+            "home_goals": r.home_goals,
+            "away_goals": r.away_goals,
+            "odd_1": r.odd_1,
+            "odd_x": r.odd_x,
+            "odd_2": r.odd_2,
+            "odd_over25": r.odd_over25,
+            "odd_under25": r.odd_under25,
+            "odd_btts_yes": r.odd_btts_yes,
+            "odd_btts_no": r.odd_btts_no,
+        }
+        for r in rows
+    ]
+    return run_poisson_backtest(
+        hist_dicts,
+        min_edge_pct=payload.min_edge_pct,
+        market_filter=payload.market,
+        min_history_matches=payload.min_history_matches,
+    )
+
+
+@router.get("/{match_id}")
+def get_match_detail(
+    match_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    match = db.query(Match).filter(Match.id == match_id).first()
+    if not match:
+        raise HTTPException(status_code=404, detail="Partita non trovata.")
+    snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
+    all_stats = db.query(TeamStats).all()
+    return build_match_analysis(match, snaps, all_stats, min_edge_pct=1.0)

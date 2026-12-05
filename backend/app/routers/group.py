@@ -1,0 +1,296 @@
+from collections import defaultdict
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.auth import get_current_user, require_admin
+from app.config import settings as runtime_settings
+from app.database import get_db
+from app.models import Bet, BetComment, BetReaction, GroupSettings, Notification, User
+from app.schemas import CommentCreateRequest, GroupSettingsUpdateRequest, ReactionToggleRequest
+from app.services.analytics import compute_group_leaderboard
+from app.services.notifications import (
+    apply_group_settings_to_runtime,
+    get_or_create_group_settings,
+    mask_secret,
+    send_telegram_message,
+)
+
+router = APIRouter(prefix="/api/group", tags=["Gruppo, Classifica e Bacheca"])
+
+ALLOWED_EMOJIS = ["🔥", "👏", "👀", "💪", "🎯", "⚽"]
+
+
+@router.get("/leaderboard")
+def get_leaderboard(
+    period: str = Query(default="all"),  # all, month, week
+    sort_by: str = Query(default="roi"),  # roi, profit, streak, clv, win_rate
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    return {
+        "period": period,
+        "sort_by": sort_by,
+        "leaderboard": compute_group_leaderboard(db, period=period, sort_by=sort_by),
+    }
+
+
+@router.get("/board")
+def get_group_board(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    shared_bets = (
+        db.query(Bet)
+        .filter(Bet.is_shared.is_(True))
+        .order_by(Bet.shared_at.desc(), Bet.created_at.desc())
+        .limit(60)
+        .all()
+    )
+    now = datetime.now(timezone.utc)
+    items = []
+    for b in shared_bets:
+        author = b.user
+        comments = sorted(b.comments, key=lambda c: c.created_at)
+        rx_counts: dict[str, int] = defaultdict(int)
+        my_rx: set[str] = set()
+        for r in b.reactions:
+            rx_counts[r.emoji] += 1
+            if r.user_id == current_user.id:
+                my_rx.add(r.emoji)
+
+        is_prematch = False
+        if b.shared_at and b.commence_time:
+            sh = b.shared_at if b.shared_at.tzinfo else b.shared_at.replace(tzinfo=timezone.utc)
+            cm = b.commence_time if b.commence_time.tzinfo else b.commence_time.replace(tzinfo=timezone.utc)
+            is_prematch = sh < cm
+
+        kickoff_passed = False
+        if b.commence_time:
+            cm = b.commence_time if b.commence_time.tzinfo else b.commence_time.replace(tzinfo=timezone.utc)
+            kickoff_passed = cm <= now
+
+        items.append({
+            "id": b.id,
+            "author": {
+                "id": author.id,
+                "username": author.username,
+                "avatar_color": author.avatar_color,
+            },
+            "match_id": b.match_id,
+            "league_name": b.league_name,
+            "match_label": b.match_label,
+            "commence_time": b.commence_time.isoformat() if b.commence_time else None,
+            "market": b.market,
+            "selection": b.selection,
+            "odds": b.odds,
+            "stake": b.stake,
+            "bookmaker": b.bookmaker,
+            "status": b.status,
+            "profit": b.profit,
+            "clv_pct": b.clv_pct,
+            "notes": b.notes,
+            "shared_at": b.shared_at.isoformat() if b.shared_at else b.created_at.isoformat(),
+            "is_prematch_verified": is_prematch,
+            "kickoff_passed": kickoff_passed,
+            "comments": [
+                {
+                    "id": c.id,
+                    "user_id": c.user_id,
+                    "username": c.user.username,
+                    "avatar_color": c.user.avatar_color,
+                    "content": c.content,
+                    "created_at": c.created_at.isoformat(),
+                }
+                for c in comments
+            ],
+            "reactions": [
+                {"emoji": em, "count": rx_counts.get(em, 0), "reacted_by_me": em in my_rx}
+                for em in ALLOWED_EMOJIS
+            ],
+        })
+
+    return {"items": items, "allowed_emojis": ALLOWED_EMOJIS}
+
+
+@router.post("/board/{bet_id}/comments")
+def add_comment(
+    bet_id: int,
+    payload: CommentCreateRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    bet = db.query(Bet).filter(Bet.id == bet_id, Bet.is_shared.is_(True)).first()
+    if not bet:
+        raise HTTPException(status_code=404, detail="Giocata condivisa non trovata.")
+    c = BetComment(bet_id=bet.id, user_id=user.id, content=payload.content.strip())
+    db.add(c)
+    db.commit()
+    db.refresh(c)
+    return {
+        "id": c.id,
+        "user_id": user.id,
+        "username": user.username,
+        "avatar_color": user.avatar_color,
+        "content": c.content,
+        "created_at": c.created_at.isoformat(),
+    }
+
+
+@router.post("/board/{bet_id}/reactions")
+def toggle_reaction(
+    bet_id: int,
+    payload: ReactionToggleRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    bet = db.query(Bet).filter(Bet.id == bet_id, Bet.is_shared.is_(True)).first()
+    if not bet:
+        raise HTTPException(status_code=404, detail="Giocata condivisa non trovata.")
+    emoji = payload.emoji.strip()
+    if emoji not in ALLOWED_EMOJIS:
+        raise HTTPException(status_code=400, detail="Reazione non supportata.")
+
+    existing = (
+        db.query(BetReaction)
+        .filter(BetReaction.bet_id == bet.id, BetReaction.user_id == user.id, BetReaction.emoji == emoji)
+        .first()
+    )
+    if existing:
+        db.delete(existing)
+        toggled = False
+    else:
+        db.add(BetReaction(bet_id=bet.id, user_id=user.id, emoji=emoji))
+        toggled = True
+    db.commit()
+    return {"emoji": emoji, "reacted": toggled}
+
+
+@router.get("/notifications")
+def list_notifications(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(Notification)
+        .filter((Notification.user_id.is_(None)) | (Notification.user_id == user.id))
+        .order_by(Notification.created_at.desc())
+        .limit(40)
+        .all()
+    )
+    unread = sum(1 for r in rows if not r.is_read)
+    return {
+        "unread_count": unread,
+        "notifications": [
+            {
+                "id": r.id,
+                "kind": r.kind,
+                "title": r.title,
+                "message": r.message,
+                "match_id": r.match_id,
+                "is_read": r.is_read,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/notifications/read-all")
+def mark_all_notifications_read(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    db.query(Notification).filter(
+        (Notification.user_id.is_(None)) | (Notification.user_id == user.id)
+    ).update({"is_read": True}, synchronize_session=False)
+    db.commit()
+    return {"ok": True}
+
+
+def _serialize_group_settings(gs: GroupSettings) -> dict:
+    return {
+        "group_name": gs.group_name,
+        "value_bet_min_edge_pct": gs.value_bet_min_edge_pct,
+        "telegram_enabled": gs.telegram_enabled,
+        "telegram_configured": bool(gs.telegram_bot_token and gs.telegram_chat_id),
+        "telegram_chat_id": gs.telegram_chat_id,
+        "notify_value_bets": gs.notify_value_bets,
+        "active_ai_provider": runtime_settings.ai_provider,
+        "gemini_configured": bool((gs.gemini_api_key or "").strip()),
+        "gemini_api_key_masked": mask_secret(gs.gemini_api_key),
+        "gemini_model": gs.gemini_model or "gemini-2.5-flash",
+        "openai_configured": bool((gs.openai_api_key or "").strip()),
+        "openai_api_key_masked": mask_secret(gs.openai_api_key),
+        "openai_model": gs.openai_model or "gpt-4o-mini",
+        "the_odds_api_configured": bool((gs.the_odds_api_key or "").strip()),
+        "the_odds_api_key_masked": mask_secret(gs.the_odds_api_key),
+        "football_data_configured": bool((gs.football_data_api_key or "").strip()),
+        "football_data_api_key_masked": mask_secret(gs.football_data_api_key),
+        "api_football_configured": bool((gs.api_football_key or "").strip()),
+        "api_football_key_masked": mask_secret(gs.api_football_key),
+        "ai_daily_limit": gs.ai_daily_limit or 50,
+    }
+
+
+@router.get("/settings")
+def get_settings_endpoint(
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    gs = get_or_create_group_settings(db)
+    return _serialize_group_settings(gs)
+
+
+@router.patch("/settings")
+def update_settings_endpoint(
+    payload: GroupSettingsUpdateRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    gs = get_or_create_group_settings(db)
+    if payload.group_name is not None:
+        gs.group_name = payload.group_name.strip()
+    if payload.value_bet_min_edge_pct is not None:
+        gs.value_bet_min_edge_pct = payload.value_bet_min_edge_pct
+    if payload.telegram_enabled is not None:
+        gs.telegram_enabled = payload.telegram_enabled
+    if payload.telegram_bot_token is not None:
+        gs.telegram_bot_token = payload.telegram_bot_token.strip()
+    if payload.telegram_chat_id is not None:
+        gs.telegram_chat_id = payload.telegram_chat_id.strip()
+    if payload.notify_value_bets is not None:
+        gs.notify_value_bets = payload.notify_value_bets
+    if payload.gemini_api_key is not None:
+        gs.gemini_api_key = payload.gemini_api_key.strip()
+    if payload.gemini_model is not None and payload.gemini_model.strip():
+        gs.gemini_model = payload.gemini_model.strip()
+    if payload.openai_api_key is not None:
+        gs.openai_api_key = payload.openai_api_key.strip()
+    if payload.openai_model is not None and payload.openai_model.strip():
+        gs.openai_model = payload.openai_model.strip()
+    if payload.the_odds_api_key is not None:
+        gs.the_odds_api_key = payload.the_odds_api_key.strip()
+    if payload.football_data_api_key is not None:
+        gs.football_data_api_key = payload.football_data_api_key.strip()
+    if payload.api_football_key is not None:
+        gs.api_football_key = payload.api_football_key.strip()
+    if payload.ai_daily_limit is not None:
+        gs.ai_daily_limit = payload.ai_daily_limit
+    db.commit()
+    db.refresh(gs)
+    apply_group_settings_to_runtime(db)
+    return {"ok": True, **_serialize_group_settings(gs)}
+
+
+@router.post("/telegram/test")
+async def test_telegram(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    res = await send_telegram_message(
+        db,
+        f"✅ <b>Calcio Lab</b> — Test notifiche riuscito (richiesto da {user.username}).\n"
+        f"<i>Riceverai qui gli alert automatici per le nuove value bet del modello Poisson.</i>",
+    )
+    return res

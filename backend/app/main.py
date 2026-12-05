@@ -1,0 +1,118 @@
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.config import settings
+from app.database import Base, SessionLocal, engine, ensure_schema_columns
+from app.models import Match, OddsSnapshot, TeamStats
+from app.routers import ai, auth, bets, group, matches
+from app.services.data_sync import (
+    build_match_analysis,
+    sync_odds_from_the_odds_api,
+    sync_stats_from_football_api,
+)
+from app.services.notifications import apply_group_settings_to_runtime, notify_new_value_bets
+from app.services.seed_data import seed_initial_data
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("calciolab")
+
+
+async def _background_sync_loop():
+    """
+    Job periodico ogni SYNC_INTERVAL_MINUTES (default 15 min) con cache su DB
+    per aggiornare quote, statistiche e notifiche value bet senza sprecare chiamate.
+    """
+    interval_sec = max(60, settings.SYNC_INTERVAL_MINUTES * 60)
+    while True:
+        try:
+            db = SessionLocal()
+            try:
+                if settings.has_odds_api:
+                    await sync_odds_from_the_odds_api(db, force=False)
+                if settings.has_stats_api:
+                    await sync_stats_from_football_api(db, force=False)
+                # Notifiche automatiche value bet
+                all_matches = db.query(Match).all()
+                all_stats = db.query(TeamStats).all()
+                analyzed = [
+                    build_match_analysis(
+                        m,
+                        db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all(),
+                        all_stats,
+                    )
+                    for m in all_matches
+                ]
+                await notify_new_value_bets(db, analyzed)
+            finally:
+                db.close()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Errore nel ciclo di aggiornamento automatico: %s", exc)
+        await asyncio.sleep(interval_sec)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    ensure_schema_columns()
+    db = SessionLocal()
+    try:
+        seed_initial_data(db)
+        apply_group_settings_to_runtime(db)
+    finally:
+        db.close()
+
+    sync_task = asyncio.create_task(_background_sync_loop())
+    logger.info("Calcio Lab avviato — aggiornamento automatico ogni %s min.", settings.SYNC_INTERVAL_MINUTES)
+    try:
+        yield
+    finally:
+        sync_task.cancel()
+        try:
+            await sync_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(
+    title="Calcio Lab API",
+    description=(
+        "Strumento privato di analisi statistica calcistica (modello Poisson, value bet, "
+        "movimento quote, backtest), registro personale e classifica di gruppo. "
+        "NON accetta, gestisce o trasferisce denaro e NON piazza scommesse."
+    ),
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router)
+app.include_router(matches.router)
+app.include_router(bets.router)
+app.include_router(group.router)
+app.include_router(ai.router)
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "app": settings.APP_NAME,
+        "disclaimer": "Calcio Lab non accetta, gestisce o trasferisce denaro e non piazza scommesse.",
+    }

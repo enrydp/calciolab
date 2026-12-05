@@ -1,0 +1,15 @@
+# Ambiente e segreti
+.env
+backend/*.db
+backend/*.sqlite3
+
+# Python
+backend/.venv/
+**/__pycache__/
+*.pyc
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+.vite/

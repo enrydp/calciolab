@@ -1,0 +1,244 @@
+import os
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+# Usa un database SQLite isolato per il test smoke così da verificare il primo avvio pulito
+TEST_DB = Path(__file__).resolve().parent / "test_smoke_tmp.db"
+if TEST_DB.exists():
+    TEST_DB.unlink()
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB.as_posix()}"
+
+from app.main import app  # noqa: E402
+
+
+def run_tests():
+    try:
+        with TestClient(app) as client:
+            # 1. Health & bootstrap status (nessun utente demo!)
+            r = client.get("/api/health")
+            assert r.status_code == 200, r.text
+
+            r_bs = client.get("/api/auth/bootstrap-status")
+            assert r_bs.status_code == 200, r_bs.text
+            assert r_bs.json()["has_users"] is False
+            assert r_bs.json()["requires_invite"] is False
+
+            # 2. Primo utente registrato solo con nome utente (senza email, senza invito) -> diventa Admin
+            r = client.post(
+                "/api/auth/register",
+                json={
+                    "username": "Enrico",
+                    "password": "password123",
+                    "favorite_bookmaker": "Snai",
+                },
+            )
+            assert r.status_code == 200, r.text
+            data = r.json()
+            assert data["user"]["username"] == "Enrico"
+            assert data["user"]["is_admin"] is True
+            assert "email" not in data["user"]
+
+            # Login con solo nome utente
+            r_login = client.post(
+                "/api/auth/login",
+                json={"username": "enrico", "password": "password123"},
+            )
+            assert r_login.status_code == 200, r_login.text
+            token = r_login.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # 3. Secondo utente: bootstrap ora richiede invito, rifiuta invito invalido
+            r_bs2 = client.get("/api/auth/bootstrap-status")
+            assert r_bs2.json()["has_users"] is True
+            assert r_bs2.json()["requires_invite"] is True
+
+            r_bad = client.post(
+                "/api/auth/register",
+                json={
+                    "username": "Amico1",
+                    "password": "password123",
+                    "invite_code": "INVALIDO",
+                },
+            )
+            assert r_bad.status_code == 400, r_bad.text
+
+            # Crea un invito come admin e registra il secondo utente senza email
+            r_inv = client.post("/api/auth/invites", headers=headers, json={"max_uses": 3, "expires_days": 7})
+            assert r_inv.status_code == 200, r_inv.text
+            inv_code = r_inv.json()["code"]
+
+            r_u2 = client.post(
+                "/api/auth/register",
+                json={
+                    "username": "Amico1",
+                    "password": "password123",
+                    "invite_code": inv_code,
+                    "favorite_bookmaker": "Bet365",
+                },
+            )
+            assert r_u2.status_code == 200, r_u2.text
+            assert r_u2.json()["user"]["is_admin"] is False
+
+            # 4. Salvataggio API Key nelle impostazioni e attivazione immediata
+            r_set_upd = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={
+                    "gemini_api_key": "AIzaTestKey1234567890",
+                    "gemini_model": "gemini-2.5-flash",
+                    "ai_daily_limit": 75,
+                },
+            )
+            assert r_set_upd.status_code == 200, r_set_upd.text
+            st_set = r_set_upd.json()
+            assert st_set["gemini_configured"] is True
+            assert st_set["active_ai_provider"] == "gemini"
+            assert "AIzaTestKey1234567890" not in str(st_set)  # mai restituita in chiaro
+
+            r_ai_st = client.get("/api/ai/status", headers=headers)
+            assert r_ai_st.status_code == 200
+            assert r_ai_st.json()["provider"] == "gemini"
+            assert r_ai_st.json()["daily_limit"] == 75
+
+            # Rimuovi la chiave fittizia per testare i flussi AI locali senza chiamate esterne
+            r_set_clr = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={"gemini_api_key": "", "openai_api_key": ""},
+            )
+            assert r_set_clr.status_code == 200
+            assert r_set_clr.json()["gemini_configured"] is False
+            assert r_set_clr.json()["active_ai_provider"] is None
+
+            # 5. Matches, Poisson, Value Bets, Movements
+            r = client.get("/api/matches", headers=headers)
+            assert r.status_code == 200, r.text
+            matches = r.json()["matches"]
+            assert len(matches) >= 10
+            m0 = matches[-1]
+            assert "1X2" in m0["poisson"]["markets"]
+            assert "OU25" in m0["poisson"]["markets"]
+            assert "BTTS" in m0["poisson"]["markets"]
+            vb_total = sum(len(m["value_bets"]) for m in matches)
+            print(f"Matches: {len(matches)}, ValueBets: {vb_total}")
+
+            r_mv = client.get("/api/matches/movements/all", headers=headers)
+            assert r_mv.status_code == 200 and len(r_mv.json()["movements"]) > 0
+            print(f"Movements detected: {len(r_mv.json()['movements'])}")
+
+            # 6. Backtest
+            r_bt = client.post(
+                "/api/matches/backtest",
+                headers=headers,
+                json={"min_edge_pct": 3.0, "market": "ALL"},
+            )
+            assert r_bt.status_code == 200, r_bt.text
+            bt = r_bt.json()["summary"]
+            print(
+                f"Backtest: evaluated={bt['evaluated_matches']}, "
+                f"acc1x2={bt['accuracy_1x2_pct']}%, brier={bt['brier_score_1x2']}, "
+                f"vb={bt['value_bets_count']}, roi={bt['simulated_roi_pct']}%"
+            )
+
+            # 7. Personal Register + CLV + Pre-match Board + Stats
+            r_bet = client.post(
+                "/api/bets",
+                headers=headers,
+                json={
+                    "match_id": m0["id"],
+                    "league_name": m0["league_name"],
+                    "match_label": f"{m0['home_team']} - {m0['away_team']}",
+                    "market": "1X2",
+                    "selection": "1",
+                    "odds": 2.15,
+                    "stake": 10.0,
+                    "bookmaker": "Snai",
+                    "is_shared": True,
+                    "notes": "Test pre-match",
+                },
+            )
+            assert r_bet.status_code == 200, r_bet.text
+            created_bet = r_bet.json()
+            assert created_bet["clv_pct"] is not None
+            print(f"Created bet id={created_bet['id']}, CLV={created_bet['clv_pct']}%")
+
+            r_lb = client.get("/api/group/leaderboard", headers=headers)
+            assert r_lb.status_code == 200 and len(r_lb.json()["leaderboard"]) == 2
+
+            r_board = client.get("/api/group/board", headers=headers)
+            assert r_board.status_code == 200 and any(
+                x["id"] == created_bet["id"] for x in r_board.json()["items"]
+            )
+
+            r_rx = client.post(
+                f"/api/group/board/{created_bet['id']}/reactions",
+                headers=headers,
+                json={"emoji": "🔥"},
+            )
+            assert r_rx.status_code == 200
+
+            r_del = client.delete(f"/api/bets/{created_bet['id']}", headers=headers)
+            assert r_del.status_code == 200
+
+            # 8. AI News (max 5 lines + cache), Chat, Recommendations, Parse Slip
+            r_news1 = client.get(f"/api/ai/news/{m0['id']}", headers=headers)
+            assert r_news1.status_code == 200, r_news1.text
+            lines = [l for l in r_news1.json()["summary"].splitlines() if l.strip()]
+            assert len(lines) <= 5, f"Too many lines: {len(lines)}"
+            r_news2 = client.get(f"/api/ai/news/{m0['id']}", headers=headers)
+            assert r_news2.json()["cached"] is True
+
+            r_chat = client.post(
+                "/api/ai/chat",
+                headers=headers,
+                json={"message": "Cosa mi consigli di giocare oggi?"},
+            )
+            assert r_chat.status_code == 200 and len(r_chat.json()["reply"]) > 20
+
+            r_rec_s = client.post(
+                "/api/ai/recommendations",
+                headers=headers,
+                json={
+                    "risk_profile": "BILANCIATO",
+                    "bet_mode": "SINGOLE",
+                    "max_picks": 3,
+                    "bankroll": 100.0,
+                },
+            )
+            assert r_rec_s.status_code == 200, r_rec_s.text
+            rec_s = r_rec_s.json()
+            assert len(rec_s["picks"]) >= 1
+            assert rec_s["picks"][0]["suggested_stake_amount"] > 0
+
+            r_rec_m = client.post(
+                "/api/ai/recommendations",
+                headers=headers,
+                json={
+                    "risk_profile": "PRUDENTE",
+                    "bet_mode": "MULTIPLA",
+                    "max_picks": 3,
+                    "bankroll": 200.0,
+                },
+            )
+            assert r_rec_m.status_code == 200, r_rec_m.text
+            rec_m = r_rec_m.json()
+            assert rec_m["accumulator"] is not None and rec_m["accumulator"]["combined_odds"] > 1.0
+
+            r_parse = client.post(
+                "/api/ai/parse-slip/text",
+                headers=headers,
+                json={"text": "Inter - Milan, Over 2.5 a 1.88 su Snai, stake 25"},
+            )
+            assert r_parse.status_code == 200
+            p = r_parse.json()["parsed"]
+            assert p["odds"] == 1.88 and p["stake"] == 25.0 and p["bookmaker"] == "Snai"
+            print("ALL BACKEND TESTS PASSED!")
+    finally:
+        from app.database import engine
+        engine.dispose()
+        if TEST_DB.exists():
+            TEST_DB.unlink()
+
+
+if __name__ == "__main__":
+    run_tests()

@@ -1,0 +1,1056 @@
+from __future__ import annotations
+import base64
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import re
+from typing import Any
+import xml.etree.ElementTree as ET
+import httpx
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.models import AiNewsSummary, AiUsageLog, Match, OddsSnapshot, TeamStats, User
+from app.services.analytics import compute_group_leaderboard, compute_user_stats
+from app.services.data_sync import build_match_analysis
+
+logger = logging.getLogger("calciolab.ai")
+
+RSS_FEEDS = [
+    ("Sky Sport Italia", "https://sport.sky.it/rss/sport_calcio.xml"),
+    ("La Gazzetta dello Sport", "https://www.gazzetta.it/dynamic-feed/rss/section/Calcio.xml"),
+    ("Football Italia", "https://football-italia.net/feed/"),
+    ("BBC Sport Football", "https://feeds.bbci.co.uk/sport/football/rss.xml"),
+]
+
+INJURY_KEYWORDS = [
+    "infortun", "squalific", "formazion", "convocat", "indisponibil", "dubbio",
+    "rientr", "stop", "out", "allenamento", "diffidat", "injury", "injured",
+    "suspended", "lineup", "team news", "doubtful", "ruled out", "returns",
+]
+
+ADVISORY_SYSTEM_PROMPT = """Sei l'Assistente AI di "Calcio Lab", una web app italiana di analisi statistica e registro personale per un gruppo privato di amici che scommettono responsabilmente presso bookmaker con licenza ADM (18+).
+
+REGOLE OPERATIVE:
+1. Calcio Lab NON accetta denaro e NON piazza scommesse; fornisci analisi e consigli ragionati basati esclusivamente sui dati reali presenti nel contesto.
+2. Puoi consigliare giocate (singole o multiple), spiegare pro e contro e suggerire uno stake prudente in unità o % bankroll (Kelly frazionario), MA devi basarti SEMPRE e SOLO su partite, quote, probabilità Poisson, edge %, movimenti quote e notizie forniti nel contesto JSON.
+3. NON inventare mai partite, quote, infortuni o probabilità che non siano nei dati forniti.
+4. Rispondi sempre in italiano chiaro, concreto, trasparente sui rischi e orientato al gioco responsabile."""
+
+
+def get_ai_quota_status(db: Session) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    used_today = (
+        db.query(AiUsageLog)
+        .filter(AiUsageLog.created_at >= start_of_day)
+        .count()
+    )
+    limit = settings.AI_DAILY_LIMIT
+    return {
+        "ai_enabled": settings.ai_provider is not None,
+        "provider": settings.ai_provider or "locale (configura API Key in Impostazioni)",
+        "model": (
+            settings.GEMINI_MODEL
+            if settings.ai_provider == "gemini"
+            else (settings.OPENAI_MODEL if settings.ai_provider == "openai" else "parser-locale")
+        ),
+        "daily_limit": limit,
+        "used_today": used_today,
+        "remaining_today": max(0, limit - used_today),
+        "summary_cache_hours": settings.AI_SUMMARY_CACHE_HOURS,
+    }
+
+
+def _check_and_log_ai_call(db: Session, user_id: int | None, feature: str, provider: str) -> None:
+    status = get_ai_quota_status(db)
+    if status["remaining_today"] <= 0:
+        raise RuntimeError(
+            f"Limite giornaliero di {status['daily_limit']} chiamate AI raggiunto. Riprova domani o aumenta AI_DAILY_LIMIT in .env."
+        )
+    db.add(AiUsageLog(user_id=user_id, feature=feature, provider=provider))
+    db.commit()
+
+
+async def _call_llm(
+    system_prompt: str,
+    user_prompt: str,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
+) -> str:
+    provider = settings.ai_provider
+    if provider == "gemini":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent"
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        if image_bytes:
+            parts.append({
+                "inline_data": {
+                    "mime_type": image_mime,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }
+            })
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+        }
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(url, params={"key": settings.GEMINI_API_KEY}, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    if provider == "openai":
+        url = "https://api.openai.com/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {settings.OPENAI_API_KEY}"}
+        if image_bytes:
+            b64 = base64.b64encode(image_bytes).decode("ascii")
+            user_content: Any = [
+                {"type": "text", "text": user_prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{image_mime};base64,{b64}"}},
+            ]
+        else:
+            user_content = user_prompt
+        payload = {
+            "model": settings.OPENAI_MODEL,
+            "temperature": 0.2,
+            "max_tokens": 700,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"].strip()
+
+    raise RuntimeError("Nessuna chiave AI (GEMINI_API_KEY o OPENAI_API_KEY) configurata in .env.")
+
+
+async def fetch_match_news_rss(home_team: str, away_team: str) -> list[dict[str, str]]:
+    """
+    Recupera notizie recenti su infortuni, squalifiche e probabili formazioni
+    da fonti sportive affidabili via feed RSS pubblici.
+    """
+    home_tokens = [t.lower() for t in re.split(r"\s+", home_team) if len(t) >= 4] or [home_team.lower()]
+    away_tokens = [t.lower() for t in re.split(r"\s+", away_team) if len(t) >= 4] or [away_team.lower()]
+    articles: list[dict[str, str]] = []
+
+    async with httpx.AsyncClient(timeout=7.0, follow_redirects=True) as client:
+        for source_name, feed_url in RSS_FEEDS:
+            try:
+                resp = await client.get(feed_url, headers={"User-Agent": "CalcioLab/1.0"})
+                if resp.status_code != 200:
+                    continue
+                root = ET.fromstring(resp.text)
+                for item in root.findall(".//item")[:40]:
+                    title = (item.findtext("title") or "").strip()
+                    desc = re.sub(r"<[^>]+>", " ", (item.findtext("description") or "")).strip()
+                    link = (item.findtext("link") or "").strip()
+                    pub = (item.findtext("pubDate") or "").strip()
+                    haystack = f"{title} {desc}".lower()
+
+                    matches_team = any(tok in haystack for tok in home_tokens + away_tokens)
+                    if not matches_team:
+                        continue
+
+                    relevance = 2 if any(kw in haystack for kw in INJURY_KEYWORDS) else 1
+                    articles.append({
+                        "title": title[:180],
+                        "snippet": desc[:260],
+                        "source": source_name,
+                        "published_at": pub[:31] if pub else datetime.now(timezone.utc).strftime("%d/%m/%Y"),
+                        "url": link,
+                        "relevance": str(relevance),
+                    })
+            except Exception as exc:
+                logger.debug("RSS %s non raggiungibile: %s", source_name, exc)
+                continue
+
+    articles.sort(key=lambda a: int(a.get("relevance", "1")), reverse=True)
+    return articles[:6]
+
+
+def _enforce_max_five_lines(text: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[:5])
+
+
+async def get_or_generate_match_news_summary(
+    db: Session,
+    match: Match,
+    user: User,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    cached = db.query(AiNewsSummary).filter(AiNewsSummary.match_id == match.id).first()
+    if cached and not force_refresh:
+        exp = cached.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp > now:
+            return {
+                "match_id": match.id,
+                "summary": cached.summary_text,
+                "sources": json.loads(cached.sources_json or "[]"),
+                "provider": cached.provider,
+                "cached": True,
+                "created_at": cached.created_at.isoformat(),
+                "expires_at": cached.expires_at.isoformat(),
+            }
+
+    # Recupera notizie reali via RSS + dati strutturati dal modello Poisson
+    articles = await fetch_match_news_rss(match.home_team, match.away_team)
+    snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
+    team_stats = db.query(TeamStats).all()
+    analysis = build_match_analysis(match, snaps, team_stats)
+
+    today_str = now.strftime("%d/%m/%Y")
+    provider_used = settings.ai_provider or "rss_locale"
+
+    if settings.ai_provider:
+        _check_and_log_ai_call(db, user.id, "NEWS_SUMMARY", settings.ai_provider)
+        news_block = (
+            "\n".join(
+                f"- [{a['source']} | {a['published_at']}] {a['title']} — {a['snippet']}"
+                for a in articles
+            )
+            if articles
+            else f"Nessun lancio RSS specifico trovato oggi ({today_str}) sulle fonti consultate (Sky Sport, Gazzetta, Football Italia, BBC Sport)."
+        )
+        prompt = f"""Partita: {match.home_team} vs {match.away_team} ({match.league_name}, data {match.commence_time.strftime('%d/%m/%Y %H:%M')} UTC).
+
+NOTIZIE RECUPERATE (infortuni, squalifiche, formazioni):
+{news_block}
+
+DATI STRUTTURATI DEL MODELLO STATISTICO:
+- Gol attesi Poisson: {match.home_team} {analysis['poisson']['lambda_home']} vs {match.away_team} {analysis['poisson']['lambda_away']}
+- Probabilità Poisson 1X2: 1={analysis['poisson']['markets']['1X2']['1']['prob_pct']}%, X={analysis['poisson']['markets']['1X2']['X']['prob_pct']}%, 2={analysis['poisson']['markets']['1X2']['2']['prob_pct']}%
+- Value bet segnalate dal modello: {len(analysis['value_bets'])}
+
+COMPITO:
+Scrivi un riassunto in italiano di MASSIMO 5 RIGHE su infortuni, squalifiche, probabili formazioni e impatto sul quadro statistico fornito.
+Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie recenti nei feed, dichiaralo chiaramente citando le fonti verificate e la data ({today_str}) e sintetizza i dati statistici forniti."""
+        try:
+            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            summary_text = _enforce_max_five_lines(raw)
+        except Exception as exc:
+            logger.warning("Fallback riassunto notizie dopo errore LLM: %s", exc)
+            provider_used = "rss_locale_fallback"
+            summary_text = _build_local_news_summary(match, articles, analysis, today_str)
+    else:
+        summary_text = _build_local_news_summary(match, articles, analysis, today_str)
+
+    expires = now + timedelta(hours=settings.AI_SUMMARY_CACHE_HOURS)
+    sources_clean = [
+        {
+            "title": a["title"],
+            "source": a["source"],
+            "published_at": a["published_at"],
+            "url": a["url"],
+        }
+        for a in articles
+    ]
+
+    if cached:
+        cached.summary_text = summary_text
+        cached.sources_json = json.dumps(sources_clean, ensure_ascii=False)
+        cached.provider = provider_used
+        cached.created_at = now
+        cached.expires_at = expires
+    else:
+        cached = AiNewsSummary(
+            match_id=match.id,
+            summary_text=summary_text,
+            sources_json=json.dumps(sources_clean, ensure_ascii=False),
+            provider=provider_used,
+            created_at=now,
+            expires_at=expires,
+        )
+        db.add(cached)
+    db.commit()
+
+    return {
+        "match_id": match.id,
+        "summary": summary_text,
+        "sources": sources_clean,
+        "provider": provider_used,
+        "cached": False,
+        "created_at": now.isoformat(),
+        "expires_at": expires.isoformat(),
+    }
+
+
+def _build_local_news_summary(
+    match: Match,
+    articles: list[dict[str, str]],
+    analysis: dict[str, Any],
+    today_str: str,
+) -> str:
+    lines: list[str] = []
+    if articles:
+        for a in articles[:3]:
+            lines.append(f"• {a['title']} ({a['source']}, {a['published_at']}).")
+    else:
+        lines.append(
+            f"• Nessun aggiornamento specifico su infortuni o squalifiche rilevato nei feed consultati (Sky Sport, Gazzetta, Football Italia, BBC Sport — verifica del {today_str})."
+        )
+    p = analysis["poisson"]
+    m1x2 = p["markets"]["1X2"]
+    lines.append(
+        f"• Contesto modello Poisson: gol attesi {match.home_team} {p['lambda_home']} vs {match.away_team} {p['lambda_away']} (1: {m1x2['1']['prob_pct']}%, X: {m1x2['X']['prob_pct']}%, 2: {m1x2['2']['prob_pct']}%)."
+    )
+    if analysis["movements"]:
+        top_mv = analysis["movements"][0]
+        if abs(top_mv["pct_change"]) >= 3.0:
+            lines.append(
+                f"• Movimento quote rilevato: {top_mv['market']} {top_mv['selection']} passato da {top_mv['opening_avg_odds']} a {top_mv['current_avg_odds']} ({top_mv['pct_change']:+.1f}%)."
+            )
+    lines.append(
+        "• Nota: sintesi puramente informativa (nessun consiglio di puntata; configura GEMINI_API_KEY o OPENAI_API_KEY in .env per riassunti AI avanzati)."
+    )
+    return _enforce_max_five_lines("\n".join(lines))
+
+
+def _collect_upcoming_analyses(
+    db: Session,
+    limit: int = 15,
+    league_name: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[int, str], list[str]]:
+    now = datetime.now(timezone.utc)
+    all_matches = (
+        db.query(Match)
+        .filter(Match.status != "FINISHED", Match.commence_time > now)
+        .order_by(Match.commence_time.asc())
+        .all()
+    )
+    if not all_matches:
+        all_matches = (
+            db.query(Match)
+            .filter(Match.status != "FINISHED")
+            .order_by(Match.commence_time.asc())
+            .all()
+        )
+    if not all_matches:
+        all_matches = db.query(Match).order_by(Match.commence_time.asc()).limit(limit).all()
+
+    available_leagues = sorted({m.league_name for m in all_matches if m.league_name})
+
+    filtered = all_matches
+    if league_name and league_name.strip() and league_name.upper() != "ALL":
+        target = league_name.strip().lower()
+        filtered = [m for m in all_matches if m.league_name.lower() == target]
+
+    selected_matches = filtered[:limit]
+    team_stats = db.query(TeamStats).all()
+    analyzed: list[dict[str, Any]] = []
+    match_ids = [m.id for m in selected_matches]
+
+    news_map: dict[int, str] = {}
+    if match_ids:
+        cached_news = db.query(AiNewsSummary).filter(AiNewsSummary.match_id.in_(match_ids)).all()
+        for cn in cached_news:
+            news_map[cn.match_id] = cn.summary_text
+
+    for m in selected_matches:
+        snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all()
+        analyzed.append(build_match_analysis(m, snaps, team_stats))
+
+    return analyzed, news_map, available_leagues
+
+
+def _compute_stake_sizing(
+    kelly_quarter_pct: float,
+    risk_profile: str,
+    bankroll: float,
+) -> tuple[float, float, float]:
+    """Restituisce (stake_pct, stake_units, stake_amount) deterministico da Kelly frazionario."""
+    cfg = {
+        "PRUDENTE": {"mult": 0.55, "min_pct": 0.5, "max_pct": 2.5},
+        "BILANCIATO": {"mult": 1.0, "min_pct": 1.0, "max_pct": 4.5},
+        "AGGRESSIVO": {"mult": 1.35, "min_pct": 1.5, "max_pct": 7.0},
+    }[risk_profile]
+
+    base = kelly_quarter_pct if kelly_quarter_pct > 0 else cfg["min_pct"]
+    pct = max(cfg["min_pct"], min(cfg["max_pct"], base * cfg["mult"]))
+    pct = round(pct, 2)
+    units = round(max(0.5, min(5.0, round(pct * 2.0) / 2.0)), 1)
+    amount = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * pct / 100.0), 2)
+    return pct, units, amount
+
+
+def _build_local_pick_rationale(pick: dict[str, Any]) -> str:
+    parts = [
+        f"Il modello Poisson assegna {pick['model_prob_pct']}% (quota fair {pick['model_fair_odds']}) "
+        f"contro il {pick['market_fair_prob_pct']}% del mercato; la miglior quota {pick['best_odds']} su {pick['best_bookmaker']} "
+        f"genera un edge del {pick['edge_pct']:+.2f}% [fiducia {pick['confidence']}]."
+    ]
+    mv = pick.get("movement")
+    if mv and abs(mv.get("pct_change", 0)) >= 2.0:
+        trend = "in calo (soldi sul segno)" if mv["pct_change"] < 0 else "in rialzo"
+        parts.append(f"Quota {trend} ({mv['pct_change']:+.1f}% dall'apertura).")
+    if pick.get("cached_news"):
+        first_line = pick["cached_news"].splitlines()[0].lstrip("•- ").strip()
+        if first_line and "Nessun aggiornamento specifico" not in first_line:
+            parts.append(f"News: {first_line[:130]}")
+    return " ".join(parts)
+
+
+async def generate_bet_recommendations(
+    db: Session,
+    user: User,
+    risk_profile: str = "BILANCIATO",
+    bet_mode: str = "SINGOLE",
+    max_picks: int = 3,
+    bankroll: float = 100.0,
+    league_name: str | None = None,
+) -> dict[str, Any]:
+    profile = risk_profile.strip().upper()
+    if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
+        profile = "BILANCIATO"
+
+    mode = bet_mode.strip().upper()
+    if mode not in ("SINGOLE", "MULTIPLA"):
+        mode = "SINGOLE"
+
+    analyzed, news_map, available_leagues = _collect_upcoming_analyses(
+        db, limit=25, league_name=league_name
+    )
+
+    # Costruisci pool candidati (max 1 selezione migliore per partita per evitare correlazioni)
+    candidates: list[dict[str, Any]] = []
+    for a in analyzed:
+        match_label = f"{a['home_team']} - {a['away_team']}"
+        movements_by_key = {
+            (mv["market"], mv["selection"]): mv for mv in a.get("movements", [])
+        }
+        pool: list[dict[str, Any]] = list(a.get("value_bets", []))
+
+        # Se mancano value bet pure, aggiungi come riserva le selezioni ad alta probabilità vicino al fair
+        if not pool:
+            for mkt_code, sels in a["poisson"]["markets"].items():
+                cons_map = a["markets"].get(mkt_code, {}).get("consensus", {})
+                for sel, p_info in sels.items():
+                    if sel not in cons_map:
+                        continue
+                    c = cons_map[sel]
+                    prob = float(p_info["prob"])
+                    best_odd = float(c["best_odds"])
+                    edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
+                    if prob >= 0.48 and edge_pct >= -2.5:
+                        kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
+                        pool.append({
+                            "market": mkt_code,
+                            "selection": sel,
+                            "model_prob_pct": round(prob * 100.0, 2),
+                            "model_fair_odds": p_info["fair_odds"],
+                            "market_fair_prob_pct": c["fair_prob_pct"],
+                            "market_fair_odds": c["fair_odds"],
+                            "best_odds": best_odd,
+                            "best_bookmaker": c["best_bookmaker"],
+                            "ev_product": round(prob * best_odd, 4),
+                            "edge_pct": edge_pct,
+                            "confidence": "Medio" if prob >= 0.55 else "Basso",
+                            "confidence_score": 58 if prob >= 0.55 else 42,
+                            "kelly_quarter_pct": round(max(0.0, kelly_full * 0.25) * 100.0, 2),
+                        })
+
+        for vb in pool:
+            odds = float(vb["best_odds"])
+            prob_pct = float(vb["model_prob_pct"])
+            edge_pct = float(vb["edge_pct"])
+            conf_score = float(vb["confidence_score"])
+
+            if profile == "PRUDENTE":
+                in_band = 1.25 <= odds <= 2.25 and prob_pct >= 44.0 and edge_pct >= 0.0
+                score = (prob_pct * 1.15) + (conf_score * 0.85) + (edge_pct * 2.2) - max(0.0, odds - 2.2) * 18.0
+            elif profile == "AGGRESSIVO":
+                in_band = odds >= 1.95 and edge_pct >= 3.0
+                score = (edge_pct * 3.8) + (odds * 11.0) + (conf_score * 0.4)
+            else:  # BILANCIATO
+                in_band = 1.45 <= odds <= 3.15 and edge_pct >= 2.0
+                score = (edge_pct * 2.8) + (conf_score * 0.85) + (prob_pct * 0.55)
+
+            if in_band:
+                score += 25.0
+
+            mv = movements_by_key.get((vb["market"], vb["selection"]))
+            if mv and mv.get("direction") == "CALO":
+                score += 6.0
+
+            stake_pct, stake_units, stake_amount = _compute_stake_sizing(
+                float(vb["kelly_quarter_pct"]), profile, bankroll
+            )
+
+            candidates.append({
+                "match_id": a["id"],
+                "league_name": a["league_name"],
+                "match_label": match_label,
+                "commence_time": a["commence_time"],
+                "market": vb["market"],
+                "selection": vb["selection"],
+                "best_odds": round(odds, 2),
+                "best_bookmaker": vb["best_bookmaker"],
+                "model_prob_pct": prob_pct,
+                "model_fair_odds": vb["model_fair_odds"],
+                "market_fair_prob_pct": vb["market_fair_prob_pct"],
+                "edge_pct": edge_pct,
+                "confidence": vb["confidence"],
+                "confidence_score": int(conf_score),
+                "kelly_quarter_pct": float(vb["kelly_quarter_pct"]),
+                "suggested_stake_pct": stake_pct,
+                "suggested_stake_units": stake_units,
+                "suggested_stake_amount": stake_amount,
+                "movement": (
+                    {
+                        "opening_avg_odds": mv["opening_avg_odds"],
+                        "current_avg_odds": mv["current_avg_odds"],
+                        "pct_change": mv["pct_change"],
+                        "direction": mv["direction"],
+                    }
+                    if mv
+                    else None
+                ),
+                "cached_news": news_map.get(a["id"]),
+                "_rank_score": score,
+                "_in_band": in_band,
+            })
+
+    candidates.sort(key=lambda c: (c["_in_band"], c["_rank_score"]), reverse=True)
+
+    # Seleziona massimo 1 giocata per partita
+    selected: list[dict[str, Any]] = []
+    used_matches: set[int] = set()
+    for c in candidates:
+        if c["match_id"] in used_matches:
+            continue
+        used_matches.add(c["match_id"])
+        selected.append(c)
+        if len(selected) >= max_picks:
+            break
+
+    accumulator: dict[str, Any] | None = None
+    if mode == "MULTIPLA" and len(selected) >= 2:
+        comb_odds = 1.0
+        comb_prob = 1.0
+        for p in selected:
+            comb_odds *= p["best_odds"]
+            comb_prob *= p["model_prob_pct"] / 100.0
+        comb_ev_edge = (comb_prob * comb_odds - 1.0) * 100.0
+        kelly_acc = ((comb_odds - 1.0) * comb_prob - (1.0 - comb_prob)) / max(comb_odds - 1.0, 0.01)
+        acc_pct = round(max(0.5, min(2.5, max(0.0, kelly_acc * 0.25) * 100.0)), 2)
+        acc_units = round(max(0.5, min(2.5, round(acc_pct * 2.0) / 2.0)), 1)
+        acc_amount = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * acc_pct / 100.0), 2)
+        accumulator = {
+            "legs_count": len(selected),
+            "combined_odds": round(comb_odds, 2),
+            "combined_model_prob_pct": round(comb_prob * 100.0, 2),
+            "combined_edge_pct": round(comb_ev_edge, 2),
+            "suggested_stake_pct": acc_pct,
+            "suggested_stake_units": acc_units,
+            "suggested_stake_amount": acc_amount,
+            "potential_return": round(acc_amount * comb_odds, 2),
+        }
+
+    # Prepara motivazioni locali di default
+    for p in selected:
+        p["rationale"] = _build_local_pick_rationale(p)
+
+    profile_desc = {
+        "PRUDENTE": "profilo Prudente (priorità a probabilità più alte, quote contenute e volatilità ridotta)",
+        "BILANCIATO": "profilo Bilanciato (equilibrio tra edge positivo, solidità statistica e quota)",
+        "AGGRESSIVO": "profilo Aggressivo (ricerca di edge elevati e quote più alte con maggiore varianza)",
+    }[profile]
+
+    if not selected:
+        strategy_summary = (
+            "Nessuna partita disponibile rispetta i filtri selezionati al momento. "
+            "Prova a rimuovere il filtro campionato o sincronizzare nuove partite."
+        )
+    elif mode == "MULTIPLA" and accumulator:
+        strategy_summary = (
+            f"Multipla da {accumulator['legs_count']} selezioni costruita con {profile_desc}: "
+            f"quota totale {accumulator['combined_odds']} (probabilità stimata Poisson {accumulator['combined_model_prob_pct']}%, "
+            f"edge combinato {accumulator['combined_edge_pct']:+.1f}%). Stake prudente suggerito: {accumulator['suggested_stake_amount']}€ ({accumulator['suggested_stake_units']}u)."
+        )
+    else:
+        avg_edge = round(sum(p["edge_pct"] for p in selected) / len(selected), 2)
+        strategy_summary = (
+            f"Selezionate {len(selected)} giocate singole con {profile_desc}, "
+            f"edge medio +{avg_edge}% rispetto alle migliori quote ADM disponibili e gestione stake tramite Kelly frazionario."
+        )
+
+    risk_warning = (
+        "Gioca responsabilmente (18+, bookmaker ADM): anche con edge matematico positivo la varianza sul singolo evento resta alta; "
+        "non superare il budget prefissato."
+    )
+
+    provider_used = "motore-statistico-locale"
+    if settings.ai_provider and selected:
+        _check_and_log_ai_call(db, user.id, "RECOMMENDATIONS", settings.ai_provider)
+        compact_picks = [
+            {
+                "match_id": p["match_id"],
+                "partita": p["match_label"],
+                "campionato": p["league_name"],
+                "mercato": p["market"],
+                "esito": p["selection"],
+                "miglior_quota": p["best_odds"],
+                "bookmaker": p["best_bookmaker"],
+                "prob_poisson_pct": p["model_prob_pct"],
+                "prob_mercato_fair_pct": p["market_fair_prob_pct"],
+                "edge_pct": p["edge_pct"],
+                "fiducia": p["confidence"],
+                "stake_suggerito_euro": p["suggested_stake_amount"],
+                "stake_unita": p["suggested_stake_units"],
+                "movimento_quota": p["movement"],
+                "notizie_cache": (p["cached_news"][:260] if p.get("cached_news") else None),
+            }
+            for p in selected
+        ]
+        llm_prompt = f"""L'utente {user.username} ha richiesto consigli sulle giocate con:
+- Profilo rischio: {profile}
+- Modalità: {mode}
+- Bankroll di riferimento: {bankroll}€
+
+GIOCATE GIÀ SELEZIONATE E VERIFICATE DAL MODELLO POISSON/DE-VIG (NON cambiare numeri o quote):
+{json.dumps(compact_picks, ensure_ascii=False)}
+{f"RIEPILOGO MULTIPLA: {json.dumps(accumulator, ensure_ascii=False)}" if accumulator else ""}
+
+COMPITO:
+Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa struttura esatta:
+{{
+  "strategy_summary": "2-3 frasi chiare in italiano che riassumono la strategia e il valore complessivo delle giocate selezionate",
+  "risk_warning": "1 breve frase di gestione del rischio e gioco responsabile",
+  "pick_rationales": [
+    {{"match_id": 123, "rationale": "1-2 frasi concrete in italiano che spiegano perché questa giocata ha valore citando edge, probabilità, bookmaker e (se presenti) movimento quote o news"}}
+  ]
+}}"""
+        try:
+            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, llm_prompt)
+            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                if parsed.get("strategy_summary"):
+                    strategy_summary = str(parsed["strategy_summary"]).strip()
+                if parsed.get("risk_warning"):
+                    risk_warning = str(parsed["risk_warning"]).strip()
+                rat_map = {
+                    int(item["match_id"]): str(item["rationale"]).strip()
+                    for item in parsed.get("pick_rationales", [])
+                    if isinstance(item, dict) and item.get("match_id") is not None and item.get("rationale")
+                }
+                for p in selected:
+                    if p["match_id"] in rat_map:
+                        p["rationale"] = rat_map[p["match_id"]]
+                provider_used = settings.ai_provider
+        except Exception as exc:
+            logger.warning("Fallback consigli AI locale dopo errore LLM: %s", exc)
+            provider_used = "motore-statistico-locale-fallback"
+
+    # Rimuovi campi interni prima della risposta
+    clean_picks = []
+    for p in selected:
+        item = {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
+        clean_picks.append(item)
+
+    return {
+        "risk_profile": profile,
+        "bet_mode": mode,
+        "bankroll": bankroll,
+        "league_filter": league_name or "ALL",
+        "strategy_summary": strategy_summary,
+        "risk_warning": risk_warning,
+        "picks": clean_picks,
+        "accumulator": accumulator,
+        "available_leagues": available_leagues,
+        "provider": provider_used,
+        "quota": get_ai_quota_status(db),
+    }
+
+
+async def chat_with_assistant(
+    db: Session,
+    user: User,
+    message: str,
+    history: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    # Raccogli dati strutturati reali dal DB
+    analyzed, news_map, _ = _collect_upcoming_analyses(db, limit=15)
+
+    user_stats = compute_user_stats(user.bets)
+    leaderboard = compute_group_leaderboard(db)
+
+    context_obj = {
+        "utente_corrente": {
+            "nome": user.username,
+            "giocate_totali": user_stats["total_bets"],
+            "roi_pct": user_stats["roi_pct"],
+            "profitto": user_stats["total_profit"],
+            "win_rate_pct": user_stats["win_rate_pct"],
+            "clv_medio_pct": user_stats["clv"]["avg_clv_pct"],
+        },
+        "classifica_gruppo": [
+            {
+                "pos": r["rank"],
+                "nome": r["username"],
+                "roi_pct": r["roi_pct"],
+                "profitto": r["total_profit"],
+                "serie_vincite": r["current_win_streak"],
+                "clv_medio_pct": r["avg_clv_pct"],
+            }
+            for r in leaderboard
+        ],
+        "partite_in_programma": [
+            {
+                "partita": f"{a['home_team']} - {a['away_team']}",
+                "campionato": a["league_name"],
+                "orario": a["commence_time"][:16],
+                "gol_attesi": {"casa": a["poisson"]["lambda_home"], "trasferta": a["poisson"]["lambda_away"]},
+                "poisson_1x2": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["1X2"].items()},
+                "poisson_ou25": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["OU25"].items()},
+                "poisson_btts": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["BTTS"].items()},
+                "migliori_quote_1x2": a["markets"]["1X2"]["best_odds"],
+                "migliori_quote_ou25": a["markets"]["OU25"]["best_odds"],
+                "migliori_quote_btts": a["markets"]["BTTS"]["best_odds"],
+                "value_bet_modello": [
+                    {
+                        "mercato": vb["market"],
+                        "esito": vb["selection"],
+                        "prob_poisson_pct": vb["model_prob_pct"],
+                        "miglior_quota": vb["best_odds"],
+                        "bookmaker": vb["best_bookmaker"],
+                        "edge_pct": vb["edge_pct"],
+                        "fiducia": vb["confidence"],
+                        "kelly_quarto_pct": vb["kelly_quarter_pct"],
+                    }
+                    for vb in a["value_bets"][:4]
+                ],
+                "movimenti_principali": [
+                    {
+                        "mercato": mv["market"],
+                        "esito": mv["selection"],
+                        "variazione_pct": mv["pct_change"],
+                        "direzione": mv["direction"],
+                    }
+                    for mv in a["movements"][:2]
+                ],
+                "notizie_cache": (news_map[a["id"]][:220] if a["id"] in news_map else None),
+            }
+            for a in analyzed
+        ],
+    }
+
+    if settings.ai_provider:
+        _check_and_log_ai_call(db, user.id, "CHAT", settings.ai_provider)
+        hist_text = ""
+        if history:
+            recent = history[-6:]
+            hist_text = "\nCronologia recente:\n" + "\n".join(
+                f"{h.get('role', 'user')}: {h.get('content', '')}" for h in recent
+            )
+        prompt = f"""DATI REALI ATTUALI DI CALCIO LAB (JSON):
+{json.dumps(context_obj, ensure_ascii=False)}
+{hist_text}
+
+DOMANDA DELL'UTENTE ({user.username}):
+{message}
+
+Rispondi in italiano basandoti SOLO sui dati forniti sopra.
+Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll (es. basato su kelly_quarto_pct) e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
+        try:
+            reply = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            return {
+                "reply": reply,
+                "provider": settings.ai_provider,
+                "quota": get_ai_quota_status(db),
+            }
+        except Exception as exc:
+            logger.warning("Errore LLM chat, uso risposta locale: %s", exc)
+
+    # Risposta locale intelligente basata sui dati strutturati del DB quando non c'è chiave API
+    reply = _build_local_chat_reply(message, context_obj)
+    return {
+        "reply": reply,
+        "provider": "locale",
+        "quota": get_ai_quota_status(db),
+    }
+
+
+def _build_local_chat_reply(message: str, ctx: dict[str, Any]) -> str:
+    q = message.lower()
+    if any(w in q for w in ("classifica", "gruppo", "primo", "chi vince", "amici", "leader")):
+        lines = ["Ecco la classifica attuale del gruppo Calcio Lab (ordinata per ROI):"]
+        for r in ctx["classifica_gruppo"]:
+            clv_s = f", CLV {r['clv_medio_pct']:+.1f}%" if r["clv_medio_pct"] is not None else ""
+            lines.append(
+                f"{r['pos']}. {r['nome']} — ROI {r['roi_pct']:+.1f}%, Profitto {r['profitto']:+.2f}, Serie attiva: {r['serie_vincite']}{clv_s}"
+            )
+        return "\n".join(lines)
+
+    if any(w in q for w in ("mie", "mio", "statistich", "roi", "clv", "rendimento", "profitto")):
+        u = ctx["utente_corrente"]
+        clv_s = f"{u['clv_medio_pct']:+.2f}%" if u["clv_medio_pct"] is not None else "n/d"
+        return (
+            f"Riepilogo del tuo registro personale ({u['nome']}):\n"
+            f"• Giocate totali: {u['giocate_totali']} | Win Rate: {u['win_rate_pct']}%\n"
+            f"• Profitto netto: {u['profitto']:+.2f} | ROI: {u['roi_pct']:+.2f}%\n"
+            f"• Closing Line Value medio: {clv_s}\n"
+            f"(Nota: analisi statistica del tuo storico registrato.)"
+        )
+
+    # Consigli su multipla / schedina
+    if any(w in q for w in ("multipl", "schedin", "bollett", "raddoppi", "tripl")):
+        best_per_match = []
+        for p in ctx["partite_in_programma"]:
+            if p["value_bet_modello"]:
+                # Scegli la selezione più solida per partita
+                top_vb = max(
+                    p["value_bet_modello"],
+                    key=lambda v: v["prob_poisson_pct"] * 0.7 + v["edge_pct"] * 2.0,
+                )
+                best_per_match.append((p["partita"], top_vb))
+        best_per_match.sort(
+            key=lambda x: x[1]["prob_poisson_pct"] * 0.7 + x[1]["edge_pct"] * 2.0,
+            reverse=True,
+        )
+        legs = best_per_match[:3]
+        if len(legs) < 2:
+            return "Al momento non ci sono abbastanza partite con valore statistico per costruire una multipla sensata."
+        comb_odds = 1.0
+        comb_prob = 1.0
+        lines = ["Proposta Multipla (3 selezioni con miglior equilibrio tra probabilità Poisson ed edge):"]
+        for match_lbl, vb in legs:
+            comb_odds *= vb["miglior_quota"]
+            comb_prob *= vb["prob_poisson_pct"] / 100.0
+            lines.append(
+                f"• {match_lbl}: {vb['mercato']} {vb['esito']} @ {vb['miglior_quota']} ({vb['bookmaker']}) — Poisson {vb['prob_poisson_pct']}%, edge +{vb['edge_pct']}%"
+            )
+        lines.append(
+            f"\nQuota totale: {comb_odds:.2f} | Probabilità stimata combinata: {comb_prob * 100:.1f}%\n"
+            f"Stake suggerito: 0.5–1.5% del bankroll (le multiple hanno varianza alta; usa il pannello 'Consigli AI' sopra per personalizzare profilo e importo)."
+        )
+        return "\n".join(lines)
+
+    # Consigli su giocate singole / cosa giocare oggi
+    if any(w in q for w in ("consigl", "giocar", "puntar", "gioco", "scommess", "pick", "oggi", "value", "valore", "edge", "miglior")):
+        vbs = []
+        for p in ctx["partite_in_programma"]:
+            if p["value_bet_modello"]:
+                top_vb = max(
+                    p["value_bet_modello"],
+                    key=lambda v: v["edge_pct"] * 2.5 + v["prob_poisson_pct"] * 0.5,
+                )
+                vbs.append((p["partita"], top_vb))
+        vbs.sort(key=lambda x: x[1]["edge_pct"] * 2.5 + x[1]["prob_poisson_pct"] * 0.5, reverse=True)
+        if not vbs:
+            return "Al momento il modello Poisson non segnala giocate con edge positivo sulle partite in cache."
+        lines = ["Ecco le migliori giocate consigliate oggi in base a modello Poisson ed edge di mercato:"]
+        for match_lbl, vb in vbs[:4]:
+            stake_pct = max(0.5, min(4.0, vb.get("kelly_quarto_pct", 1.0)))
+            lines.append(
+                f"• {match_lbl}: {vb['mercato']} {vb['esito']} @ {vb['miglior_quota']} ({vb['bookmaker']}) — "
+                f"Poisson {vb['prob_poisson_pct']}%, edge +{vb['edge_pct']}% [Fiducia {vb['fiducia']}] | Stake Kelly 1/4: ~{stake_pct:.1f}% bankroll"
+            )
+        lines.append(
+            "\nTip: usa il generatore 'Consigli AI' in alto per filtrare per profilo (Prudente/Bilanciato/Aggressivo), bankroll o campionato e salvare subito nel Registro."
+        )
+        return "\n".join(lines)
+
+    # Ricerca per nome squadra
+    for p in ctx["partite_in_programma"]:
+        tokens = [t.lower() for t in re.split(r"[\s\-]+", p["partita"]) if len(t) >= 4]
+        if any(tok in q for tok in tokens):
+            p1x2 = p["poisson_1x2"]
+            best = p["migliori_quote_1x2"]
+            b_str = ", ".join(f"{k}: {v['odds']} ({v['bookmaker']})" for k, v in best.items())
+            if p["value_bet_modello"]:
+                top = p["value_bet_modello"][0]
+                rec_txt = (
+                    f"Giocata con più valore: {top['mercato']} {top['esito']} @ {top['miglior_quota']} ({top['bookmaker']}), "
+                    f"edge +{top['edge_pct']}% [Fiducia {top['fiducia']}], stake suggerito ~{max(0.5, min(4.0, top.get('kelly_quarto_pct', 1.0))):.1f}% bankroll."
+                )
+            else:
+                rec_txt = "Nessuna value bet netta sopra soglia: meglio passare o attendere movimenti di quota."
+            return (
+                f"Analisi e consiglio per {p['partita']} ({p['campionato']}):\n"
+                f"• Probabilità Poisson 1X2: 1={p1x2['1']}%, X={p1x2['X']}%, 2={p1x2['2']}%\n"
+                f"• Migliori quote 1X2: {b_str}\n"
+                f"• Consiglio: {rec_txt}\n"
+                f"(Per analisi conversazionali estese con LLM inserisci la tua API Key in Gruppo → Impostazioni & API Key.)"
+            )
+
+    return (
+        "Posso aiutarti con analisi e consigli basati sui dati reali di Calcio Lab:\n"
+        "• Consigli del giorno ('Cosa mi consigli di giocare oggi?')\n"
+        "• Proposte di multipla ('Fammi una multipla con le migliori partite')\n"
+        "• Analisi singola partita ('Cosa giocare su Inter - Milan?')\n"
+        "• Le tue statistiche e il tuo CLV ('Qual è il mio ROI e CLV?')\n"
+        "• La classifica del gruppo ('Mostrami la classifica del gruppo')\n"
+        "Puoi anche usare il generatore 'Consigli AI' qui sopra per impostare profilo di rischio e bankroll."
+    )
+
+
+def _regex_parse_slip_text(text: str) -> dict[str, Any]:
+    """Parser locale deterministico per schedine scritte in italiano."""
+    raw = text.strip()
+    # Partita: "Squadra A - Squadra B" o "Squadra A vs Squadra B"
+    match_re = re.search(r"([A-Za-zÀ-ÿ0-9\.\s]{2,30})\s*(?:-|vs\.?|v\.?)\s*([A-Za-zÀ-ÿ0-9\.\s]{2,30})", raw, re.IGNORECASE)
+    if match_re:
+        h = match_re.group(1).strip(" ,;:-")
+        a = re.split(r"[,;\n|@]", match_re.group(2))[0].strip(" ,;:-")
+        # Rimuovi eventuali parole di mercato rimaste attaccate
+        a = re.split(r"\b(over|under|gol|nogol|quota|stake|su|snai|sisal|bet365|eurobet|lottomatica|1x2)\b", a, flags=re.I)[0].strip()
+        match_label = f"{h} - {a}"
+    else:
+        match_label = raw.splitlines()[0][:80]
+
+    # Bookmaker ADM
+    bookmaker = "Snai"
+    for bm in ("Snai", "Sisal", "Bet365", "Eurobet", "Lottomatica", "GoldBet", "Betflag", "Planetwin365", "888sport", "AdmiralBet"):
+        if re.search(rf"\b{bm}\b", raw, re.IGNORECASE):
+            bookmaker = bm
+            break
+
+    # Mercato & Selezione
+    low = raw.lower()
+    market = "1X2"
+    selection = "1"
+    if "over 2.5" in low or "over 2,5" in low or "o2.5" in low:
+        market, selection = "OU25", "Over 2.5"
+    elif "under 2.5" in low or "under 2,5" in low or "u2.5" in low:
+        market, selection = "OU25", "Under 2.5"
+    elif "nogol" in low or "no gol" in low or "ng" in low:
+        market, selection = "BTTS", "NoGol"
+    elif re.search(r"\b(gol|gg|btts)\b", low):
+        market, selection = "BTTS", "Gol"
+    elif re.search(r"\b(1x|x2|12)\b", low):
+        m_dc = re.search(r"\b(1x|x2|12)\b", low)
+        market, selection = "Doppia Chance", m_dc.group(1).upper()
+    else:
+        m_1x2 = re.search(r"(?:esito|segno|giocata|,)\s*(1|X|2)\b", raw, re.IGNORECASE)
+        if m_1x2:
+            market, selection = "1X2", m_1x2.group(1).upper()
+
+    # Quota
+    odds = 1.90
+    m_odds = re.search(r"(?:quota|@|a)\s*(\d+[.,]\d+)", raw, re.IGNORECASE)
+    if m_odds:
+        odds = float(m_odds.group(1).replace(",", "."))
+    else:
+        decimals = [float(x.replace(",", ".")) for x in re.findall(r"\b(\d+[.,]\d{2})\b", raw)]
+        for d in decimals:
+            if 1.05 <= d <= 30.0 and abs(d - 2.5) > 0.001:
+                odds = d
+                break
+
+    # Stake
+    stake = 10.0
+    m_stake = re.search(r"(?:stake|puntata|importo|euro|€|unita|unità)\s*[:=]?\s*(\d+(?:[.,]\d+)?)", raw, re.IGNORECASE)
+    if not m_stake:
+        m_stake = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:€|euro|u\b|unità)", raw, re.IGNORECASE)
+    if m_stake:
+        stake = float(m_stake.group(1).replace(",", "."))
+
+    # Campionato
+    league = "Serie A"
+    for lg in ("Serie A", "Premier League", "La Liga", "Bundesliga", "Champions League", "Europa League", "Serie B"):
+        if lg.lower() in low:
+            league = lg
+            break
+
+    return {
+        "match_label": match_label,
+        "league_name": league,
+        "market": market,
+        "selection": selection,
+        "odds": round(odds, 2),
+        "stake": round(stake, 2),
+        "bookmaker": bookmaker,
+        "notes": "Estratto da testo (verifica e conferma prima di salvare)",
+    }
+
+
+async def parse_bet_slip_text(db: Session, user: User, text: str) -> dict[str, Any]:
+    if settings.ai_provider:
+        _check_and_log_ai_call(db, user.id, "PARSE_SLIP", settings.ai_provider)
+        prompt = f"""Estrai i dettagli della giocata calcistica da questo testo italiano per precompilare il registro personale dell'utente (l'utente confermerà manualmente prima di salvare).
+Testo:
+\"\"\"{text}\"\"\"
+
+Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
+{{
+  "match_label": "Squadra Casa - Squadra Trasferta",
+  "league_name": "Serie A",
+  "market": "1X2 | OU25 | BTTS | Doppia Chance | Altro",
+  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | altro",
+  "odds": 1.85,
+  "stake": 20.0,
+  "bookmaker": "Snai",
+  "notes": "breve nota opzionale"
+}}"""
+        try:
+            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+            parsed = json.loads(cleaned)
+            return {
+                "parsed": parsed,
+                "provider": settings.ai_provider,
+                "requires_confirmation": True,
+                "quota": get_ai_quota_status(db),
+            }
+        except Exception as exc:
+            logger.warning("Fallback parser testo schedina: %s", exc)
+
+    return {
+        "parsed": _regex_parse_slip_text(text),
+        "provider": "locale",
+        "requires_confirmation": True,
+        "quota": get_ai_quota_status(db),
+    }
+
+
+async def parse_bet_slip_image(
+    db: Session,
+    user: User,
+    image_bytes: bytes,
+    content_type: str,
+) -> dict[str, Any]:
+    if not settings.ai_provider:
+        return {
+            "parsed": None,
+            "provider": "none",
+            "requires_confirmation": True,
+            "message": "Per leggere automaticamente le foto delle schedine inserisci GEMINI_API_KEY o OPENAI_API_KEY nel file .env. In alternativa puoi usare l'inserimento rapido da testo o manuale.",
+            "quota": get_ai_quota_status(db),
+        }
+
+    _check_and_log_ai_call(db, user.id, "PARSE_SLIP", settings.ai_provider)
+    prompt = """Leggi questa foto o screenshot di una schedina calcistica ADM italiana ed estrai la giocata principale per precompilare il registro personale (l'utente verificherà e confermerà manualmente).
+Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
+{
+  "match_label": "Squadra Casa - Squadra Trasferta",
+  "league_name": "Serie A",
+  "market": "1X2 | OU25 | BTTS | Doppia Chance | Altro",
+  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | altro",
+  "odds": 1.85,
+  "stake": 20.0,
+  "bookmaker": "Snai",
+  "notes": "estratto da foto schedina"
+}"""
+    raw = await _call_llm(
+        ADVISORY_SYSTEM_PROMPT,
+        prompt,
+        image_bytes=image_bytes,
+        image_mime=content_type or "image/jpeg",
+    )
+    cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    parsed = json.loads(cleaned)
+    return {
+        "parsed": parsed,
+        "provider": settings.ai_provider,
+        "requires_confirmation": True,
+        "quota": get_ai_quota_status(db),
+    }

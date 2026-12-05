@@ -1,0 +1,408 @@
+export interface User {
+  id: number;
+  username: string;
+  is_admin: boolean;
+  avatar_color: string;
+  favorite_bookmaker: string;
+  created_at: string;
+}
+
+export interface InviteCode {
+  id: number;
+  code: string;
+  max_uses: number;
+  uses_count: number;
+  is_active: boolean;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface SyncStatus {
+  sync_interval_minutes: number;
+  odds_api_configured: boolean;
+  stats_api_configured: boolean;
+  ai_provider: string | null;
+  is_demo_mode: boolean;
+  odds_last_sync: string | null;
+  odds_next_sync: string | null;
+  odds_requests_remaining: number | null;
+  odds_requests_used: number | null;
+  stats_last_sync: string | null;
+}
+
+export interface PoissonSelection {
+  prob: number;
+  prob_pct: number;
+  fair_odds: number;
+}
+
+export interface MarketConsensusItem {
+  fair_prob: number;
+  fair_prob_pct: number;
+  fair_odds: number;
+  best_odds: number;
+  best_bookmaker: string;
+  bookmaker_count: number;
+}
+
+export interface BookmakerDevig {
+  margin_pct: number;
+  overround: number;
+  selections: Record<
+    string,
+    {
+      odds: number;
+      implied_prob_pct: number;
+      fair_prob: number;
+      fair_prob_pct: number;
+      fair_odds: number;
+    }
+  >;
+}
+
+export interface MarketOddsData {
+  avg_margin_pct: number;
+  consensus: Record<string, MarketConsensusItem>;
+  per_bookmaker: Record<string, BookmakerDevig>;
+  best_odds: Record<string, { odds: number; bookmaker: string }>;
+}
+
+export interface ValueBet {
+  market: string;
+  selection: string;
+  model_prob_pct: number;
+  model_fair_odds: number;
+  market_fair_prob_pct: number;
+  market_fair_odds: number;
+  best_odds: number;
+  best_bookmaker: string;
+  ev_product: number;
+  edge_pct: number;
+  confidence: 'Alto' | 'Medio' | 'Basso';
+  confidence_score: number;
+  kelly_quarter_pct: number;
+}
+
+export interface OddsMovement {
+  match_id: number;
+  match_label: string;
+  league_name: string;
+  commence_time: string;
+  market: string;
+  selection: string;
+  opening_avg_odds: number;
+  current_avg_odds: number;
+  delta: number;
+  pct_change: number;
+  direction: 'CALO' | 'RIALZO' | 'STABILE';
+  history: { time: string; avg_odds: number }[];
+}
+
+export interface MatchAnalysis {
+  id: number;
+  external_id: string;
+  league_code: string;
+  league_name: string;
+  home_team: string;
+  away_team: string;
+  commence_time: string;
+  status: string;
+  home_score: number | null;
+  away_score: number | null;
+  is_demo: boolean;
+  home_form: string;
+  away_form: string;
+  poisson: {
+    lambda_home: number;
+    lambda_away: number;
+    markets: {
+      '1X2': Record<string, PoissonSelection>;
+      OU25: Record<string, PoissonSelection>;
+      BTTS: Record<string, PoissonSelection>;
+    };
+    top_scores: { score: string; probability: number; fair_odds: number }[];
+  };
+  markets: {
+    '1X2': MarketOddsData;
+    OU25: MarketOddsData;
+    BTTS: MarketOddsData;
+  };
+  value_bets: ValueBet[];
+  movements: OddsMovement[];
+}
+
+export interface Bet {
+  id: number;
+  user_id: number;
+  match_id: number | null;
+  league_name: string;
+  match_label: string;
+  commence_time: string | null;
+  market: string;
+  selection: string;
+  odds: number;
+  stake: number;
+  bookmaker: string;
+  status: 'PENDING' | 'WON' | 'LOST' | 'VOID';
+  profit: number;
+  closing_odds: number | null;
+  closing_fair_odds: number | null;
+  clv_pct: number | null;
+  notes: string | null;
+  is_shared: boolean;
+  shared_at: string | null;
+  created_at: string;
+  settled_at: string | null;
+}
+
+export interface BreakdownRow {
+  name: string;
+  bets: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  staked: number;
+  profit: number;
+  roi_pct: number;
+  avg_clv_pct: number | null;
+}
+
+export interface UserStats {
+  total_bets: number;
+  settled_bets: number;
+  pending_bets: number;
+  wins: number;
+  losses: number;
+  voids: number;
+  total_staked: number;
+  total_profit: number;
+  roi_pct: number;
+  win_rate_pct: number;
+  avg_odds: number;
+  avg_stake: number;
+  current_win_streak: number;
+  best_win_streak: number;
+  clv: {
+    tracked_bets: number;
+    avg_clv_pct: number | null;
+    beat_closing_line_count: number;
+    beat_closing_line_pct: number | null;
+    verdict: string;
+  };
+  timeline: {
+    index: number;
+    date: string;
+    iso_date: string;
+    match_label: string;
+    profit_delta: number;
+    cumulative_profit: number;
+    cumulative_roi_pct: number;
+  }[];
+  by_league: BreakdownRow[];
+  by_market: BreakdownRow[];
+  by_bookmaker: BreakdownRow[];
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  user_id: number;
+  username: string;
+  avatar_color: string;
+  favorite_bookmaker: string;
+  total_bets: number;
+  settled_bets: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_profit: number;
+  roi_pct: number;
+  current_win_streak: number;
+  best_win_streak: number;
+  avg_clv_pct: number | null;
+  beat_closing_line_pct: number | null;
+}
+
+export interface BoardItem {
+  id: number;
+  author: { id: number; username: string; avatar_color: string };
+  match_id: number | null;
+  league_name: string;
+  match_label: string;
+  commence_time: string | null;
+  market: string;
+  selection: string;
+  odds: number;
+  stake: number;
+  bookmaker: string;
+  status: string;
+  profit: number;
+  clv_pct: number | null;
+  notes: string | null;
+  shared_at: string;
+  is_prematch_verified: boolean;
+  kickoff_passed: boolean;
+  comments: {
+    id: number;
+    user_id: number;
+    username: string;
+    avatar_color: string;
+    content: string;
+    created_at: string;
+  }[];
+  reactions: { emoji: string; count: number; reacted_by_me: boolean }[];
+}
+
+export interface NotificationItem {
+  id: number;
+  kind: string;
+  title: string;
+  message: string;
+  match_id: number | null;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface AiQuotaStatus {
+  ai_enabled: boolean;
+  provider: string;
+  model: string;
+  daily_limit: number;
+  used_today: number;
+  remaining_today: number;
+  summary_cache_hours: number;
+}
+
+export interface AiNewsSummary {
+  match_id: number;
+  summary: string;
+  sources: { title: string; source: string; published_at: string; url: string }[];
+  provider: string;
+  cached: boolean;
+  created_at: string;
+  expires_at: string;
+  quota?: AiQuotaStatus;
+}
+
+export interface AiRecommendedPick {
+  match_id: number;
+  league_name: string;
+  match_label: string;
+  commence_time: string;
+  market: string;
+  selection: string;
+  best_odds: number;
+  best_bookmaker: string;
+  model_prob_pct: number;
+  model_fair_odds: number;
+  market_fair_prob_pct: number;
+  edge_pct: number;
+  confidence: 'Alto' | 'Medio' | 'Basso';
+  confidence_score: number;
+  kelly_quarter_pct: number;
+  suggested_stake_pct: number;
+  suggested_stake_units: number;
+  suggested_stake_amount: number;
+  movement: {
+    opening_avg_odds: number;
+    current_avg_odds: number;
+    pct_change: number;
+    direction: 'CALO' | 'RIALZO' | 'STABILE';
+  } | null;
+  rationale: string;
+}
+
+export interface AiAccumulatorSummary {
+  legs_count: number;
+  combined_odds: number;
+  combined_model_prob_pct: number;
+  combined_edge_pct: number;
+  suggested_stake_pct: number;
+  suggested_stake_units: number;
+  suggested_stake_amount: number;
+  potential_return: number;
+}
+
+export interface AiRecommendationsResponse {
+  risk_profile: 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
+  bet_mode: 'SINGOLE' | 'MULTIPLA';
+  bankroll: number;
+  league_filter: string;
+  strategy_summary: string;
+  risk_warning: string;
+  picks: AiRecommendedPick[];
+  accumulator: AiAccumulatorSummary | null;
+  available_leagues: string[];
+  provider: string;
+  quota: AiQuotaStatus;
+}
+
+export interface BacktestResult {
+  summary: {
+    total_historical_matches: number;
+    evaluated_matches: number;
+    min_edge_pct: number;
+    market_filter: string;
+    accuracy_1x2_pct: number;
+    accuracy_ou25_pct: number;
+    accuracy_btts_pct: number;
+    brier_score_1x2: number;
+    log_loss_1x2: number;
+    value_bets_count: number;
+    value_bets_wins: number;
+    value_bets_win_rate_pct: number;
+    simulated_profit_units: number;
+    simulated_roi_pct: number;
+    max_drawdown_units: number;
+  };
+  by_market: {
+    market: string;
+    bets: number;
+    wins: number;
+    win_rate_pct: number;
+    profit_units: number;
+    roi_pct: number;
+  }[];
+  by_season: {
+    season: string;
+    matches: number;
+    accuracy_1x2_pct: number;
+    bets: number;
+    wins: number;
+    profit_units: number;
+    roi_pct: number;
+  }[];
+  by_league: {
+    league_code: string;
+    league_name: string;
+    matches: number;
+    accuracy_1x2_pct: number;
+    bets: number;
+    wins: number;
+    profit_units: number;
+    roi_pct: number;
+  }[];
+  equity_curve: { bet_num: number; date: string; profit: number }[];
+}
+
+export interface GroupSettings {
+  group_name: string;
+  value_bet_min_edge_pct: number;
+  telegram_enabled: boolean;
+  telegram_configured: boolean;
+  telegram_chat_id: string;
+  notify_value_bets: boolean;
+  active_ai_provider: string | null;
+  gemini_configured: boolean;
+  gemini_api_key_masked: string;
+  gemini_model: string;
+  openai_configured: boolean;
+  openai_api_key_masked: string;
+  openai_model: string;
+  the_odds_api_configured: boolean;
+  the_odds_api_key_masked: string;
+  football_data_configured: boolean;
+  football_data_api_key_masked: string;
+  api_football_configured: boolean;
+  api_football_key_masked: string;
+  ai_daily_limit: number;
+}
