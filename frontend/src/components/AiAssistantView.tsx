@@ -576,10 +576,15 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               <button
                 type="button"
                 onClick={generateRecommendations}
-                disabled={recLoading}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 transition shadow"
+                disabled={recLoading || matchesLoading || allMatches.length === 0}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-2 transition shadow"
               >
-                {recLoading ? (
+                {matchesLoading ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Caricamento partite...
+                  </>
+                ) : recLoading ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
                     Elaborazione consigli...
