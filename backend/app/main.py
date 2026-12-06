@@ -116,8 +116,10 @@ app.include_router(ai.router)
 
 @app.get("/api/health")
 def health():
+    db_engine = "postgresql" if "postgresql" in settings.DATABASE_URL else "sqlite"
     return {
         "status": "ok",
         "app": settings.APP_NAME,
+        "database": db_engine,
         "disclaimer": "Calcio Lab non accetta, gestisce o trasferisce denaro e non piazza scommesse.",
     }
