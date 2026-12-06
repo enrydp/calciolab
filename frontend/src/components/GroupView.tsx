@@ -1002,7 +1002,7 @@ export const GroupView: React.FC<Props> = ({
                       disabled={!currentUser.is_admin}
                       className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
                     >
-                      <option value="auto">Automatico (Gemini → DeepSeek → OpenAI)</option>
+                      <option value="auto">Automatico (Gemini → DeepSeek → OpenAI con fallback automatico)</option>
                       <option value="gemini">Google Gemini</option>
                       <option value="deepseek">DeepSeek</option>
                       <option value="openai">OpenAI</option>

@@ -76,14 +76,35 @@ def _check_and_log_ai_call(db: Session, user_id: int | None, feature: str, provi
     db.commit()
 
 
-async def _call_llm(
+def _get_ordered_ai_providers(require_vision: bool = False) -> list[str]:
+    """Restituisce la catena ordinata dei provider AI configurati per fallback automatico."""
+    configured: list[str] = []
+    pref = (settings.AI_PROVIDER_PREFERENCE or "auto").strip().lower()
+    base_order = ["gemini", "deepseek", "openai"]
+    if pref in base_order:
+        order = [pref] + [p for p in base_order if p != pref]
+    else:
+        order = base_order
+
+    for p in order:
+        if require_vision and p == "deepseek":
+            continue
+        if p == "gemini" and settings.GEMINI_API_KEY:
+            configured.append("gemini")
+        elif p == "deepseek" and settings.DEEPSEEK_API_KEY:
+            configured.append("deepseek")
+        elif p == "openai" and settings.OPENAI_API_KEY:
+            configured.append("openai")
+    return configured
+
+
+async def _call_single_provider(
+    provider: str,
     system_prompt: str,
     user_prompt: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
-    provider_override: str | None = None,
 ) -> str:
-    provider = provider_override or settings.ai_provider
     if provider == "gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent"
         is_gemma = "gemma" in settings.GEMINI_MODEL.lower()
@@ -152,7 +173,49 @@ async def _call_llm(
             data = resp.json()
             return data["choices"][0]["message"]["content"].strip()
 
-    raise RuntimeError("Nessuna chiave AI (Gemini, DeepSeek o OpenAI) configurata nelle Impostazioni.")
+    raise RuntimeError(f"Provider AI non supportato: {provider}")
+
+
+async def _call_llm_with_fallback(
+    system_prompt: str,
+    user_prompt: str,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
+) -> tuple[str, str]:
+    """
+    Chiama il provider AI preferito e, se fallisce (es. 429 quota esaurita su Gemini),
+    passa automaticamente al successivo provider configurato (es. DeepSeek -> OpenAI).
+    Ritorna (testo_risposta, provider_label).
+    """
+    providers = _get_ordered_ai_providers(require_vision=bool(image_bytes))
+    if not providers:
+        raise RuntimeError("Nessuna chiave AI (Gemini, DeepSeek o OpenAI) configurata nelle Impostazioni.")
+
+    last_exc: Exception | None = None
+    for idx, prov in enumerate(providers):
+        try:
+            text = await _call_single_provider(
+                prov,
+                system_prompt,
+                user_prompt,
+                image_bytes=image_bytes,
+                image_mime=image_mime,
+            )
+            label = prov if idx == 0 else f"{prov} (fallback automatico)"
+            return text, label
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(providers):
+                logger.warning(
+                    "Provider AI %s non disponibile (%s), passaggio automatico a %s",
+                    prov,
+                    exc,
+                    providers[idx + 1],
+                )
+            else:
+                logger.warning("Provider AI %s fallito (nessun altro fallback LLM): %s", prov, exc)
+
+    raise last_exc or RuntimeError("Tutti i provider AI configurati hanno restituito errore.")
 
 
 async def fetch_match_news_rss(home_team: str, away_team: str) -> list[dict[str, str]]:
@@ -260,8 +323,9 @@ COMPITO:
 Scrivi un riassunto in italiano di MASSIMO 5 RIGHE su infortuni, squalifiche, probabili formazioni e impatto sul quadro statistico fornito.
 Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie recenti nei feed, dichiaralo chiaramente citando le fonti verificate e la data ({today_str}) e sintetizza i dati statistici forniti."""
         try:
-            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
             summary_text = _enforce_max_five_lines(raw)
+            provider_used = used_label
         except Exception as exc:
             logger.warning("Fallback riassunto notizie dopo errore LLM: %s", exc)
             provider_used = "rss_locale_fallback"
@@ -680,7 +744,7 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
   ]
 }}"""
         try:
-            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, llm_prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, llm_prompt)
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
             if isinstance(parsed, dict):
@@ -696,7 +760,7 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
                 for p in selected:
                     if p["match_id"] in rat_map:
                         p["rationale"] = rat_map[p["match_id"]]
-                provider_used = settings.ai_provider
+                provider_used = used_label
         except Exception as exc:
             logger.warning("Fallback consigli AI locale dopo errore LLM: %s", exc)
             provider_used = "motore-statistico-locale-fallback"
@@ -812,10 +876,10 @@ DOMANDA DELL'UTENTE ({user.username}):
 Rispondi in italiano basandoti SOLO sui dati forniti sopra.
 Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll (es. basato su kelly_quarto_pct) e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
         try:
-            reply = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            reply, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
             return {
                 "reply": reply,
-                "provider": settings.ai_provider,
+                "provider": used_label,
                 "quota": get_ai_quota_status(db),
             }
         except Exception as exc:
@@ -1043,12 +1107,12 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
   "notes": "breve nota opzionale"
 }}"""
         try:
-            raw = await _call_llm(ADVISORY_SYSTEM_PROMPT, prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
             return {
                 "parsed": parsed,
-                "provider": settings.ai_provider,
+                "provider": used_label,
                 "requires_confirmation": True,
                 "quota": get_ai_quota_status(db),
             }
@@ -1096,18 +1160,17 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
   "bookmaker": "Snai",
   "notes": "estratto da foto schedina"
 }"""
-    raw = await _call_llm(
+    raw, used_label = await _call_llm_with_fallback(
         ADVISORY_SYSTEM_PROMPT,
         prompt,
         image_bytes=image_bytes,
         image_mime=content_type or "image/jpeg",
-        provider_override=vision_provider,
     )
     cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
     parsed = json.loads(cleaned)
     return {
         "parsed": parsed,
-        "provider": vision_provider,
+        "provider": used_label,
         "requires_confirmation": True,
         "quota": get_ai_quota_status(db),
     }

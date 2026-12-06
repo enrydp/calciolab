@@ -875,31 +875,52 @@ function computeUserStats(bets: Bet[]): UserStats {
   };
 }
 
-async function callLlmFromBrowser(
+function getOrderedBrowserProviders(s: StoredSettings, requireVision = false): ('gemini' | 'deepseek' | 'openai')[] {
+  const pref = (s.ai_provider_preference || 'auto').toLowerCase();
+  const base: ('gemini' | 'deepseek' | 'openai')[] = ['gemini', 'deepseek', 'openai'];
+  const order =
+    pref === 'gemini' || pref === 'deepseek' || pref === 'openai'
+      ? [pref, ...base.filter((p) => p !== pref)]
+      : base;
+  const out: ('gemini' | 'deepseek' | 'openai')[] = [];
+  for (const p of order) {
+    if (requireVision && p === 'deepseek') continue;
+    if (p === 'gemini' && s.gemini_api_key.trim()) out.push('gemini');
+    if (p === 'deepseek' && (s.deepseek_api_key || '').trim()) out.push('deepseek');
+    if (p === 'openai' && s.openai_api_key.trim()) out.push('openai');
+  }
+  return out;
+}
+
+async function callSingleBrowserLlm(
   db: BrowserDb,
+  provider: 'gemini' | 'deepseek' | 'openai',
   systemPrompt: string,
   userPrompt: string,
   imageBase64?: string,
   imageMime = 'image/jpeg'
 ): Promise<string> {
-  const provider = activeAiProvider(db.settings);
   if (provider === 'gemini') {
     const model = db.settings.gemini_model || 'gemini-2.5-flash';
+    const isGemma = model.toLowerCase().includes('gemma');
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(db.settings.gemini_api_key.trim())}`;
-    const parts: any[] = [{ text: userPrompt }];
+    const parts: any[] = [{ text: isGemma ? `${systemPrompt}\n\n${userPrompt}` : userPrompt }];
     if (imageBase64) {
       parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
+    }
+    const bodyObj: any = {
+      contents: [{ role: 'user', parts }],
+      generationConfig: { temperature: 0.25, maxOutputTokens: 1500 },
+    };
+    if (!isGemma) {
+      bodyObj.system_instruction = { parts: [{ text: systemPrompt }] };
     }
     const resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { temperature: 0.25, maxOutputTokens: 1500 },
-      }),
+      body: JSON.stringify(bodyObj),
     });
     if (!resp.ok) {
       const txt = await resp.text();
@@ -935,39 +956,55 @@ async function callLlmFromBrowser(
     return String(data?.choices?.[0]?.message?.content || '').trim();
   }
 
-  if (provider === 'openai') {
-    const model = db.settings.openai_model || 'gpt-4o-mini';
-    const userContent: any = imageBase64
-      ? [
-          { type: 'text', text: userPrompt },
-          { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
-        ]
-      : userPrompt;
-    const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${db.settings.openai_api_key.trim()}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.25,
-        max_tokens: 1500,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-      }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`OpenAI HTTP ${resp.status}: ${txt.slice(0, 160)}`);
-    }
-    const data = await resp.json();
-    return String(data?.choices?.[0]?.message?.content || '').trim();
+  const model = db.settings.openai_model || 'gpt-4o-mini';
+  const userContent: any = imageBase64
+    ? [
+        { type: 'text', text: userPrompt },
+        { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
+      ]
+    : userPrompt;
+  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${db.settings.openai_api_key.trim()}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.25,
+      max_tokens: 1500,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent },
+      ],
+    }),
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`OpenAI HTTP ${resp.status}: ${txt.slice(0, 160)}`);
   }
+  const data = await resp.json();
+  return String(data?.choices?.[0]?.message?.content || '').trim();
+}
 
-  throw new Error('Nessuna API Key AI configurata.');
+async function callLlmFromBrowser(
+  db: BrowserDb,
+  systemPrompt: string,
+  userPrompt: string,
+  imageBase64?: string,
+  imageMime = 'image/jpeg'
+): Promise<string> {
+  const providers = getOrderedBrowserProviders(db.settings, Boolean(imageBase64));
+  if (!providers.length) throw new Error('Nessuna API Key AI configurata.');
+  let lastErr: any = null;
+  for (const prov of providers) {
+    try {
+      return await callSingleBrowserLlm(db, prov, systemPrompt, userPrompt, imageBase64, imageMime);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Tutti i provider AI hanno restituito errore.');
 }
 
 const ADVISORY_SYSTEM_PROMPT = `Sei l'Assistente AI di "Calcio Lab", una web app italiana di analisi statistica e registro personale per scommesse responsabili presso bookmaker con licenza ADM (18+).
