@@ -298,11 +298,39 @@ async def test_api_keys_endpoint(
                 if resp.status_code == 200:
                     results["gemini"] = {"status": "ok", "ok": True, "message": f"Valida ({gem_model})"}
                 else:
-                    results["gemini"] = {
-                        "status": "error",
-                        "ok": False,
-                        "message": f"Chiave o modello non valido (HTTP {resp.status_code})",
-                    }
+                    err_detail = ""
+                    try:
+                        err_detail = resp.json().get("error", {}).get("message", "")
+                    except Exception:
+                        pass
+                    # Controlla se almeno la chiave è valida interrogando /models
+                    list_resp = await client.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models",
+                        params={"key": gem_key, "pageSize": 50},
+                    )
+                    if list_resp.status_code == 200:
+                        models_data = list_resp.json().get("models", [])
+                        valid_ids = [
+                            m.get("name", "").replace("models/", "")
+                            for m in models_data
+                            if "generateContent" in (m.get("supportedGenerationMethods") or [])
+                        ]
+                        flash_picks = [
+                            m for m in valid_ids if any(k in m for k in ("flash", "gemma-3"))
+                        ][:4] or valid_ids[:4]
+                        sugg = f" Prova: {', '.join(flash_picks)}" if flash_picks else ""
+                        results["gemini"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave valida, ma modello '{gem_model}' non riconosciuto.{sugg}",
+                        }
+                    else:
+                        msg_clean = f": {err_detail[:90]}" if err_detail else ""
+                        results["gemini"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave Gemini non valida (HTTP {resp.status_code}){msg_clean}",
+                        }
             except Exception as exc:
                 results["gemini"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
 

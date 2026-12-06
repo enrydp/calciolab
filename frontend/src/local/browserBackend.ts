@@ -1880,9 +1880,39 @@ export async function handleLocalApi<T = any>(
         const r = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gemModel)}?key=${encodeURIComponent(gemKey)}`
         );
-        results.gemini = r.ok
-          ? { status: 'ok', ok: true, message: `Valida (${gemModel})` }
-          : { status: 'error', ok: false, message: `Chiave o modello non valido (HTTP ${r.status})` };
+        if (r.ok) {
+          results.gemini = { status: 'ok', ok: true, message: `Valida (${gemModel})` };
+        } else {
+          let errDetail = '';
+          try {
+            const j = await r.json();
+            errDetail = j?.error?.message || '';
+          } catch {
+            // ignore
+          }
+          const lr = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(gemKey)}&pageSize=50`
+          );
+          if (lr.ok) {
+            const ld = await lr.json();
+            const validIds: string[] = (ld?.models || [])
+              .filter((m: any) => (m?.supportedGenerationMethods || []).includes('generateContent'))
+              .map((m: any) => String(m?.name || '').replace(/^models\//, ''));
+            const picks = validIds.filter((m) => m.includes('flash') || m.includes('gemma-3')).slice(0, 4);
+            const sugg = picks.length ? ` Prova: ${picks.join(', ')}` : '';
+            results.gemini = {
+              status: 'error',
+              ok: false,
+              message: `Chiave valida, ma modello '${gemModel}' non riconosciuto.${sugg}`,
+            };
+          } else {
+            results.gemini = {
+              status: 'error',
+              ok: false,
+              message: `Chiave Gemini non valida (HTTP ${r.status})${errDetail ? `: ${errDetail.slice(0, 90)}` : ''}`,
+            };
+          }
+        }
       } catch (e: any) {
         results.gemini = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
       }
