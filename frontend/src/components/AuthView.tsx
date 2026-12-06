@@ -220,7 +220,7 @@ export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onTog
                     autoComplete="username"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Es. Enrico"
+                    placeholder="Inserisci il tuo nome utente"
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-emerald-500"
                   />
                 </div>
