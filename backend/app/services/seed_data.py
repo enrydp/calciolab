@@ -35,6 +35,19 @@ SERIE_A_TEAMS = [
     ("Cagliari", 1.20, 1.28, 0.92, 1.40, 13, "DLLWL"),
 ]
 
+SERIE_B_TEAMS = [
+    ("Sassuolo", 2.10, 0.80, 1.75, 0.92, 37, "WWWWW"),
+    ("Pisa", 1.88, 0.85, 1.52, 0.96, 34, "WWDWL"),
+    ("Spezia", 1.72, 0.72, 1.35, 0.85, 33, "DWWWD"),
+    ("Cremonese", 1.65, 0.95, 1.42, 1.05, 27, "WLWDD"),
+    ("Palermo", 1.55, 0.98, 1.25, 1.08, 24, "DLWWL"),
+    ("Bari", 1.42, 0.92, 1.18, 1.02, 24, "DDWWD"),
+    ("Cesena", 1.62, 1.12, 1.28, 1.22, 23, "WLWDL"),
+    ("Sampdoria", 1.45, 1.15, 1.22, 1.24, 19, "DLLDW"),
+    ("Juve Stabia", 1.38, 1.04, 1.12, 1.18, 22, "WDLDD"),
+    ("Brescia", 1.35, 1.10, 1.08, 1.22, 20, "LDWLD"),
+]
+
 PREMIER_TEAMS = [
     ("Liverpool", 2.35, 0.76, 1.95, 0.88, 35, "WWWWD"),
     ("Arsenal", 2.15, 0.78, 1.75, 0.90, 31, "WWDWW"),
@@ -123,31 +136,37 @@ def seed_initial_data(db: Session) -> None:
         db.commit()
 
     # 3. Team Stats (per Poisson)
-    if db.query(TeamStats).count() == 0:
-        league_packs = [
-            ("SA", SERIE_A_TEAMS),
-            ("PL", PREMIER_TEAMS),
-            ("PD", LALIGA_TEAMS),
-            ("BL1", BUNDESLIGA_TEAMS),
-        ]
-        for lg_code, teams in league_packs:
-            for name, ah, dh, aa, da, pts, form in teams:
-                ph, pa = 8, 8
-                db.add(
-                    TeamStats(
-                        league_code=lg_code,
-                        team_name=name,
-                        season="2026/27",
-                        played_home=ph,
-                        played_away=pa,
-                        goals_for_home=max(4, round(ah * ph)),
-                        goals_against_home=max(3, round(dh * ph)),
-                        goals_for_away=max(3, round(aa * pa)),
-                        goals_against_away=max(4, round(da * pa)),
-                        points=pts,
-                        form=form,
-                    )
+    league_packs = [
+        ("SA", SERIE_A_TEAMS),
+        ("SB", SERIE_B_TEAMS),
+        ("PL", PREMIER_TEAMS),
+        ("PD", LALIGA_TEAMS),
+        ("BL1", BUNDESLIGA_TEAMS),
+    ]
+    existing_leagues = {r[0] for r in db.query(TeamStats.league_code).distinct().all()}
+    added_stats = False
+    for lg_code, teams in league_packs:
+        if lg_code in existing_leagues:
+            continue
+        for name, ah, dh, aa, da, pts, form in teams:
+            ph, pa = 8, 8
+            db.add(
+                TeamStats(
+                    league_code=lg_code,
+                    team_name=name,
+                    season="2026/27",
+                    played_home=ph,
+                    played_away=pa,
+                    goals_for_home=max(4, round(ah * ph)),
+                    goals_against_home=max(3, round(dh * ph)),
+                    goals_for_away=max(3, round(aa * pa)),
+                    goals_against_away=max(4, round(da * pa)),
+                    points=pts,
+                    form=form,
                 )
+            )
+            added_stats = True
+    if added_stats:
         db.commit()
 
     # 4. Upcoming Demo Matches + Multi-Bookmaker Odds + Historical Snapshots (for Movements)
@@ -170,6 +189,9 @@ def seed_demo_matches(db: Session) -> list[Match]:
         ("SA", "Serie A", "Fiorentina", "Bologna", 30, {"1": -0.11, "Gol": -0.06}),
         ("SA", "Serie A", "Roma", "Torino", 34, {"1": -0.08, "X": +0.12}),
         ("SA", "Serie A", "Udinese", "Cagliari", 50, {"1": -0.10}),
+        ("SB", "Serie B", "Sassuolo", "Pisa", 7, {"1": -0.11, "Over 2.5": -0.08}),
+        ("SB", "Serie B", "Spezia", "Cremonese", 25, {"1": -0.09, "Under 2.5": -0.07}),
+        ("SB", "Serie B", "Palermo", "Sampdoria", 31, {"Gol": -0.09, "1": -0.06}),
         ("PL", "Premier League", "Liverpool", "Chelsea", 8, {"1": -0.09, "Over 2.5": -0.11}),
         ("PL", "Premier League", "Arsenal", "Newcastle", 28, {"1": -0.07, "NoGol": -0.08}),
         ("PL", "Premier League", "Tottenham", "Aston Villa", 32, {"Over 2.5": -0.13, "Gol": -0.09}),

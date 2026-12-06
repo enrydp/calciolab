@@ -236,11 +236,17 @@ def run_tests():
             assert r_tk.status_code == 200, r_tk.text
             assert r_tk.json()["results"]["gemini"]["status"] == "missing"
 
-            # 5. Matches, Poisson, Value Bets, Movements
+            # 5. Matches, Poisson, Value Bets, Movements (inclusa Serie A e Serie B)
             r = client.get("/api/matches", headers=headers)
             assert r.status_code == 200, r.text
             matches = r.json()["matches"]
-            assert len(matches) >= 10
+            assert len(matches) >= 12
+            r_sa = client.get("/api/matches?league=SA", headers=headers)
+            assert r_sa.status_code == 200 and len(r_sa.json()["matches"]) >= 1
+            assert all(m["league_code"] == "SA" for m in r_sa.json()["matches"])
+            r_sb = client.get("/api/matches?league=SB", headers=headers)
+            assert r_sb.status_code == 200 and len(r_sb.json()["matches"]) >= 1
+            assert all(m["league_code"] == "SB" for m in r_sb.json()["matches"])
             m0 = matches[-1]
             assert "1X2" in m0["poisson"]["markets"]
             assert "OU25" in m0["poisson"]["markets"]

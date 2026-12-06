@@ -34,6 +34,7 @@ const BOOKMAKERS_ADM = ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica'];
 
 const LEAGUES = [
   { code: 'SA', name: 'Serie A', odds_sport: 'soccer_italy_serie_a', fd_code: 'SA', apif_id: 135 },
+  { code: 'SB', name: 'Serie B', odds_sport: 'soccer_italy_serie_b', fd_code: 'SB', apif_id: 136 },
   { code: 'PL', name: 'Premier League', odds_sport: 'soccer_epl', fd_code: 'PL', apif_id: 39 },
   { code: 'PD', name: 'La Liga', odds_sport: 'soccer_spain_la_liga', fd_code: 'PD', apif_id: 140 },
   { code: 'BL1', name: 'Bundesliga', odds_sport: 'soccer_germany_bundesliga', fd_code: 'BL1', apif_id: 78 },
@@ -55,6 +56,19 @@ const SERIE_A_TEAMS: [string, number, number, number, number, number, string][] 
   ['Genoa', 1.15, 1.15, 0.95, 1.32, 15, 'DLWDL'],
   ['Como', 1.35, 1.26, 1.1, 1.38, 14, 'LDLLW'],
   ['Cagliari', 1.2, 1.28, 0.92, 1.4, 13, 'DLLWL'],
+];
+
+const SERIE_B_TEAMS: [string, number, number, number, number, number, string][] = [
+  ['Sassuolo', 2.1, 0.8, 1.75, 0.92, 37, 'WWWWW'],
+  ['Pisa', 1.88, 0.85, 1.52, 0.96, 34, 'WWDWL'],
+  ['Spezia', 1.72, 0.72, 1.35, 0.85, 33, 'DWWWD'],
+  ['Cremonese', 1.65, 0.95, 1.42, 1.05, 27, 'WLWDD'],
+  ['Palermo', 1.55, 0.98, 1.25, 1.08, 24, 'DLWWL'],
+  ['Bari', 1.42, 0.92, 1.18, 1.02, 24, 'DDWWD'],
+  ['Cesena', 1.62, 1.12, 1.28, 1.22, 23, 'WLWDL'],
+  ['Sampdoria', 1.45, 1.15, 1.22, 1.24, 19, 'DLLDW'],
+  ['Juve Stabia', 1.38, 1.04, 1.12, 1.18, 22, 'WDLDD'],
+  ['Brescia', 1.35, 1.1, 1.08, 1.22, 20, 'LDWLD'],
 ];
 
 const PREMIER_TEAMS: [string, number, number, number, number, number, string][] = [
@@ -226,6 +240,7 @@ function buildInitialTeamStats(): TeamStatRow[] {
   const out: TeamStatRow[] = [];
   const packs: [string, typeof SERIE_A_TEAMS][] = [
     ['SA', SERIE_A_TEAMS],
+    ['SB', SERIE_B_TEAMS],
     ['PL', PREMIER_TEAMS],
     ['PD', LALIGA_TEAMS],
     ['BL1', BUNDESLIGA_TEAMS],
@@ -265,6 +280,9 @@ function seedDemoMatches(teamStats: TeamStatRow[], startId: number): {
     ['SA', 'Serie A', 'Fiorentina', 'Bologna', 30, { '1': -0.11, Gol: -0.06 }],
     ['SA', 'Serie A', 'Roma', 'Torino', 34, { '1': -0.08, X: 0.12 }],
     ['SA', 'Serie A', 'Udinese', 'Cagliari', 50, { '1': -0.1 }],
+    ['SB', 'Serie B', 'Sassuolo', 'Pisa', 7, { '1': -0.11, 'Over 2.5': -0.08 }],
+    ['SB', 'Serie B', 'Spezia', 'Cremonese', 25, { '1': -0.09, 'Under 2.5': -0.07 }],
+    ['SB', 'Serie B', 'Palermo', 'Sampdoria', 31, { Gol: -0.09, '1': -0.06 }],
     ['PL', 'Premier League', 'Liverpool', 'Chelsea', 8, { '1': -0.09, 'Over 2.5': -0.11 }],
     ['PL', 'Premier League', 'Arsenal', 'Newcastle', 28, { '1': -0.07, NoGol: -0.08 }],
     ['PL', 'Premier League', 'Tottenham', 'Aston Villa', 32, { 'Over 2.5': -0.13, Gol: -0.09 }],

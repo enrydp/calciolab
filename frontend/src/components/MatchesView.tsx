@@ -28,18 +28,19 @@ interface Props {
 }
 
 const LEAGUES = [
-  { code: 'ALL', label: 'Tutti i Campionati' },
   { code: 'SA', label: 'Serie A' },
+  { code: 'SB', label: 'Serie B' },
   { code: 'PL', label: 'Premier League' },
   { code: 'PD', label: 'La Liga' },
   { code: 'BL1', label: 'Bundesliga' },
   { code: 'CL', label: 'Champions League' },
+  { code: 'ALL', label: 'Tutti i Campionati' },
 ];
 
 export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
   const [matches, setMatches] = useState<MatchAnalysis[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
-  const [league, setLeague] = useState('ALL');
+  const [league, setLeague] = useState('SA');
   const [onlyValue, setOnlyValue] = useState(false);
   const [minEdge, setMinEdge] = useState(2.5);
   const [search, setSearch] = useState('');

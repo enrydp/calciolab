@@ -21,6 +21,7 @@ logger = logging.getLogger("calciolab.sync")
 # Mappatura campionati supportati tra The Odds API e football-data.org
 LEAGUES = [
     {"code": "SA", "name": "Serie A", "odds_sport": "soccer_italy_serie_a", "fd_code": "SA", "apif_id": 135},
+    {"code": "SB", "name": "Serie B", "odds_sport": "soccer_italy_serie_b", "fd_code": "SB", "apif_id": 136},
     {"code": "PL", "name": "Premier League", "odds_sport": "soccer_epl", "fd_code": "PL", "apif_id": 39},
     {"code": "PD", "name": "La Liga", "odds_sport": "soccer_spain_la_liga", "fd_code": "PD", "apif_id": 140},
     {"code": "BL1", "name": "Bundesliga", "odds_sport": "soccer_germany_bundesliga", "fd_code": "BL1", "apif_id": 78},
@@ -394,6 +395,9 @@ async def sync_stats_from_football_api(
                 url = f"https://api.football-data.org/v4/competitions/{lg['fd_code']}/standings"
                 try:
                     resp = await client.get(url)
+                    if resp.status_code == 403 and lg["code"] == "SB":
+                        # Serie B richiede piano avanzato su football-data.org: salta silenziosamente
+                        continue
                     if resp.status_code != 200:
                         errors.append(f"{lg['name']}: HTTP {resp.status_code}")
                         continue
