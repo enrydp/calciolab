@@ -380,6 +380,83 @@ def run_tests():
             assert r_parse.status_code == 200
             p = r_parse.json()["parsed"]
             assert p["odds"] == 1.88 and p["stake"] == 25.0 and p["bookmaker"] == "Snai"
+
+            # 9. Storico richieste AI salvato con data/ora e utente + permessi eliminazione
+            r_u2_chat = client.post(
+                "/api/ai/chat",
+                headers=headers_u2,
+                json={"message": "Mostrami la classifica del gruppo"},
+            )
+            assert r_u2_chat.status_code == 200, r_u2_chat.text
+            u2_chat = r_u2_chat.json()
+            assert u2_chat["history_id"] is not None
+            assert u2_chat["created_at"]
+            assert u2_chat["requested_by"]["username"] == "Amico1"
+
+            r_hist_all = client.get("/api/ai/history?limit=50", headers=headers)
+            assert r_hist_all.status_code == 200, r_hist_all.text
+            hist_data = r_hist_all.json()
+            assert hist_data["total"] >= 7  # news + 2 chat + 3 rec + 1 parse
+            kinds_found = {it["kind"] for it in hist_data["items"]}
+            assert {"RECOMMENDATIONS", "CHAT", "NEWS_SUMMARY", "PARSE_SLIP"}.issubset(kinds_found)
+            users_found = {it["user"]["username"] for it in hist_data["items"]}
+            assert {"Enrico", "Amico1"}.issubset(users_found)
+            assert all(it["created_at"] for it in hist_data["items"])
+
+            # Filtro per utente (scope=mine) e per kind
+            r_hist_u2 = client.get("/api/ai/history?scope=mine", headers=headers_u2)
+            assert r_hist_u2.status_code == 200
+            assert r_hist_u2.json()["total"] == 1
+            assert r_hist_u2.json()["items"][0]["user"]["username"] == "Amico1"
+
+            r_hist_rec = client.get("/api/ai/history?kind=RECOMMENDATIONS", headers=headers)
+            assert r_hist_rec.status_code == 200
+            assert len(r_hist_rec.json()["items"]) == 3
+            assert all(it["kind"] == "RECOMMENDATIONS" for it in r_hist_rec.json()["items"])
+
+            # Amico1 NON può cancellare una voce di Enrico, ma può cancellare la propria
+            enrico_item_id = r_hist_rec.json()["items"][0]["id"]
+            r_del_forbid = client.delete(f"/api/ai/history/{enrico_item_id}", headers=headers_u2)
+            assert r_del_forbid.status_code == 403, r_del_forbid.text
+
+            r_del_own = client.delete(f"/api/ai/history/{u2_chat['history_id']}", headers=headers_u2)
+            assert r_del_own.status_code == 200, r_del_own.text
+
+            # 10. Filtro partite già giocate (escluse di default, incluse con include_played=true)
+            from datetime import datetime, timedelta, timezone
+            from app.database import SessionLocal
+            from app.models import Match
+
+            db_chk = SessionLocal()
+            try:
+                old_match = Match(
+                    external_id="test_old_finished_001",
+                    league_code="SA",
+                    league_name="Serie A",
+                    home_team="Squadra Vecchia A",
+                    away_team="Squadra Vecchia B",
+                    commence_time=datetime.now(timezone.utc) - timedelta(hours=5),
+                    status="SCHEDULED",
+                    is_demo=False,
+                )
+                db_chk.add(old_match)
+                db_chk.commit()
+                old_id = old_match.id
+            finally:
+                db_chk.close()
+
+            r_default = client.get("/api/matches?league=SA", headers=headers)
+            assert r_default.status_code == 200
+            d_def = r_default.json()
+            assert d_def["played_count"] == 1
+            assert all(m["id"] != old_id for m in d_def["matches"])
+
+            r_with_played = client.get("/api/matches?league=SA&include_played=true", headers=headers)
+            assert r_with_played.status_code == 200
+            d_inc = r_with_played.json()
+            found_old = [m for m in d_inc["matches"] if m["id"] == old_id]
+            assert len(found_old) == 1
+            assert found_old[0]["status"] == "FINISHED"
             print("ALL BACKEND TESTS PASSED!")
     finally:
         from app.database import engine

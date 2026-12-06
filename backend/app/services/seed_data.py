@@ -170,8 +170,21 @@ def seed_initial_data(db: Session) -> None:
         db.commit()
 
     # 4. Upcoming Demo Matches + Multi-Bookmaker Odds + Historical Snapshots (for Movements)
-    if db.query(Match).count() == 0:
+    existing_matches = db.query(Match).all()
+    if not existing_matches:
         seed_demo_matches(db)
+    elif all(m.is_demo for m in existing_matches):
+        # Se tutte le partite demo salvate sono ormai nel passato, sposta le date nel futuro
+        has_future = any(
+            (m.commence_time.replace(tzinfo=timezone.utc) if m.commence_time.tzinfo is None else m.commence_time) > now
+            for m in existing_matches
+        )
+        if not has_future:
+            for idx, m in enumerate(sorted(existing_matches, key=lambda x: x.id), start=1):
+                m.commence_time = (now + timedelta(hours=6 + idx * 4)).replace(minute=0, second=0, microsecond=0)
+                m.status = "SCHEDULED"
+                m.updated_at = now
+            db.commit()
 
     # 5. Historical Matches (2 stagioni per backtest autentico)
     if db.query(HistoricalMatch).count() == 0:

@@ -18,6 +18,28 @@ from app.services.poisson import (
 
 logger = logging.getLogger("calciolab.sync")
 
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_effective_match_status(match: Match, now: datetime | None = None) -> str:
+    now_utc = now or datetime.now(timezone.utc)
+    if (match.status or "").upper() == "FINISHED":
+        return "FINISHED"
+    commence_utc = _to_utc(match.commence_time)
+    if commence_utc <= now_utc - timedelta(hours=2):
+        return "FINISHED"
+    if commence_utc <= now_utc:
+        return "LIVE"
+    return "SCHEDULED"
+
+
+def is_match_played_or_started(match: Match, now: datetime | None = None) -> bool:
+    return compute_effective_match_status(match, now=now) != "SCHEDULED"
+
 # Mappatura campionati supportati tra The Odds API e football-data.org
 LEAGUES = [
     {"code": "SA", "name": "Serie A", "odds_sport": "soccer_italy_serie_a", "fd_code": "SA", "apif_id": 135},
@@ -325,6 +347,18 @@ async def sync_odds_from_the_odds_api(
                                 )
                                 snapshots_added += 1
             db.commit()
+
+    # Aggiorna lo stato delle partite già terminate nel database
+    finished_cutoff = now - timedelta(hours=2)
+    stale_matches = db.query(Match).filter(Match.status != "FINISHED").all()
+    stale_changed = False
+    for sm in stale_matches:
+        if _to_utc(sm.commence_time) <= finished_cutoff:
+            sm.status = "FINISHED"
+            sm.updated_at = now
+            stale_changed = True
+    if stale_changed:
+        db.commit()
 
     # Rimuovi le partite demo una volta scaricate partite reali
     if matches_updated > 0:
@@ -663,11 +697,12 @@ def build_match_analysis(
             {"time": t, "avg_odds": round(sum(vals) / len(vals), 2)}
             for t, vals in timeline_by_market_sel[(mkt, sel)].items()
         ]
+        commence_iso = _to_utc(match.commence_time).isoformat()
         movements.append({
             "match_id": match.id,
             "match_label": f"{match.home_team} - {match.away_team}",
             "league_name": match.league_name,
-            "commence_time": match.commence_time.isoformat(),
+            "commence_time": commence_iso,
             "market": mkt,
             "selection": sel,
             "opening_avg_odds": round(avg_open, 2),
@@ -679,6 +714,8 @@ def build_match_analysis(
         })
 
     movements.sort(key=lambda x: abs(x["pct_change"]), reverse=True)
+    effective_status = compute_effective_match_status(match)
+    commence_iso = _to_utc(match.commence_time).isoformat()
 
     return {
         "id": match.id,
@@ -687,8 +724,8 @@ def build_match_analysis(
         "league_name": match.league_name,
         "home_team": match.home_team,
         "away_team": match.away_team,
-        "commence_time": match.commence_time.isoformat(),
-        "status": match.status,
+        "commence_time": commence_iso,
+        "status": effective_status,
         "home_score": match.home_score,
         "away_score": match.away_score,
         "is_demo": match.is_demo,

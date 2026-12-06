@@ -95,6 +95,7 @@ export interface OddsMovement {
   delta: number;
   pct_change: number;
   direction: 'CALO' | 'RIALZO' | 'STABILE';
+  status?: string;
   history: { time: string; avg_odds: number }[];
 }
 
@@ -301,9 +302,30 @@ export interface AiNewsSummary {
   sources: { title: string; source: string; published_at: string; url: string }[];
   provider: string;
   cached: boolean;
+  requested_by_username?: string;
+  history_id?: number;
   created_at: string;
   expires_at: string;
   quota?: AiQuotaStatus;
+}
+
+export interface AiRequestAuthor {
+  id: number | null;
+  username: string;
+  avatar_color: string;
+}
+
+export type AiHistoryKind = 'RECOMMENDATIONS' | 'CHAT' | 'NEWS_SUMMARY' | 'PARSE_SLIP';
+
+export interface AiHistoryItem {
+  id: number;
+  kind: AiHistoryKind;
+  title: string;
+  provider: string;
+  created_at: string;
+  user: AiRequestAuthor;
+  request: Record<string, any>;
+  response: Record<string, any>;
 }
 
 export interface AiRecommendedPick {
@@ -356,7 +378,10 @@ export interface AiRecommendationsResponse {
   accumulator: AiAccumulatorSummary | null;
   available_leagues: string[];
   provider: string;
-  quota: AiQuotaStatus;
+  history_id?: number;
+  created_at?: string;
+  requested_by?: AiRequestAuthor;
+  quota?: AiQuotaStatus;
 }
 
 export interface BacktestResult {

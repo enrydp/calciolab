@@ -527,9 +527,21 @@ export const MatchDetailModal: React.FC<Props> = ({ match, onClose, onQuickRegis
                   L&apos;AI non calcola probabilità né consiglia giocate
                 </span>
                 {news && (
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 flex-wrap justify-end">
                     <CheckCircle2 className="w-3 h-3 text-slate-400" />
-                    {news.cached ? 'Da cache' : 'Appena generato'} • {news.provider}
+                    {news.cached ? 'Salvato' : 'Appena generato'}
+                    {news.requested_by_username ? ` da ${news.requested_by_username}` : ''}
+                    {news.created_at
+                      ? ` il ${new Date(news.created_at).toLocaleString('it-IT', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}`
+                      : ''}
+                    {' • '}
+                    {news.provider}
                   </span>
                 )}
               </div>

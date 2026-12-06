@@ -1,4 +1,6 @@
 import {
+  AiHistoryItem,
+  AiHistoryKind,
   AiNewsSummary,
   AiQuotaStatus,
   AiRecommendationsResponse,
@@ -178,6 +180,7 @@ interface StoredNews {
   summary: string;
   sources: { title: string; source: string; published_at: string; url: string }[];
   provider: string;
+  requested_by_username?: string;
   created_at: string;
   expires_at: string;
 }
@@ -195,6 +198,7 @@ interface BrowserDb {
   notifications: NotificationItem[];
   settings: StoredSettings;
   aiUsageDates: string[];
+  aiHistory: AiHistoryItem[];
   newsCache: Record<number, StoredNews>;
   syncMeta: {
     odds_last_sync: string | null;
@@ -463,6 +467,9 @@ function loadDb(): BrowserDb {
     if (raw) {
       const parsed = JSON.parse(raw) as BrowserDb;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.matches)) {
+        if (!Array.isArray(parsed.aiHistory)) {
+          parsed.aiHistory = [];
+        }
         // Se tutte le partite demo sono scadute nel passato, rigenera date fresche
         const hasFuture = parsed.matches.some((m) => Date.parse(m.commence_time) > Date.now());
         if (!hasFuture && parsed.matches.every((m) => m.is_demo)) {
@@ -524,6 +531,7 @@ function loadDb(): BrowserDb {
       ai_daily_limit: 50,
     },
     aiUsageDates: [],
+    aiHistory: [],
     newsCache: {},
     syncMeta: {
       odds_last_sync: null,
@@ -657,6 +665,19 @@ function leagueGoalAvgs(stats: TeamStatRow[], leagueCode: string): [number, numb
   return [ph ? gfh / ph : 1.5, pa ? gfa / pa : 1.18];
 }
 
+function computeEffectiveMatchStatus(match: StoredMatch, nowMs = Date.now()): 'SCHEDULED' | 'LIVE' | 'FINISHED' {
+  if ((match.status || '').toUpperCase() === 'FINISHED') return 'FINISHED';
+  const kickoffMs = Date.parse(match.commence_time);
+  if (!Number.isFinite(kickoffMs)) return 'SCHEDULED';
+  if (kickoffMs <= nowMs - 2 * 3600_000) return 'FINISHED';
+  if (kickoffMs <= nowMs) return 'LIVE';
+  return 'SCHEDULED';
+}
+
+function isMatchPlayedOrStarted(match: StoredMatch, nowMs = Date.now()): boolean {
+  return computeEffectiveMatchStatus(match, nowMs) !== 'SCHEDULED';
+}
+
 function buildMatchAnalysis(db: BrowserDb, match: StoredMatch, minEdgePct = 2.0): MatchAnalysis {
   const snaps = db.snapshots
     .filter((s) => s.match_id === match.id)
@@ -758,7 +779,7 @@ function buildMatchAnalysis(db: BrowserDb, match: StoredMatch, minEdgePct = 2.0)
     home_team: match.home_team,
     away_team: match.away_team,
     commence_time: match.commence_time,
-    status: match.status,
+    status: computeEffectiveMatchStatus(match),
     home_score: match.home_score,
     away_score: match.away_score,
     is_demo: match.is_demo,
@@ -1527,13 +1548,29 @@ export async function handleLocalApi<T = any>(
   if (path === '/api/matches' && method === 'GET') {
     const league = qp.get('league');
     const onlyVb = qp.get('only_value_bets') === 'true';
+    const includePlayed = qp.get('include_played') === 'true';
     const minEdge = Number(qp.get('min_edge_pct') || 2.0);
 
-    let list = [...db.matches].sort((a, b) => a.commence_time.localeCompare(b.commence_time));
+    let list = [...db.matches];
     if (league && league !== 'ALL') list = list.filter((m) => m.league_code === league);
-    let results = list.map((m) => buildMatchAnalysis(db, m, minEdge));
+
+    const nowMs = Date.now();
+    const upcoming = list
+      .filter((m) => !isMatchPlayedOrStarted(m, nowMs))
+      .sort((a, b) => a.commence_time.localeCompare(b.commence_time));
+    const played = list
+      .filter((m) => isMatchPlayedOrStarted(m, nowMs))
+      .sort((a, b) => b.commence_time.localeCompare(a.commence_time));
+
+    const selected = includePlayed ? [...upcoming, ...played] : upcoming;
+    let results = selected.map((m) => buildMatchAnalysis(db, m, minEdge));
     if (onlyVb) results = results.filter((a) => a.value_bets.length > 0);
-    return { matches: results, sync_status: getSyncStatus(db) } as T;
+    return {
+      matches: results,
+      played_count: played.length,
+      upcoming_count: upcoming.length,
+      sync_status: getSyncStatus(db),
+    } as T;
   }
 
   if (path === '/api/matches/sync' && method === 'POST') {
@@ -1545,17 +1582,21 @@ export async function handleLocalApi<T = any>(
   if (path === '/api/matches/movements/all' && method === 'GET') {
     const minAbs = Number(qp.get('min_abs_pct') || 3.0);
     const dir = qp.get('direction');
+    const includePlayed = qp.get('include_played') === 'true';
+    const nowMs = Date.now();
+    const playedCount = db.matches.filter((m) => isMatchPlayedOrStarted(m, nowMs)).length;
+    const pool = includePlayed ? db.matches : db.matches.filter((m) => !isMatchPlayedOrStarted(m, nowMs));
     const allMoves: OddsMovement[] = [];
-    for (const m of db.matches) {
+    for (const m of pool) {
       const a = buildMatchAnalysis(db, m);
       for (const mv of a.movements) {
         if (Math.abs(mv.pct_change) < minAbs) continue;
         if (dir && mv.direction !== dir) continue;
-        allMoves.push(mv);
+        allMoves.push({ ...mv, status: a.status });
       }
     }
     allMoves.sort((a, b) => Math.abs(b.pct_change) - Math.abs(a.pct_change));
-    return { movements: allMoves } as T;
+    return { movements: allMoves, played_count: playedCount } as T;
   }
 
   if (path === '/api/matches/backtest/options' && method === 'GET') {
@@ -2120,8 +2161,68 @@ export async function handleLocalApi<T = any>(
   }
 
   // ==================== AI ASSISTANT ====================
+  const recordAiHistory = (
+    kind: AiHistoryKind,
+    title: string,
+    requestData: Record<string, any>,
+    responseData: Record<string, any>,
+    provider: string
+  ): AiHistoryItem => {
+    const entry: AiHistoryItem = {
+      id: db.nextId++,
+      kind,
+      title: (title || kind).slice(0, 250),
+      provider: (provider || 'locale').slice(0, 120),
+      created_at: new Date().toISOString(),
+      user: {
+        id: currentUser.id,
+        username: currentUser.username,
+        avatar_color: currentUser.avatar_color || '#10b981',
+      },
+      request: requestData,
+      response: responseData,
+    };
+    if (!Array.isArray(db.aiHistory)) db.aiHistory = [];
+    db.aiHistory.unshift(entry);
+    if (db.aiHistory.length > 200) {
+      db.aiHistory = db.aiHistory.slice(0, 200);
+    }
+    saveDb(db);
+    return entry;
+  };
+
   if (path === '/api/ai/status' && method === 'GET') {
     return getAiQuota(db) as T;
+  }
+
+  if (path === '/api/ai/history' && method === 'GET') {
+    const kindParam = (qp.get('kind') || '').trim().toUpperCase();
+    const scopeParam = (qp.get('scope') || 'all').trim().toLowerCase();
+    const limitParam = Math.max(1, Math.min(200, Number(qp.get('limit') || 50)));
+    let items = Array.isArray(db.aiHistory) ? [...db.aiHistory] : [];
+    if (kindParam && kindParam !== 'ALL') {
+      items = items.filter((it) => it.kind === kindParam);
+    }
+    if (scopeParam === 'mine') {
+      items = items.filter((it) => it.user?.id === currentUser.id);
+    }
+    items.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id);
+    return { total: items.length, items: items.slice(0, limitParam) } as T;
+  }
+
+  const histDelMatch = path.match(/^\/api\/ai\/history\/(\d+)$/);
+  if (histDelMatch && method === 'DELETE') {
+    const itemId = Number(histDelMatch[1]);
+    if (!Array.isArray(db.aiHistory)) db.aiHistory = [];
+    const idx = db.aiHistory.findIndex((it) => it.id === itemId);
+    if (idx < 0) throw new ApiError(404, 'Elemento di storico AI non trovato.');
+    const target = db.aiHistory[idx];
+    if (!currentUser.is_admin && target.user?.id !== currentUser.id) {
+      throw new ApiError(403, 'Puoi eliminare solo le tue richieste AI (o essere Admin).');
+    }
+    db.aiHistory.splice(idx, 1);
+    saveDb(db);
+    return { ok: true, deleted_id: itemId } as T;
   }
 
   const serializeMyKeys = (u: StoredUser) => {
@@ -2333,12 +2434,21 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       summary,
       sources: [],
       provider,
+      requested_by_username: currentUser.username,
       created_at: now.toISOString(),
       expires_at: new Date(now.getTime() + 6 * 3600_000).toISOString(),
     };
     db.newsCache[matchId] = entry;
     saveDb(db);
-    return { ...entry, cached: false, quota: getAiQuota(db) } as AiNewsSummary as T;
+    const matchLabel = `${match.home_team} - ${match.away_team}`;
+    const hist = recordAiHistory(
+      'NEWS_SUMMARY',
+      `Notizie AI: ${matchLabel} (${match.league_name})`,
+      { match_id: matchId, match_label: matchLabel, league_name: match.league_name },
+      { match_id: matchId, match_label: matchLabel, league_name: match.league_name, summary, sources: [], provider },
+      provider
+    );
+    return { ...entry, cached: false, history_id: hist.id, quota: getAiQuota(db) } as AiNewsSummary as T;
   }
 
   if (path === '/api/ai/recommendations' && method === 'POST') {
@@ -2579,7 +2689,7 @@ Rispondi SOLO con JSON valido:
     }
 
     const cleanPicks: AiRecommendedPick[] = selected.map(({ _score, _inBand, ...rest }) => rest);
-    return {
+    const resultPayload = {
       risk_profile: profile,
       bet_mode: mode,
       bankroll,
@@ -2590,6 +2700,28 @@ Rispondi SOLO con JSON valido:
       accumulator,
       available_leagues,
       provider,
+    };
+    const picksWord = cleanPicks.length === 1 ? 'giocata' : 'giocate';
+    const lgSuffix = leagueFilter && leagueFilter.toUpperCase() !== 'ALL' ? ` • ${leagueFilter}` : '';
+    const hist = recordAiHistory(
+      'RECOMMENDATIONS',
+      `Consigli ${profile} • ${mode} (${cleanPicks.length} ${picksWord})${lgSuffix}`,
+      {
+        risk_profile: profile,
+        bet_mode: mode,
+        max_picks: effectiveMax,
+        bankroll,
+        league_name: leagueFilter || 'ALL',
+        match_ids: explicitIds,
+      },
+      resultPayload,
+      provider
+    );
+    return {
+      ...resultPayload,
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
       quota: getAiQuota(db),
     } as AiRecommendationsResponse as T;
   }
@@ -2636,7 +2768,22 @@ ${histTxt ? `\nCRONOLOGIA:\n${histTxt}` : ''}
 DOMANDA (${currentUser.username}): ${msg}
 Rispondi in italiano basandoti solo sui dati forniti.`;
         const reply = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, prompt);
-        return { reply, provider: activeAiProvider(db.settings)!, quota: getAiQuota(db) } as T;
+        const prov = activeAiProvider(db.settings)!;
+        const hist = recordAiHistory(
+          'CHAT',
+          msg.slice(0, 140),
+          { message: msg },
+          { message: msg, reply, provider: prov },
+          prov
+        );
+        return {
+          reply,
+          provider: prov,
+          history_id: hist.id,
+          created_at: hist.created_at,
+          requested_by: hist.user,
+          quota: getAiQuota(db),
+        } as T;
       } catch {
         // fallback locale sotto
       }
@@ -2683,11 +2830,27 @@ Rispondi in italiano basandoti solo sui dati forniti.`;
       reply =
         'Posso aiutarti su:\n• Consigli di giornata ("Cosa mi consigli di giocare oggi?")\n• Proposte di multipla ("Fammi una multipla")\n• Statistiche personali ("Analizza il mio ROI e CLV")\nPer risposte LLM complete inserisci una chiave Gemini o OpenAI in Impostazioni & API Key.';
     }
-    return { reply, provider: 'locale', quota: getAiQuota(db) } as T;
+    const hist = recordAiHistory(
+      'CHAT',
+      msg.slice(0, 140),
+      { message: msg },
+      { message: msg, reply, provider: 'locale' },
+      'locale'
+    );
+    return {
+      reply,
+      provider: 'locale',
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
+      quota: getAiQuota(db),
+    } as T;
   }
 
   if (path === '/api/ai/parse-slip/text' && method === 'POST') {
     const text = String(readBody().text || '');
+    let parsed: any = null;
+    let prov = 'locale';
     if (activeAiProvider(db.settings)) {
       consumeAiQuota(db);
       try {
@@ -2696,21 +2859,30 @@ Rispondi in italiano basandoti solo sui dati forniti.`;
           ADVISORY_SYSTEM_PROMPT,
           `Estrai i dettagli della giocata da questo testo e rispondi SOLO con JSON valido con chiavi match_label, league_name, market, selection, odds, stake, bookmaker, notes:\n"""${text}"""`
         );
-        const parsed = JSON.parse(raw.replace(/^```(?:json)?|```$/gm, '').trim());
-        return {
-          parsed,
-          provider: activeAiProvider(db.settings),
-          requires_confirmation: true,
-          quota: getAiQuota(db),
-        } as T;
+        parsed = JSON.parse(raw.replace(/^```(?:json)?|```$/gm, '').trim());
+        prov = activeAiProvider(db.settings) || 'locale';
       } catch {
         // fallback regex
       }
     }
+    if (!parsed) {
+      parsed = regexParseSlipText(text);
+      prov = 'locale';
+    }
+    const hist = recordAiHistory(
+      'PARSE_SLIP',
+      `Schedina da testo: ${parsed.match_label || text.slice(0, 60)}`,
+      { source: 'text', text: text.slice(0, 400) },
+      { parsed, provider: prov },
+      prov
+    );
     return {
-      parsed: regexParseSlipText(text),
-      provider: 'locale',
+      parsed,
+      provider: prov,
       requires_confirmation: true,
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
       quota: getAiQuota(db),
     } as T;
   }
@@ -2738,10 +2910,21 @@ Rispondi in italiano basandoti solo sui dati forniti.`;
       file.type || 'image/jpeg'
     );
     const parsed = JSON.parse(raw.replace(/^```(?:json)?|```$/gm, '').trim());
+    const prov = activeAiProvider(db.settings) || 'locale';
+    const hist = recordAiHistory(
+      'PARSE_SLIP',
+      `Schedina da foto: ${parsed.match_label || 'Immagine'}`,
+      { source: 'image', content_type: file.type || 'image/jpeg' },
+      { parsed, provider: prov },
+      prov
+    );
     return {
       parsed,
-      provider: activeAiProvider(db.settings),
+      provider: prov,
       requires_confirmation: true,
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
       quota: getAiQuota(db),
     } as T;
   }

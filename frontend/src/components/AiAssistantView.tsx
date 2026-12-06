@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Send,
@@ -19,29 +19,55 @@ import {
   Search,
   Check,
   X,
+  History,
+  Clock,
+  Trash2,
+  ChevronDown,
+  ChevronUp,
+  Newspaper,
+  FileText,
+  ExternalLink,
+  Users,
+  User as UserIcon,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
+  AiHistoryItem,
+  AiHistoryKind,
   AiQuotaStatus,
   AiRecommendationsResponse,
   AiRecommendedPick,
+  AiRequestAuthor,
   MatchAnalysis,
+  User,
 } from '../types';
 import { QuickBetPrefill } from './RegisterView';
 
 interface ChatMessage {
+  id: string;
+  historyId?: number;
   role: 'user' | 'assistant';
   content: string;
   provider?: string;
+  createdAt?: string;
+  author?: AiRequestAuthor;
 }
 
 interface Props {
+  currentUser: User;
   onQuickRegister?: (prefill: QuickBetPrefill) => void;
 }
 
-type SubTab = 'advisor' | 'chat';
+type SubTab = 'advisor' | 'chat' | 'history';
 type RiskProfile = 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
 type BetMode = 'SINGOLE' | 'MULTIPLA';
+
+const WELCOME_CHAT_MSG: ChatMessage = {
+  id: 'welcome',
+  role: 'assistant',
+  content:
+    'Ciao! Sono l’Assistente di Calcio Lab. Posso consigliarti giocate singole o multiple basate sul modello Poisson, confronto quote ADM, edge %, movimenti quote e notizie, oltre ad analizzare il tuo registro (ROI/CLV) e la classifica del gruppo.\n\nTutte le richieste e risposte vengono salvate automaticamente con data, ora e nome utente nello Storico AI.',
+};
 
 const SUGGESTED_PROMPTS = [
   'Cosa mi consigli di giocare oggi?',
@@ -95,9 +121,115 @@ function formatKickoff(iso: string): string {
   }
 }
 
-export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
+function formatDateTimeFull(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const dt = new Date(iso);
+    return dt.toLocaleString('it-IT', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
+function historyItemToRecResult(item: AiHistoryItem): AiRecommendationsResponse {
+  const res = item.response || {};
+  return {
+    risk_profile: res.risk_profile || item.request?.risk_profile || 'BILANCIATO',
+    bet_mode: res.bet_mode || item.request?.bet_mode || 'SINGOLE',
+    bankroll: Number(res.bankroll ?? item.request?.bankroll ?? 100),
+    league_filter: res.league_filter || item.request?.league_name || 'ALL',
+    strategy_summary: res.strategy_summary || '',
+    risk_warning: res.risk_warning || '',
+    picks: Array.isArray(res.picks) ? res.picks : [],
+    accumulator: res.accumulator || null,
+    available_leagues: Array.isArray(res.available_leagues) ? res.available_leagues : [],
+    provider: res.provider || item.provider || 'locale',
+    history_id: item.id,
+    created_at: item.created_at,
+    requested_by: item.user,
+  };
+}
+
+function buildChatMessagesFromHistory(items: AiHistoryItem[]): ChatMessage[] {
+  const chatItems = items
+    .filter((it) => it.kind === 'CHAT')
+    .slice()
+    .reverse();
+  if (chatItems.length === 0) return [WELCOME_CHAT_MSG];
+
+  const out: ChatMessage[] = [WELCOME_CHAT_MSG];
+  for (const it of chatItems) {
+    const reqMsg = String(it.response?.message || it.request?.message || it.title || '').trim();
+    const reply = String(it.response?.reply || '').trim();
+    if (reqMsg) {
+      out.push({
+        id: `hist-u-${it.id}`,
+        historyId: it.id,
+        role: 'user',
+        content: reqMsg,
+        createdAt: it.created_at,
+        author: it.user,
+      });
+    }
+    if (reply) {
+      out.push({
+        id: `hist-a-${it.id}`,
+        historyId: it.id,
+        role: 'assistant',
+        content: reply,
+        provider: it.response?.provider || it.provider,
+        createdAt: it.created_at,
+        author: it.user,
+      });
+    }
+  }
+  return out;
+}
+
+const KIND_META: Record<
+  AiHistoryKind,
+  { label: string; badgeClass: string; icon: React.ComponentType<{ className?: string }> }
+> = {
+  RECOMMENDATIONS: {
+    label: 'Consigli AI',
+    badgeClass: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
+    icon: Wand2,
+  },
+  CHAT: {
+    label: 'Chat AI',
+    badgeClass: 'bg-sky-500/15 border-sky-500/40 text-sky-300',
+    icon: MessageSquare,
+  },
+  NEWS_SUMMARY: {
+    label: 'Notizie AI',
+    badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-300',
+    icon: Newspaper,
+  },
+  PARSE_SLIP: {
+    label: 'Schedina AI',
+    badgeClass: 'bg-purple-500/15 border-purple-500/40 text-purple-300',
+    icon: FileText,
+  },
+};
+
+export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister }) => {
   const [subTab, setSubTab] = useState<SubTab>('advisor');
   const [quota, setQuota] = useState<AiQuotaStatus | null>(null);
+
+  // Storico AI persistito su DB
+  const [historyItems, setHistoryItems] = useState<AiHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [historyKindFilter, setHistoryKindFilter] = useState<'ALL' | AiHistoryKind>('ALL');
+  const [historyUserFilter, setHistoryUserFilter] = useState<string>('ALL');
+  const [historySearch, setHistorySearch] = useState<string>('');
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<number[]>([]);
+  const [deletingHistoryId, setDeletingHistoryId] = useState<number | null>(null);
 
   // Stato generatore Consigli AI
   const [riskProfile, setRiskProfile] = useState<RiskProfile>('BILANCIATO');
@@ -116,13 +248,8 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
   const [recResult, setRecResult] = useState<AiRecommendationsResponse | null>(null);
 
   // Stato Chat AI
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      role: 'assistant',
-      content:
-        'Ciao! Sono l’Assistente di Calcio Lab. Posso consigliarti giocate singole o multiple basate sul modello Poisson, confronto quote ADM, edge %, movimenti quote e notizie, oltre ad analizzare il tuo registro (ROI/CLV) e la classifica del gruppo.\n\nTutte le proposte sono ancorate ai dati reali dell’app con gestione stake prudente (Kelly frazionario).',
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_CHAT_MSG]);
+  const [chatScope, setChatScope] = useState<'all' | 'mine'>('all');
   const [input, setInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
@@ -140,10 +267,118 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
       .finally(() => setMatchesLoading(false));
   };
 
+  const loadAiHistory = async (restoreLatest = false) => {
+    setHistoryLoading(true);
+    try {
+      const res = await apiFetch<{ total: number; items: AiHistoryItem[] }>('/api/ai/history?limit=120');
+      const items = res.items || [];
+      setHistoryItems(items);
+      if (restoreLatest) {
+        const latestRec = items.find((it) => it.kind === 'RECOMMENDATIONS');
+        if (latestRec) {
+          setRecResult(historyItemToRecResult(latestRec));
+        }
+        setMessages(buildChatMessagesFromHistory(items));
+        if (items.length > 0) {
+          setExpandedHistoryIds([items[0].id]);
+        }
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
   useEffect(() => {
     apiFetch<AiQuotaStatus>('/api/ai/status').then(setQuota).catch(console.error);
     loadMatchesForPicker();
+    loadAiHistory(true);
   }, []);
+
+  const savedRecItems = useMemo(
+    () => historyItems.filter((it) => it.kind === 'RECOMMENDATIONS'),
+    [historyItems]
+  );
+
+  const distinctHistoryUsers = useMemo(() => {
+    const names = new Set<string>();
+    for (const it of historyItems) {
+      if (it.user?.username) names.add(it.user.username);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [historyItems]);
+
+  const filteredHistoryItems = useMemo(() => {
+    return historyItems.filter((it) => {
+      if (historyKindFilter !== 'ALL' && it.kind !== historyKindFilter) return false;
+      if (historyUserFilter === 'MINE') {
+        if (it.user?.id !== currentUser.id && it.user?.username !== currentUser.username) return false;
+      } else if (historyUserFilter !== 'ALL') {
+        if (it.user?.username !== historyUserFilter) return false;
+      }
+      if (historySearch.trim()) {
+        const q = historySearch.trim().toLowerCase();
+        const hay = [
+          it.title,
+          it.user?.username,
+          it.provider,
+          it.response?.strategy_summary,
+          it.response?.reply,
+          it.response?.summary,
+          it.request?.message,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [historyItems, historyKindFilter, historyUserFilter, historySearch, currentUser]);
+
+  const visibleChatMessages = useMemo(() => {
+    if (chatScope === 'all') return messages;
+    return messages.filter(
+      (m) =>
+        m.id === 'welcome' ||
+        !m.author ||
+        m.author.id === currentUser.id ||
+        m.author.username === currentUser.username
+    );
+  }, [messages, chatScope, currentUser]);
+
+  const toggleExpandHistory = (id: number) => {
+    setExpandedHistoryIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleOpenSavedRec = (item: AiHistoryItem) => {
+    setRecResult(historyItemToRecResult(item));
+    setSubTab('advisor');
+  };
+
+  const handleDeleteHistory = async (item: AiHistoryItem) => {
+    if (!window.confirm(`Eliminare "${item.title}" dallo storico AI?`)) return;
+    setDeletingHistoryId(item.id);
+    try {
+      await apiFetch(`/api/ai/history/${item.id}`, { method: 'DELETE' });
+      const nextItems = historyItems.filter((x) => x.id !== item.id);
+      setHistoryItems(nextItems);
+      if (recResult?.history_id === item.id) {
+        const nextRec = nextItems.find((x) => x.kind === 'RECOMMENDATIONS');
+        setRecResult(nextRec ? historyItemToRecResult(nextRec) : null);
+      }
+      if (item.kind === 'CHAT') {
+        setMessages(buildChatMessagesFromHistory(nextItems));
+      }
+    } catch (err: any) {
+      alert(err.message || 'Impossibile eliminare la voce di storico.');
+    } finally {
+      setDeletingHistoryId(null);
+    }
+  };
 
   const toggleMatchSelection = (id: number) => {
     setSelectedMatchIds((prev) => {
@@ -195,6 +430,7 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
         setAvailableLeagues(res.available_leagues);
       }
       if (res.quota) setQuota(res.quota);
+      loadAiHistory(false);
     } catch (err: any) {
       setRecError(err.message || 'Impossibile generare i consigli AI.');
     } finally {
@@ -222,34 +458,67 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
     const content = (textOverride ?? input).trim();
     if (!content || chatLoading) return;
 
-    const newUserMsg: ChatMessage = { role: 'user', content };
+    const nowIso = new Date().toISOString();
+    const meAuthor: AiRequestAuthor = {
+      id: currentUser.id,
+      username: currentUser.username,
+      avatar_color: currentUser.avatar_color,
+    };
+    const tempUserId = `tmp-u-${Date.now()}`;
+    const newUserMsg: ChatMessage = {
+      id: tempUserId,
+      role: 'user',
+      content,
+      createdAt: nowIso,
+      author: meAuthor,
+    };
     const nextHistory = [...messages, newUserMsg];
     setMessages(nextHistory);
     if (!textOverride) setInput('');
     setChatLoading(true);
 
     try {
-      const res = await apiFetch<{ reply: string; provider: string; quota: AiQuotaStatus }>(
-        '/api/ai/chat',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            message: content,
-            history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
-          }),
-        }
-      );
+      const res = await apiFetch<{
+        reply: string;
+        provider: string;
+        history_id?: number;
+        created_at?: string;
+        requested_by?: AiRequestAuthor;
+        quota: AiQuotaStatus;
+      }>('/api/ai/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          message: content,
+          history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+      const ts = res.created_at || new Date().toISOString();
+      const author = res.requested_by || meAuthor;
       setMessages((prev) => [
-        ...prev,
-        { role: 'assistant', content: res.reply, provider: res.provider },
+        ...prev.map((m) =>
+          m.id === tempUserId ? { ...m, historyId: res.history_id, createdAt: ts, author } : m
+        ),
+        {
+          id: res.history_id ? `hist-a-${res.history_id}` : `tmp-a-${Date.now()}`,
+          historyId: res.history_id,
+          role: 'assistant',
+          content: res.reply,
+          provider: res.provider,
+          createdAt: ts,
+          author,
+        },
       ]);
       if (res.quota) setQuota(res.quota);
+      loadAiHistory(false);
     } catch (err: any) {
       setMessages((prev) => [
         ...prev,
         {
+          id: `err-${Date.now()}`,
           role: 'assistant',
           content: `Attenzione: ${err.message || 'impossibile completare la richiesta.'}`,
+          createdAt: new Date().toISOString(),
+          author: meAuthor,
         },
       ]);
     } finally {
@@ -304,8 +573,8 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
         )}
       </div>
 
-      {/* Selettore Modalità: Consigli AI vs Chat */}
-      <div className="flex items-center gap-2">
+      {/* Selettore Modalità: Consigli AI vs Chat vs Storico */}
+      <div className="flex flex-wrap items-center gap-2">
         <button
           onClick={() => setSubTab('advisor')}
           className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
@@ -327,6 +596,20 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
         >
           <MessageSquare className="w-4 h-4" />
           Chat Assistente
+        </button>
+        <button
+          onClick={() => setSubTab('history')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+            subTab === 'history'
+              ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
+              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+          }`}
+        >
+          <History className="w-4 h-4" />
+          Storico AI
+          <span className="px-1.5 py-0.5 rounded-md bg-slate-950/70 border border-slate-700/80 text-[10px] font-mono-num">
+            {historyItems.length}
+          </span>
         </button>
       </div>
 
@@ -605,8 +888,60 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
             </div>
           )}
 
+          {/* Selettore rapido ultime analisi Consigli AI salvate */}
+          {savedRecItems.length > 0 && (
+            <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 inline-flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-emerald-400" />
+                  Ultime analisi salvate ({savedRecItems.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHistoryKindFilter('RECOMMENDATIONS');
+                    setSubTab('history');
+                  }}
+                  className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 transition"
+                >
+                  Apri tutto lo Storico →
+                </button>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {savedRecItems.slice(0, 8).map((item) => {
+                  const active = recResult?.history_id === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setRecResult(historyItemToRecResult(item))}
+                      className={`shrink-0 text-left px-3 py-2 rounded-xl border text-[11px] transition ${
+                        active
+                          ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="font-semibold truncate max-w-[220px]">{item.title}</div>
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center text-[9px] font-bold text-white shrink-0"
+                          style={{ backgroundColor: item.user?.avatar_color || '#10b981' }}
+                        >
+                          {(item.user?.username || '?').slice(0, 1).toUpperCase()}
+                        </span>
+                        <span className="font-medium text-slate-300">{item.user?.username}</span>
+                        <span>•</span>
+                        <span>{formatDateTimeFull(item.created_at)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Stato iniziale prima della prima generazione */}
-          {!recResult && !recLoading && (
+          {!recResult && !recLoading && !historyLoading && (
             <div className="bg-slate-900/60 border border-dashed border-slate-800 rounded-2xl p-8 text-center space-y-2">
               <Sparkles className="w-7 h-7 text-emerald-400 mx-auto" />
               <h3 className="text-sm font-bold text-white">Pronto a generare le proposte del giorno</h3>
@@ -624,20 +959,39 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               {/* Sintesi strategia */}
               <div className="bg-slate-900/90 border border-emerald-500/30 rounded-2xl p-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-300">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-300">
                     <Sparkles className="w-4 h-4" />
                     Strategia consigliata • {recResult.risk_profile} ({recResult.bet_mode})
                   </div>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono-num font-semibold ${
-                      recResult.provider.includes('locale')
-                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
-                        : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                    }`}
-                  >
-                    <Bot className="w-3.5 h-3.5" />
-                    Modello usato: {recResult.provider}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {recResult.requested_by && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] text-slate-200">
+                        <span
+                          className="w-4 h-4 rounded-full inline-flex items-center justify-center text-[9px] font-bold text-white"
+                          style={{ backgroundColor: recResult.requested_by.avatar_color || '#10b981' }}
+                        >
+                          {recResult.requested_by.username.slice(0, 1).toUpperCase()}
+                        </span>
+                        <span className="font-semibold">{recResult.requested_by.username}</span>
+                        {recResult.created_at && (
+                          <span className="text-slate-400 inline-flex items-center gap-1 ml-1">
+                            <Clock className="w-3 h-3" />
+                            {formatDateTimeFull(recResult.created_at)}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono-num font-semibold ${
+                        recResult.provider.includes('locale')
+                          ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                          : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      }`}
+                    >
+                      <Bot className="w-3.5 h-3.5" />
+                      Modello usato: {recResult.provider}
+                    </span>
+                  </div>
                 </div>
                 <p className="text-xs text-slate-200 leading-relaxed">{recResult.strategy_summary}</p>
                 <p className="text-[11px] text-amber-300/90">{recResult.risk_warning}</p>
@@ -821,11 +1175,41 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
 
       {/* ==================== TAB 2: CHAT ASSISTENTE ==================== */}
       {subTab === 'chat' && (
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl flex flex-col h-[540px] overflow-hidden">
+        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl flex flex-col h-[580px] overflow-hidden">
+          {/* Barra intestazione chat salvata */}
+          <div className="px-4 py-2.5 border-b border-slate-800 bg-slate-950/80 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-400 inline-flex items-center gap-1.5">
+              <History className="w-3.5 h-3.5 text-emerald-400" />
+              Cronologia chat salvata automaticamente con utente, data e ora
+            </span>
+            <div className="inline-flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setChatScope('all')}
+                className={`px-2.5 py-1 rounded-md font-semibold inline-flex items-center gap-1 transition ${
+                  chatScope === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Users className="w-3 h-3" />
+                Tutti
+              </button>
+              <button
+                type="button"
+                onClick={() => setChatScope('mine')}
+                className={`px-2.5 py-1 rounded-md font-semibold inline-flex items-center gap-1 transition ${
+                  chatScope === 'mine' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <UserIcon className="w-3 h-3" />
+                Solo miei
+              </button>
+            </div>
+          </div>
+
           <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {messages.map((m, idx) => (
+            {visibleChatMessages.map((m) => (
               <div
-                key={idx}
+                key={m.id}
                 className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
               >
                 <div
@@ -835,10 +1219,33 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
                       : 'bg-slate-950/90 border border-slate-800 text-slate-200 rounded-bl-sm'
                   }`}
                 >
+                  {m.role === 'user' && (m.author || m.createdAt) && (
+                    <div className="flex items-center justify-between gap-3 text-[10px] opacity-90 mb-1 pb-1 border-b border-white/20">
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center text-[9px] font-bold text-white ring-1 ring-white/40"
+                          style={{ backgroundColor: m.author?.avatar_color || '#10b981' }}
+                        >
+                          {(m.author?.username || currentUser.username).slice(0, 1).toUpperCase()}
+                        </span>
+                        {m.author?.username || currentUser.username}
+                      </span>
+                      {m.createdAt && (
+                        <span className="inline-flex items-center gap-1 font-mono-num">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatDateTimeFull(m.createdAt)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {m.content}
-                  {m.provider && (
-                    <div className="text-[10px] text-slate-500 mt-1.5 text-right">
-                      Fonte risposta: {m.provider}
+                  {m.role === 'assistant' && (m.provider || m.createdAt) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 mt-1.5 pt-1 border-t border-slate-800/80">
+                      <span>
+                        {m.author ? `Risposta per ${m.author.username}` : 'Assistente AI'}
+                        {m.createdAt ? ` • ${formatDateTimeFull(m.createdAt)}` : ''}
+                      </span>
+                      {m.provider && <span>Fonte: {m.provider}</span>}
                     </div>
                   )}
                 </div>
@@ -926,6 +1333,333 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               Invia
             </button>
           </form>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: STORICO RICHIESTE AI ==================== */}
+      {subTab === 'history' && (
+        <div className="space-y-4">
+          {/* Barra filtri */}
+          <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['ALL', 'Tutti'],
+                    ['RECOMMENDATIONS', 'Consigli AI'],
+                    ['CHAT', 'Chat'],
+                    ['NEWS_SUMMARY', 'Notizie'],
+                    ['PARSE_SLIP', 'Schedine'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setHistoryKindFilter(k)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                      historyKindFilter === k
+                        ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => loadAiHistory(false)}
+                disabled={historyLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 transition"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
+                Aggiorna
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="sm:col-span-2 relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder="Cerca nello storico per partita, utente, domanda o risposta..."
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <select
+                value={historyUserFilter}
+                onChange={(e) => setHistoryUserFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
+              >
+                <option value="ALL">Tutti gli utenti</option>
+                <option value="MINE">Solo le mie richieste ({currentUser.username})</option>
+                {distinctHistoryUsers.map((uname) => (
+                  <option key={uname} value={uname}>
+                    Utente: {uname}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Elenco richieste salvate */}
+          {historyLoading ? (
+            <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-400">
+              Caricamento storico richieste AI...
+            </div>
+          ) : filteredHistoryItems.length === 0 ? (
+            <div className="bg-slate-900/60 border border-dashed border-slate-800 rounded-2xl p-8 text-center space-y-2">
+              <History className="w-7 h-7 text-slate-500 mx-auto" />
+              <h3 className="text-sm font-bold text-white">Nessuna richiesta AI trovata</h3>
+              <p className="text-xs text-slate-400">
+                Ogni richiesta fatta in Consigli AI, Chat, Notizie partita o Lettura Schedina viene salvata automaticamente qui con data, ora e utente.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredHistoryItems.map((item) => {
+                const meta = KIND_META[item.kind] || KIND_META.CHAT;
+                const KindIcon = meta.icon;
+                const isExpanded = expandedHistoryIds.includes(item.id);
+                const canDelete =
+                  currentUser.is_admin ||
+                  item.user?.id === currentUser.id ||
+                  item.user?.username === currentUser.username;
+
+                return (
+                  <div
+                    key={item.id}
+                    className="bg-slate-900/85 border border-slate-800 rounded-2xl overflow-hidden"
+                  >
+                    {/* Header riga storico */}
+                    <div className="p-4 flex flex-wrap items-start justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandHistory(item.id)}
+                        className="flex-1 min-w-0 text-left space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-semibold ${meta.badgeClass}`}
+                          >
+                            <KindIcon className="w-3 h-3" />
+                            {meta.label}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 font-semibold">
+                            <span
+                              className="w-4 h-4 rounded-full inline-flex items-center justify-center text-[9px] font-bold text-white"
+                              style={{ backgroundColor: item.user?.avatar_color || '#10b981' }}
+                            >
+                              {(item.user?.username || '?').slice(0, 1).toUpperCase()}
+                            </span>
+                            {item.user?.username || 'Utente'}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-slate-400 font-mono-num">
+                            <Clock className="w-3 h-3" />
+                            {formatDateTimeFull(item.created_at)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-950/80 border border-slate-800 text-slate-400 font-mono-num">
+                            {item.provider}
+                          </span>
+                        </div>
+                        <div className="text-sm font-bold text-white break-words">
+                          {item.title}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.kind === 'RECOMMENDATIONS' && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSavedRec(item)}
+                            className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 transition"
+                          >
+                            <Wand2 className="w-3 h-3" />
+                            Apri in Consigli
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandHistory(item.id)}
+                          className="p-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 transition"
+                          title={isExpanded ? 'Comprimi' : 'Mostra risultato'}
+                        >
+                          {isExpanded ? (
+                            <ChevronUp className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            disabled={deletingHistoryId === item.id}
+                            onClick={() => handleDeleteHistory(item)}
+                            className="p-1.5 rounded-xl bg-slate-950 hover:bg-rose-500/20 border border-slate-800 text-slate-400 hover:text-rose-300 transition disabled:opacity-40"
+                            title="Elimina dallo storico"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Corpo espanso con il risultato salvato */}
+                    {isExpanded && (
+                      <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 bg-slate-950/40 space-y-3 text-xs">
+                        {item.kind === 'RECOMMENDATIONS' && (() => {
+                          const rec = historyItemToRecResult(item);
+                          return (
+                            <div className="space-y-3">
+                              {rec.strategy_summary && (
+                                <p className="text-slate-200 leading-relaxed">{rec.strategy_summary}</p>
+                              )}
+                              {rec.accumulator && (
+                                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 font-mono-num">
+                                  <span className="font-bold text-emerald-300">
+                                    Multipla ({rec.accumulator.legs_count} selezioni) • Quota {rec.accumulator.combined_odds.toFixed(2)}
+                                  </span>
+                                  <span className="text-slate-200">
+                                    Stake {rec.accumulator.suggested_stake_amount.toFixed(2)}€ ({rec.accumulator.suggested_stake_units}u) • Vincita lorda {rec.accumulator.potential_return.toFixed(2)}€
+                                  </span>
+                                </div>
+                              )}
+                              {rec.picks.length > 0 && (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                  {rec.picks.map((pick, i) => (
+                                    <div
+                                      key={`${item.id}-${pick.match_id}-${i}`}
+                                      className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2"
+                                    >
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div>
+                                          <div className="text-[10px] text-slate-400">
+                                            {pick.league_name} • {formatKickoff(pick.commence_time)}
+                                          </div>
+                                          <div className="font-bold text-white">{pick.match_label}</div>
+                                        </div>
+                                        <span className="font-mono-num font-bold text-emerald-300">
+                                          {pick.market} {pick.selection} @ {Number(pick.best_odds).toFixed(2)}
+                                        </span>
+                                      </div>
+                                      <div className="text-[11px] text-slate-400 font-mono-num">
+                                        {pick.best_bookmaker} • Poisson {pick.model_prob_pct}% • Edge{' '}
+                                        {pick.edge_pct >= 0 ? '+' : ''}
+                                        {pick.edge_pct}% • Stake {Number(pick.suggested_stake_amount).toFixed(0)}€
+                                      </div>
+                                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                                        {pick.rationale}
+                                      </p>
+                                      {onQuickRegister && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRegisterPick(pick)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold transition"
+                                        >
+                                          <BookmarkPlus className="w-3 h-3" />
+                                          Registra nel Registro
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {item.kind === 'CHAT' && (
+                          <div className="space-y-2.5">
+                            <div className="p-3 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-slate-200">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300 mb-1">
+                                Domanda di {item.user?.username}
+                              </div>
+                              <div className="whitespace-pre-line">
+                                {item.response?.message || item.request?.message || item.title}
+                              </div>
+                            </div>
+                            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-200">
+                              <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300 mb-1">
+                                Risposta AI ({item.provider})
+                              </div>
+                              <div className="whitespace-pre-line leading-relaxed">
+                                {item.response?.reply || '—'}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {item.kind === 'NEWS_SUMMARY' && (
+                          <div className="space-y-2">
+                            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 whitespace-pre-line leading-relaxed">
+                              {item.response?.summary || '—'}
+                            </div>
+                            {Array.isArray(item.response?.sources) && item.response.sources.length > 0 && (
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-semibold text-slate-400">Fonti consultate:</div>
+                                {item.response.sources.slice(0, 3).map((s: any, sIdx: number) => (
+                                  <a
+                                    key={sIdx}
+                                    href={s.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="flex items-center justify-between gap-2 text-[11px] text-emerald-400 hover:text-emerald-300 truncate"
+                                  >
+                                    <span className="truncate">
+                                      {s.source} ({s.published_at}): {s.title}
+                                    </span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" />
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {item.kind === 'PARSE_SLIP' && item.response?.parsed && (
+                          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="font-bold text-white">
+                                {item.response.parsed.match_label} ({item.response.parsed.league_name})
+                              </div>
+                              <div className="text-[11px] text-slate-300 font-mono-num">
+                                {item.response.parsed.market} • {item.response.parsed.selection} @{' '}
+                                {item.response.parsed.odds} • Stake {item.response.parsed.stake}€ ({item.response.parsed.bookmaker})
+                              </div>
+                            </div>
+                            {onQuickRegister && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onQuickRegister({
+                                    league_name: item.response.parsed.league_name || 'Serie A',
+                                    match_label: item.response.parsed.match_label || '',
+                                    market: item.response.parsed.market || '1X2',
+                                    selection: item.response.parsed.selection || '1',
+                                    odds: Number(item.response.parsed.odds || 1.9),
+                                    stake: Number(item.response.parsed.stake || 10),
+                                    bookmaker: item.response.parsed.bookmaker || 'Snai',
+                                    notes: item.response.parsed.notes || '',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition"
+                              >
+                                <BookmarkPlus className="w-3.5 h-3.5" />
+                                Registra nel Registro
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>

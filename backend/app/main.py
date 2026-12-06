@@ -10,6 +10,7 @@ from app.models import Match, OddsSnapshot, TeamStats
 from app.routers import ai, auth, bets, group, matches
 from app.services.data_sync import (
     build_match_analysis,
+    is_match_played_or_started,
     sync_odds_from_the_odds_api,
     sync_stats_from_football_api,
 )
@@ -34,8 +35,10 @@ async def _background_sync_loop():
                     await sync_odds_from_the_odds_api(db, force=False)
                 if settings.has_stats_api:
                     await sync_stats_from_football_api(db, force=False)
-                # Notifiche automatiche value bet
-                all_matches = db.query(Match).all()
+                # Notifiche automatiche value bet (solo partite ancora da giocare)
+                all_matches = [
+                    m for m in db.query(Match).all() if not is_match_played_or_started(m)
+                ]
                 all_stats = db.query(TeamStats).all()
                 analyzed = [
                     build_match_analysis(

@@ -46,7 +46,14 @@ def ensure_schema_columns() -> None:
         ("football_data_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("api_football_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
     ]
-    table_migrations = [("group_settings", group_cols), ("users", user_cols)]
+    news_cols = [
+        ("requested_by_username", "VARCHAR(100) NOT NULL DEFAULT ''"),
+    ]
+    table_migrations = [
+        ("group_settings", group_cols),
+        ("users", user_cols),
+        ("ai_news_summaries", news_cols),
+    ]
 
     if settings.DATABASE_URL.startswith("sqlite"):
         with engine.begin() as conn:

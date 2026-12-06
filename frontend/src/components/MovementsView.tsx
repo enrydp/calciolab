@@ -8,17 +8,23 @@ export const MovementsView: React.FC = () => {
   const [movements, setMovements] = useState<OddsMovement[]>([]);
   const [direction, setDirection] = useState<'ALL' | 'CALO' | 'RIALZO'>('ALL');
   const [minPct, setMinPct] = useState(3.0);
+  const [includePlayed, setIncludePlayed] = useState(false);
+  const [playedCount, setPlayedCount] = useState(0);
   const [loading, setLoading] = useState(true);
 
   const load = async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ min_abs_pct: String(minPct) });
+      const params = new URLSearchParams({
+        min_abs_pct: String(minPct),
+        include_played: String(includePlayed),
+      });
       if (direction !== 'ALL') params.set('direction', direction);
-      const data = await apiFetch<{ movements: OddsMovement[] }>(
+      const data = await apiFetch<{ movements: OddsMovement[]; played_count?: number }>(
         `/api/matches/movements/all?${params.toString()}`
       );
       setMovements(data.movements);
+      setPlayedCount(data.played_count ?? 0);
     } catch (err) {
       console.error(err);
     } finally {
@@ -28,7 +34,7 @@ export const MovementsView: React.FC = () => {
 
   useEffect(() => {
     load();
-  }, [direction, minPct]);
+  }, [direction, minPct, includePlayed]);
 
   const droppingCount = movements.filter((m) => m.direction === 'CALO').length;
   const driftingCount = movements.filter((m) => m.direction === 'RIALZO').length;
@@ -85,6 +91,16 @@ export const MovementsView: React.FC = () => {
             className="w-24 accent-emerald-500"
           />
         </div>
+
+        <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={includePlayed}
+            onChange={(e) => setIncludePlayed(e.target.checked)}
+            className="accent-emerald-500 rounded"
+          />
+          Mostra già giocate{playedCount > 0 ? ` (${playedCount})` : ''}
+        </label>
       </div>
 
       {loading ? (
@@ -108,7 +124,7 @@ export const MovementsView: React.FC = () => {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-[11px] text-slate-400">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
                       <span className="text-emerald-400 font-medium">{mv.league_name}</span> •{' '}
                       {new Date(mv.commence_time).toLocaleString('it-IT', {
                         day: '2-digit',
@@ -116,6 +132,17 @@ export const MovementsView: React.FC = () => {
                         hour: '2-digit',
                         minute: '2-digit',
                       })}
+                      {(mv.status === 'FINISHED' || mv.status === 'LIVE') && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold border ${
+                            mv.status === 'LIVE'
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {mv.status === 'LIVE' ? 'In corso' : 'Già giocata'}
+                        </span>
+                      )}
                     </div>
                     <h3 className="text-sm font-bold text-white mt-0.5">{mv.match_label}</h3>
                     <div className="text-xs text-slate-300 mt-1">

@@ -10,11 +10,105 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AiNewsSummary, AiUsageLog, Match, OddsSnapshot, TeamStats, User
+from app.models import AiNewsSummary, AiRequestHistory, AiUsageLog, Match, OddsSnapshot, TeamStats, User
 from app.services.analytics import compute_group_leaderboard, compute_user_stats
 from app.services.data_sync import build_match_analysis
 
 logger = logging.getLogger("calciolab.ai")
+
+
+def _iso_utc(dt: datetime | None) -> str:
+    if dt is None:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def save_ai_history(
+    db: Session,
+    user: User,
+    kind: str,
+    title: str,
+    request_data: dict[str, Any],
+    response_data: dict[str, Any],
+    provider: str,
+) -> AiRequestHistory:
+    entry = AiRequestHistory(
+        user_id=user.id,
+        username=user.username,
+        avatar_color=user.avatar_color or "#10b981",
+        kind=kind,
+        title=(title or kind)[:250],
+        request_json=json.dumps(request_data, ensure_ascii=False),
+        response_json=json.dumps(response_data, ensure_ascii=False),
+        provider=(provider or "locale")[:120],
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def serialize_ai_history_item(row: AiRequestHistory) -> dict[str, Any]:
+    try:
+        req_obj = json.loads(row.request_json or "{}")
+    except Exception:
+        req_obj = {}
+    try:
+        res_obj = json.loads(row.response_json or "{}")
+    except Exception:
+        res_obj = {}
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "title": row.title,
+        "provider": row.provider,
+        "created_at": _iso_utc(row.created_at),
+        "user": {
+            "id": row.user_id,
+            "username": row.username,
+            "avatar_color": row.avatar_color or "#10b981",
+        },
+        "request": req_obj,
+        "response": res_obj,
+    }
+
+
+def list_ai_history(
+    db: Session,
+    user: User,
+    kind: str | None = None,
+    scope: str = "all",
+    limit: int = 50,
+) -> dict[str, Any]:
+    q = db.query(AiRequestHistory)
+    if kind and kind.strip().upper() not in ("", "ALL"):
+        q = q.filter(AiRequestHistory.kind == kind.strip().upper())
+    if (scope or "all").strip().lower() == "mine":
+        q = q.filter(AiRequestHistory.user_id == user.id)
+    total = q.count()
+    rows = (
+        q.order_by(AiRequestHistory.created_at.desc(), AiRequestHistory.id.desc())
+        .limit(max(1, min(200, limit)))
+        .all()
+    )
+    return {
+        "total": total,
+        "items": [serialize_ai_history_item(r) for r in rows],
+    }
+
+
+def delete_ai_history_item(db: Session, user: User, item_id: int) -> tuple[bool, str | None]:
+    row = db.query(AiRequestHistory).filter(AiRequestHistory.id == item_id).first()
+    if not row:
+        return False, "not_found"
+    if not user.is_admin and row.user_id != user.id:
+        return False, "forbidden"
+    db.delete(row)
+    db.commit()
+    return True, None
 
 RSS_FEEDS = [
     ("Sky Sport Italia", "https://sport.sky.it/rss/sport_calcio.xml"),
@@ -468,8 +562,9 @@ async def get_or_generate_match_news_summary(
                 "sources": json.loads(cached.sources_json or "[]"),
                 "provider": cached.provider,
                 "cached": True,
-                "created_at": cached.created_at.isoformat(),
-                "expires_at": cached.expires_at.isoformat(),
+                "requested_by_username": cached.requested_by_username or "",
+                "created_at": _iso_utc(cached.created_at),
+                "expires_at": _iso_utc(cached.expires_at),
             }
 
     # Recupera notizie reali via RSS + dati strutturati dal modello Poisson
@@ -531,6 +626,7 @@ Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie 
         cached.summary_text = summary_text
         cached.sources_json = json.dumps(sources_clean, ensure_ascii=False)
         cached.provider = provider_used
+        cached.requested_by_username = user.username
         cached.created_at = now
         cached.expires_at = expires
     else:
@@ -539,11 +635,34 @@ Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie 
             summary_text=summary_text,
             sources_json=json.dumps(sources_clean, ensure_ascii=False),
             provider=provider_used,
+            requested_by_username=user.username,
             created_at=now,
             expires_at=expires,
         )
         db.add(cached)
     db.commit()
+
+    match_label = f"{match.home_team} - {match.away_team}"
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="NEWS_SUMMARY",
+        title=f"Notizie AI: {match_label} ({match.league_name})",
+        request_data={
+            "match_id": match.id,
+            "match_label": match_label,
+            "league_name": match.league_name,
+        },
+        response_data={
+            "match_id": match.id,
+            "match_label": match_label,
+            "league_name": match.league_name,
+            "summary": summary_text,
+            "sources": sources_clean,
+            "provider": provider_used,
+        },
+        provider=provider_used,
+    )
 
     return {
         "match_id": match.id,
@@ -551,8 +670,10 @@ Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie 
         "sources": sources_clean,
         "provider": provider_used,
         "cached": False,
-        "created_at": now.isoformat(),
-        "expires_at": expires.isoformat(),
+        "requested_by_username": user.username,
+        "history_id": hist.id,
+        "created_at": _iso_utc(now),
+        "expires_at": _iso_utc(expires),
     }
 
 
@@ -955,7 +1076,7 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
         item = {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
         clean_picks.append(item)
 
-    return {
+    result_payload = {
         "risk_profile": profile,
         "bet_mode": mode,
         "bankroll": bankroll,
@@ -966,6 +1087,35 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
         "accumulator": accumulator,
         "available_leagues": available_leagues,
         "provider": provider_used,
+    }
+    picks_word = "giocata" if len(clean_picks) == 1 else "giocate"
+    lg_suffix = f" • {league_name}" if league_name and league_name.upper() != "ALL" else ""
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="RECOMMENDATIONS",
+        title=f"Consigli {profile} • {mode} ({len(clean_picks)} {picks_word}){lg_suffix}",
+        request_data={
+            "risk_profile": profile,
+            "bet_mode": mode,
+            "max_picks": effective_max,
+            "bankroll": bankroll,
+            "league_name": league_name or "ALL",
+            "match_ids": explicit_ids,
+        },
+        response_data=result_payload,
+        provider=provider_used,
+    )
+
+    return {
+        **result_payload,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
         "quota": get_ai_quota_status(db, user=user),
     }
 
@@ -1043,6 +1193,8 @@ async def chat_with_assistant(
     }
 
     avail_providers = _get_ordered_ai_providers(user=user)
+    reply: str | None = None
+    provider_used = "locale"
     if avail_providers:
         _check_and_log_ai_call(db, user, "CHAT", avail_providers[0]["provider"])
         hist_text = ""
@@ -1061,20 +1213,35 @@ DOMANDA DELL'UTENTE ({user.username}):
 Rispondi in italiano basandoti SOLO sui dati forniti sopra.
 Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll (es. basato su kelly_quarto_pct) e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
         try:
-            reply, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
-            return {
-                "reply": reply,
-                "provider": used_label,
-                "quota": get_ai_quota_status(db, user=user),
-            }
+            reply, provider_used = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
         except Exception as exc:
             logger.warning("Errore LLM chat, uso risposta locale: %s", exc)
 
-    # Risposta locale intelligente basata sui dati strutturati del DB quando non c'è chiave API
-    reply = _build_local_chat_reply(message, context_obj)
+    if reply is None:
+        # Risposta locale intelligente basata sui dati strutturati del DB quando non c'è chiave API
+        reply = _build_local_chat_reply(message, context_obj)
+        provider_used = "locale"
+
+    clean_msg = message.strip()
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="CHAT",
+        title=clean_msg[:140],
+        request_data={"message": clean_msg},
+        response_data={"message": clean_msg, "reply": reply, "provider": provider_used},
+        provider=provider_used,
+    )
     return {
         "reply": reply,
-        "provider": "locale",
+        "provider": provider_used,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
         "quota": get_ai_quota_status(db, user=user),
     }
 
@@ -1275,6 +1442,8 @@ def _regex_parse_slip_text(text: str) -> dict[str, Any]:
 
 async def parse_bet_slip_text(db: Session, user: User, text: str) -> dict[str, Any]:
     avail_providers = _get_ordered_ai_providers(user=user)
+    parsed: dict[str, Any] | None = None
+    provider_used = "locale"
     if avail_providers:
         _check_and_log_ai_call(db, user, "PARSE_SLIP", avail_providers[0]["provider"])
         prompt = f"""Estrai i dettagli della giocata calcistica da questo testo italiano per precompilare il registro personale dell'utente (l'utente confermerà manualmente prima di salvare).
@@ -1296,19 +1465,34 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
             raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
-            return {
-                "parsed": parsed,
-                "provider": used_label,
-                "requires_confirmation": True,
-                "quota": get_ai_quota_status(db, user=user),
-            }
+            provider_used = used_label
         except Exception as exc:
             logger.warning("Fallback parser testo schedina: %s", exc)
 
+    if parsed is None:
+        parsed = _regex_parse_slip_text(text)
+        provider_used = "locale"
+
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="PARSE_SLIP",
+        title=f"Schedina da testo: {parsed.get('match_label', text[:60])}",
+        request_data={"source": "text", "text": text.strip()[:400]},
+        response_data={"parsed": parsed, "provider": provider_used},
+        provider=provider_used,
+    )
     return {
-        "parsed": _regex_parse_slip_text(text),
-        "provider": "locale",
+        "parsed": parsed,
+        "provider": provider_used,
         "requires_confirmation": True,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
         "quota": get_ai_quota_status(db, user=user),
     }
 
@@ -1351,9 +1535,25 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
     )
     cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
     parsed = json.loads(cleaned)
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="PARSE_SLIP",
+        title=f"Schedina da foto: {parsed.get('match_label', 'Immagine')}",
+        request_data={"source": "image", "content_type": content_type or "image/jpeg"},
+        response_data={"parsed": parsed, "provider": used_label},
+        provider=used_label,
+    )
     return {
         "parsed": parsed,
         "provider": used_label,
         "requires_confirmation": True,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
         "quota": get_ai_quota_status(db, user=user),
     }

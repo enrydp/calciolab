@@ -236,8 +236,28 @@ class AiNewsSummary(Base):
     summary_text = Column(Text, nullable=False)
     sources_json = Column(Text, default="[]", nullable=False)
     provider = Column(String(40), default="fallback", nullable=False)
+    requested_by_username = Column(String(100), default="", nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class AiRequestHistory(Base):
+    __tablename__ = "ai_request_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    username = Column(String(100), nullable=False)
+    avatar_color = Column(String(20), default="#10b981", nullable=False)
+    kind = Column(String(30), nullable=False, index=True)  # RECOMMENDATIONS, CHAT, NEWS_SUMMARY, PARSE_SLIP
+    title = Column(String(255), nullable=False)
+    request_json = Column(Text, default="{}", nullable=False)
+    response_json = Column(Text, default="{}", nullable=False)
+    provider = Column(String(120), default="locale", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+
+    __table_args__ = (
+        Index("ix_ai_history_kind_created", "kind", "created_at"),
+    )
 
 
 class AiUsageLog(Base):

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -6,8 +7,10 @@ from app.database import get_db
 from app.models import HistoricalMatch, Match, OddsSnapshot, TeamStats, User
 from app.schemas import BacktestRequest
 from app.services.data_sync import (
+    _to_utc,
     build_match_analysis,
     get_sync_status,
+    is_match_played_or_started,
     sync_odds_from_the_odds_api,
     sync_stats_from_football_api,
 )
@@ -22,6 +25,7 @@ def list_matches(
     league: str | None = Query(default=None),
     only_value_bets: bool = Query(default=False),
     min_edge_pct: float = Query(default=2.0, ge=0.0, le=30.0),
+    include_played: bool = Query(default=False),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -31,8 +35,21 @@ def list_matches(
     matches = q.all()
     all_stats = db.query(TeamStats).all()
 
-    results = []
+    now = datetime.now(timezone.utc)
+    upcoming_matches: list[Match] = []
+    played_matches: list[Match] = []
     for m in matches:
+        if is_match_played_or_started(m, now=now):
+            played_matches.append(m)
+        else:
+            upcoming_matches.append(m)
+
+    upcoming_matches.sort(key=lambda m: _to_utc(m.commence_time))
+    played_matches.sort(key=lambda m: _to_utc(m.commence_time), reverse=True)
+    selected_matches = upcoming_matches + played_matches if include_played else upcoming_matches
+
+    results = []
+    for m in selected_matches:
         snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all()
         analysis = build_match_analysis(m, snaps, all_stats, min_edge_pct=min_edge_pct)
         if only_value_bets and not analysis["value_bets"]:
@@ -41,6 +58,8 @@ def list_matches(
 
     return {
         "matches": results,
+        "played_count": len(played_matches),
+        "upcoming_count": len(upcoming_matches),
         "sync_status": get_sync_status(db, user=user),
     }
 
@@ -59,8 +78,13 @@ async def trigger_sync(
     odds_res = await sync_odds_from_the_odds_api(db, force=force, user=user)
     stats_res = await sync_stats_from_football_api(db, force=force, user=user)
 
-    # Verifica nuove value bet per notifiche
-    matches = db.query(Match).order_by(Match.commence_time.asc()).all()
+    # Verifica nuove value bet per notifiche (solo partite ancora da giocare)
+    now = datetime.now(timezone.utc)
+    matches = [
+        m
+        for m in db.query(Match).order_by(Match.commence_time.asc()).all()
+        if not is_match_played_or_started(m, now=now)
+    ]
     all_stats = db.query(TeamStats).all()
     analyzed = [
         build_match_analysis(m, db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all(), all_stats)
@@ -80,10 +104,15 @@ async def trigger_sync(
 def list_all_movements(
     min_abs_pct: float = Query(default=3.0, ge=0.0, le=50.0),
     direction: str | None = Query(default=None),  # CALO, RIALZO
+    include_played: bool = Query(default=False),
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
+    now = datetime.now(timezone.utc)
     matches = db.query(Match).order_by(Match.commence_time.asc()).all()
+    played_count = sum(1 for m in matches if is_match_played_or_started(m, now=now))
+    if not include_played:
+        matches = [m for m in matches if not is_match_played_or_started(m, now=now)]
     all_stats = db.query(TeamStats).all()
     all_moves = []
     for m in matches:
@@ -94,10 +123,11 @@ def list_all_movements(
                 continue
             if direction and mv["direction"] != direction:
                 continue
+            mv["status"] = analysis["status"]
             all_moves.append(mv)
 
     all_moves.sort(key=lambda x: abs(x["pct_change"]), reverse=True)
-    return {"movements": all_moves}
+    return {"movements": all_moves, "played_count": played_count}
 
 
 @router.get("/backtest/options")

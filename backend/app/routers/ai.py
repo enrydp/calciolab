@@ -14,9 +14,11 @@ from app.schemas import (
 from app.services.ai_assistant import (
     _get_ordered_ai_providers,
     chat_with_assistant,
+    delete_ai_history_item,
     generate_bet_recommendations,
     get_ai_quota_status,
     get_or_generate_match_news_summary,
+    list_ai_history,
     parse_bet_slip_image,
     parse_bet_slip_text,
     verify_ai_keys_live,
@@ -141,6 +143,31 @@ def export_my_ai_keys_backup(user: User = Depends(get_current_user)):
             "api_football_key": user.api_football_key or "",
         },
     }
+
+
+@router.get("/history")
+def ai_history(
+    kind: str | None = Query(default=None),
+    scope: str = Query(default="all"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return list_ai_history(db, user=user, kind=kind, scope=scope, limit=limit)
+
+
+@router.delete("/history/{item_id}")
+def ai_history_delete(
+    item_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    ok, err = delete_ai_history_item(db, user=user, item_id=item_id)
+    if not ok:
+        if err == "forbidden":
+            raise HTTPException(status_code=403, detail="Puoi eliminare solo le tue richieste AI (o essere Admin).")
+        raise HTTPException(status_code=404, detail="Elemento di storico AI non trovato.")
+    return {"ok": True, "deleted_id": item_id}
 
 
 @router.get("/news/{match_id}")

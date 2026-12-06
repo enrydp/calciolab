@@ -357,6 +357,7 @@ export default function App() {
         )}
         {activeTab === 'ai' && (
           <AiAssistantView
+            currentUser={user}
             onQuickRegister={(prefill) => {
               setQuickPrefill(prefill);
               setActiveTab('register');
