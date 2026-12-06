@@ -36,6 +36,9 @@ class User(Base):
     openai_api_key = Column(String(255), default="", nullable=False)
     openai_model = Column(String(80), default="gpt-4o-mini", nullable=False)
     ai_provider_preference = Column(String(30), default="auto", nullable=False)
+    the_odds_api_key = Column(String(255), default="", nullable=False)
+    football_data_api_key = Column(String(255), default="", nullable=False)
+    api_football_key = Column(String(255), default="", nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     bets = relationship("Bet", back_populates="user", cascade="all, delete-orphan")

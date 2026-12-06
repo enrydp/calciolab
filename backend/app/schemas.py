@@ -116,6 +116,9 @@ class PersonalAiKeysUpdateRequest(BaseModel):
     openai_api_key: str | None = None
     openai_model: str | None = Field(default=None, max_length=80)
     ai_provider_preference: str | None = Field(default=None, max_length=30)
+    the_odds_api_key: str | None = None
+    football_data_api_key: str | None = None
+    api_football_key: str | None = None
 
 
 class AiChatRequest(BaseModel):

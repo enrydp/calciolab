@@ -23,7 +23,7 @@ def list_matches(
     only_value_bets: bool = Query(default=False),
     min_edge_pct: float = Query(default=2.0, ge=0.0, le=30.0),
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
     q = db.query(Match).order_by(Match.commence_time.asc())
     if league and league != "ALL":
@@ -41,23 +41,23 @@ def list_matches(
 
     return {
         "matches": results,
-        "sync_status": get_sync_status(db),
+        "sync_status": get_sync_status(db, user=user),
     }
 
 
 @router.get("/sync/status")
-def sync_status(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
-    return get_sync_status(db)
+def sync_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return get_sync_status(db, user=user)
 
 
 @router.post("/sync")
 async def trigger_sync(
     force: bool = Query(default=False),
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    odds_res = await sync_odds_from_the_odds_api(db, force=force)
-    stats_res = await sync_stats_from_football_api(db, force=force)
+    odds_res = await sync_odds_from_the_odds_api(db, force=force, user=user)
+    stats_res = await sync_stats_from_football_api(db, force=force, user=user)
 
     # Verifica nuove value bet per notifiche
     matches = db.query(Match).order_by(Match.commence_time.asc()).all()
@@ -72,7 +72,7 @@ async def trigger_sync(
         "odds": odds_res,
         "stats": stats_res,
         "new_value_bet_alerts": alerts_created,
-        "sync_status": get_sync_status(db),
+        "sync_status": get_sync_status(db, user=user),
     }
 
 

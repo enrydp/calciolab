@@ -134,7 +134,7 @@ def run_tests():
             assert r_u2_st0.json()["scope"] == "gruppo"
             assert r_u2_st0.json()["provider"] == "deepseek (gruppo)"
 
-            # Amico1 inserisce una propria chiave personale Gemini (isolata dagli altri!)
+            # Amico1 inserisce una propria chiave personale Gemini + chiavi Dati Live (isolate dagli altri!)
             r_u2_mk = client.patch(
                 "/api/ai/my-keys",
                 headers=headers_u2,
@@ -142,14 +142,32 @@ def run_tests():
                     "gemini_api_key": "AIzaAmico1PersonalKey999",
                     "gemini_model": "gemini-2.5-flash",
                     "ai_provider_preference": "gemini",
+                    "the_odds_api_key": "odds_amico1_secret_123",
+                    "football_data_api_key": "fd_amico1_secret_456",
+                    "api_football_key": "apif_amico1_secret_789",
                 },
             )
             assert r_u2_mk.status_code == 200, r_u2_mk.text
             mk_data = r_u2_mk.json()
             assert mk_data["has_personal_keys"] is True
             assert mk_data["gemini_configured"] is True
+            assert mk_data["the_odds_api_configured"] is True
+            assert mk_data["football_data_configured"] is True
+            assert mk_data["api_football_configured"] is True
             assert mk_data["effective_scope"] == "personale"
             assert "AIzaAmico1PersonalKey999" not in str(mk_data)  # mai restituita in chiaro
+            assert "odds_amico1_secret_123" not in str(mk_data)
+
+            # /api/matches/sync/status per Amico1 vede le sue chiavi live personali, mentre l'Admin no
+            r_u2_sync = client.get("/api/matches/sync/status", headers=headers_u2)
+            assert r_u2_sync.status_code == 200
+            assert r_u2_sync.json()["odds_api_configured"] is True
+            assert r_u2_sync.json()["stats_api_configured"] is True
+
+            r_adm_sync = client.get("/api/matches/sync/status", headers=headers)
+            assert r_adm_sync.status_code == 200
+            assert r_adm_sync.json()["odds_api_configured"] is False
+            assert r_adm_sync.json()["stats_api_configured"] is False
 
             # /api/ai/status per Amico1 usa ora la sua chiave personale
             r_u2_st1 = client.get("/api/ai/status", headers=headers_u2)
@@ -157,36 +175,51 @@ def run_tests():
             assert r_u2_st1.json()["scope"] == "personale"
             assert r_u2_st1.json()["provider"] == "gemini (personale)"
 
-            # Isolamento: l'Admin (Enrico) NON vede e NON usa la chiave personale di Amico1
+            # Isolamento: l'Admin (Enrico) NON vede e NON usa le chiavi personali di Amico1
             r_adm_mk = client.get("/api/ai/my-keys", headers=headers)
             assert r_adm_mk.status_code == 200
             assert r_adm_mk.json()["has_personal_keys"] is False
+            assert r_adm_mk.json()["the_odds_api_configured"] is False
             assert r_adm_mk.json()["effective_scope"] == "gruppo"
             assert "AIzaAmico1PersonalKey999" not in str(r_adm_mk.json())
+            assert "odds_amico1_secret_123" not in str(r_adm_mk.json())
 
             r_adm_st = client.get("/api/ai/status", headers=headers)
             assert r_adm_st.json()["scope"] == "gruppo"
             assert r_adm_st.json()["provider"] == "deepseek (gruppo)"
 
-            # Backup personale di Amico1 contiene SOLO la sua chiave
+            # Backup personale di Amico1 contiene SOLO le sue chiavi (AI + Dati Live)
             r_u2_bk = client.get("/api/ai/my-keys/backup", headers=headers_u2)
             assert r_u2_bk.status_code == 200, r_u2_bk.text
             assert r_u2_bk.json()["keys"]["gemini_api_key"] == "AIzaAmico1PersonalKey999"
+            assert r_u2_bk.json()["keys"]["the_odds_api_key"] == "odds_amico1_secret_123"
+            assert r_u2_bk.json()["keys"]["football_data_api_key"] == "fd_amico1_secret_456"
+            assert r_u2_bk.json()["keys"]["api_football_key"] == "apif_amico1_secret_789"
             assert r_u2_bk.json()["keys"]["deepseek_api_key"] == ""
 
-            # Rimozione chiave personale di Amico1 -> torna automaticamente al gruppo
+            # Rimozione chiavi personali di Amico1 -> torna automaticamente al gruppo
             r_u2_clr = client.patch(
                 "/api/ai/my-keys",
                 headers=headers_u2,
-                json={"gemini_api_key": "", "ai_provider_preference": "auto"},
+                json={
+                    "gemini_api_key": "",
+                    "the_odds_api_key": "",
+                    "football_data_api_key": "",
+                    "api_football_key": "",
+                    "ai_provider_preference": "auto",
+                },
             )
             assert r_u2_clr.status_code == 200
             assert r_u2_clr.json()["has_personal_keys"] is False
+            assert r_u2_clr.json()["the_odds_api_configured"] is False
             assert r_u2_clr.json()["effective_scope"] == "gruppo"
 
             r_u2_tk = client.post("/api/ai/my-keys/test", headers=headers_u2)
             assert r_u2_tk.status_code == 200, r_u2_tk.text
             assert r_u2_tk.json()["results"]["gemini"]["status"] == "missing"
+            assert r_u2_tk.json()["results"]["the_odds_api"]["status"] == "missing"
+            assert r_u2_tk.json()["results"]["football_data"]["status"] == "missing"
+            assert r_u2_tk.json()["results"]["api_football"]["status"] == "missing"
 
             # Rimuovi le chiavi fittizie di gruppo per testare i flussi AI locali senza chiamate esterne
             r_set_clr = client.patch(

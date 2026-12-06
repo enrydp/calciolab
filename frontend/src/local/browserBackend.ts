@@ -97,6 +97,9 @@ interface StoredUser extends User {
   openai_api_key?: string;
   openai_model?: string;
   ai_provider_preference?: string;
+  the_odds_api_key?: string;
+  football_data_api_key?: string;
+  api_football_key?: string;
 }
 
 interface StoredMatch {
@@ -2104,13 +2107,19 @@ export async function handleLocalApi<T = any>(
   }
 
   const serializeMyKeys = (u: StoredUser) => {
-    const hasPersonal = Boolean(
+    const hasAiPersonal = Boolean(
       (u.gemini_api_key || '').trim() || (u.deepseek_api_key || '').trim() || (u.openai_api_key || '').trim()
     );
+    const hasLivePersonal = Boolean(
+      (u.the_odds_api_key || '').trim() ||
+        (u.football_data_api_key || '').trim() ||
+        (u.api_football_key || '').trim()
+    );
+    const hasPersonal = hasAiPersonal || hasLivePersonal;
     const grp = activeAiProvider(db.settings);
     let effScope: 'personale' | 'gruppo' | 'locale' = 'locale';
     let effProv = 'locale';
-    if (hasPersonal) {
+    if (hasAiPersonal) {
       effScope = 'personale';
       const p = (u.gemini_api_key || '').trim()
         ? `gemini / ${u.gemini_model || 'gemini-2.5-flash'}`
@@ -2136,6 +2145,12 @@ export async function handleLocalApi<T = any>(
       openai_api_key_masked: maskSecret(u.openai_api_key || ''),
       openai_model: u.openai_model || 'gpt-4o-mini',
       ai_provider_preference: ((u.ai_provider_preference || 'auto') as any),
+      the_odds_api_configured: Boolean((u.the_odds_api_key || '').trim()),
+      the_odds_api_key_masked: maskSecret(u.the_odds_api_key || ''),
+      football_data_configured: Boolean((u.football_data_api_key || '').trim()),
+      football_data_api_key_masked: maskSecret(u.football_data_api_key || ''),
+      api_football_configured: Boolean((u.api_football_key || '').trim()),
+      api_football_key_masked: maskSecret(u.api_football_key || ''),
     };
   };
 
@@ -2160,6 +2175,11 @@ export async function handleLocalApi<T = any>(
     if (body.ai_provider_preference !== undefined) {
       currentUser.ai_provider_preference = String(body.ai_provider_preference).trim().toLowerCase() || 'auto';
     }
+    if (body.the_odds_api_key !== undefined) currentUser.the_odds_api_key = String(body.the_odds_api_key).trim();
+    if (body.football_data_api_key !== undefined) {
+      currentUser.football_data_api_key = String(body.football_data_api_key).trim();
+    }
+    if (body.api_football_key !== undefined) currentUser.api_football_key = String(body.api_football_key).trim();
     saveDb(db);
     return { ok: true, ...serializeMyKeys(currentUser) } as T;
   }
@@ -2179,6 +2199,9 @@ export async function handleLocalApi<T = any>(
         openai_api_key: currentUser.openai_api_key || '',
         openai_model: currentUser.openai_model || 'gpt-4o-mini',
         ai_provider_preference: currentUser.ai_provider_preference || 'auto',
+        the_odds_api_key: currentUser.the_odds_api_key || '',
+        football_data_api_key: currentUser.football_data_api_key || '',
+        api_football_key: currentUser.api_football_key || '',
       },
     } as T;
   }
@@ -2216,6 +2239,29 @@ export async function handleLocalApi<T = any>(
       } catch (e: any) {
         results.openai = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
       }
+    }
+    const od = (currentUser.the_odds_api_key || '').trim();
+    if (!od) results.the_odds_api = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      try {
+        const r = await fetch(`https://api.the-odds-api.com/v4/sports/?apiKey=${encodeURIComponent(od)}`);
+        const rem = r.headers.get('x-requests-remaining');
+        results.the_odds_api = r.ok
+          ? { status: 'ok', ok: true, message: rem ? `Valida (${rem} crediti residui)` : 'Valida' }
+          : { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.the_odds_api = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
+      }
+    }
+    const fd = (currentUser.football_data_api_key || '').trim();
+    if (!fd) results.football_data = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      results.football_data = { status: 'warning', ok: true, message: 'Salvata (verifica lato server)' };
+    }
+    const af = (currentUser.api_football_key || '').trim();
+    if (!af) results.api_football = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      results.api_football = { status: 'warning', ok: true, message: 'Salvata (verifica lato server)' };
     }
     return { checked_at: new Date().toISOString(), results } as T;
   }

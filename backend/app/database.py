@@ -42,6 +42,9 @@ def ensure_schema_columns() -> None:
         ("openai_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("openai_model", "VARCHAR(80) NOT NULL DEFAULT 'gpt-4o-mini'"),
         ("ai_provider_preference", "VARCHAR(30) NOT NULL DEFAULT 'auto'"),
+        ("the_odds_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("football_data_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("api_football_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
     ]
     table_migrations = [("group_settings", group_cols), ("users", user_cols)]
 

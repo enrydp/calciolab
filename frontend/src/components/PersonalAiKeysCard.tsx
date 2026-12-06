@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   ExternalLink,
   UserCheck,
+  Database,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { PersonalAiKeys } from '../types';
@@ -25,6 +26,9 @@ export const PersonalAiKeysCard: React.FC = () => {
   const [oaiKey, setOaiKey] = useState('');
   const [oaiModel, setOaiModel] = useState('gpt-4o-mini');
   const [pref, setPref] = useState<'auto' | 'gemini' | 'deepseek' | 'openai'>('auto');
+  const [oddsKey, setOddsKey] = useState('');
+  const [fdKey, setFdKey] = useState('');
+  const [apifKey, setApifKey] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -59,6 +63,9 @@ export const PersonalAiKeysCard: React.FC = () => {
     if (gemKey.trim()) body.gemini_api_key = gemKey.trim();
     if (dsKey.trim()) body.deepseek_api_key = dsKey.trim();
     if (oaiKey.trim()) body.openai_api_key = oaiKey.trim();
+    if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
+    if (fdKey.trim()) body.football_data_api_key = fdKey.trim();
+    if (apifKey.trim()) body.api_football_key = apifKey.trim();
 
     await apiFetch('/api/ai/my-keys', {
       method: 'PATCH',
@@ -67,6 +74,9 @@ export const PersonalAiKeysCard: React.FC = () => {
     setGemKey('');
     setDsKey('');
     setOaiKey('');
+    setOddsKey('');
+    setFdKey('');
+    setApifKey('');
   };
 
   const runVerify = async () => {
@@ -79,12 +89,28 @@ export const PersonalAiKeysCard: React.FC = () => {
       setChecks(res.results || {});
       const configured = Object.values(res.results || {}).filter((r) => r.status !== 'missing');
       const okCount = configured.filter((r) => r.ok).length;
+      let syncNote = '';
+      if (res.results?.the_odds_api?.ok) {
+        try {
+          const syncRes = await apiFetch<any>('/api/matches/sync?force=true', { method: 'POST' });
+          const upd = syncRes?.odds?.matches_updated ?? 0;
+          if (upd > 0) {
+            syncNote = ` • Scaricate ${upd} partite reali (partite Demo sostituite).`;
+          }
+        } catch {
+          // ignore
+        }
+      }
       if (!configured.length) {
-        setMsg('Nessuna chiave AI personale inserita: userai automaticamente le chiavi del gruppo (se presenti).');
+        setMsg('Nessuna chiave personale inserita: userai automaticamente le chiavi del gruppo (se presenti).');
       } else if (okCount === configured.length) {
-        setMsg(`Perfetto! Tutte le tue ${okCount} chiavi AI personali sono valide e attive solo per il tuo account.`);
+        setMsg(
+          `Perfetto! Tutte le tue ${okCount} chiavi API personali sono valide e attive solo per il tuo account.${syncNote}`
+        );
       } else {
-        setMsg(`Verifica completata: ${okCount}/${configured.length} chiavi personali valide. Controlla i dettagli.`);
+        setMsg(
+          `Verifica completata: ${okCount}/${configured.length} chiavi personali valide. Controlla i dettagli.${syncNote}`
+        );
       }
     } catch (err: any) {
       setMsg(err.message || 'Errore nella verifica delle chiavi personali.');
@@ -112,7 +138,7 @@ export const PersonalAiKeysCard: React.FC = () => {
 
   const handleTestClick = async () => {
     setMsg(null);
-    if (gemKey.trim() || dsKey.trim() || oaiKey.trim()) {
+    if (gemKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
       setSaving(true);
       try {
         await savePending();
@@ -128,7 +154,16 @@ export const PersonalAiKeysCard: React.FC = () => {
     await runVerify();
   };
 
-  const handleClear = async (field: 'gemini_api_key' | 'deepseek_api_key' | 'openai_api_key', label: string) => {
+  const handleClear = async (
+    field:
+      | 'gemini_api_key'
+      | 'deepseek_api_key'
+      | 'openai_api_key'
+      | 'the_odds_api_key'
+      | 'football_data_api_key'
+      | 'api_football_key',
+    label: string
+  ) => {
     setMsg(null);
     try {
       await apiFetch('/api/ai/my-keys', {
@@ -146,7 +181,7 @@ export const PersonalAiKeysCard: React.FC = () => {
     setMsg(null);
     setSaving(true);
     try {
-      if (gemKey.trim() || dsKey.trim() || oaiKey.trim()) {
+      if (gemKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
         await savePending();
         await loadMyKeys();
       }
@@ -160,7 +195,7 @@ export const PersonalAiKeysCard: React.FC = () => {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      setMsg('File my_keybackup.json scaricato! Contiene solo le tue chiavi AI personali.');
+      setMsg('File my_keybackup.json scaricato! Contiene solo le tue chiavi API personali.');
     } catch (err: any) {
       setMsg(err.message || 'Errore durante l’esportazione.');
     } finally {
@@ -182,6 +217,9 @@ export const PersonalAiKeysCard: React.FC = () => {
         'openai_api_key',
         'openai_model',
         'ai_provider_preference',
+        'the_odds_api_key',
+        'football_data_api_key',
+        'api_football_key',
       ];
       const payload: Record<string, any> = {};
       for (const f of fields) {
@@ -234,11 +272,11 @@ export const PersonalAiKeysCard: React.FC = () => {
         <div>
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
             <UserCheck className="w-4 h-4 text-emerald-400" />
-            Le mie Chiavi AI Personali (private per il tuo account)
+            Le mie Chiavi API Personali (AI &amp; Dati Live — private per il tuo account)
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Ogni utente può inserire le proprie chiavi AI senza modificare né vedere quelle degli altri. Hanno
-            priorità sulle chiavi del gruppo (con fallback automatico al gruppo se si esauriscono).
+            Ogni utente può inserire le proprie chiavi AI e Dati Live senza modificare né vedere quelle degli altri.
+            Hanno priorità sulle chiavi del gruppo (con fallback automatico al gruppo se mancanti o esaurite).
           </p>
         </div>
         <span
@@ -408,6 +446,135 @@ export const PersonalAiKeysCard: React.FC = () => {
               />
             </div>
             {renderBadge('openai')}
+          </div>
+        </div>
+
+        {/* Dati Live Partite & Quote (opzionali — personali) */}
+        <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+          <div className="text-xs font-bold text-sky-300 flex items-center gap-1.5">
+            <Database className="w-3.5 h-3.5" />
+            Dati Live Partite &amp; Quote (opzionali — personali)
+          </div>
+          <div className="grid md:grid-cols-3 gap-3">
+            <div>
+              <div className="flex items-start justify-between mb-1 gap-2">
+                <div>
+                  <label className="text-slate-300 font-medium block">The Odds API Key</label>
+                  <a
+                    href="https://the-odds-api.com/#get-access"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                  >
+                    Ottieni chiave gratuita
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                </div>
+                {myKeys?.the_odds_api_configured && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-mono-num text-emerald-400">
+                      {myKeys.the_odds_api_key_masked}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleClear('the_odds_api_key', 'The Odds API Key')}
+                      title="Rimuovi chiave personale"
+                      className="text-slate-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                type="password"
+                value={oddsKey}
+                onChange={(e) => setOddsKey(e.target.value)}
+                placeholder={myKeys?.the_odds_api_configured ? '•••••••• (attiva)' : 'Chiave quote live'}
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-sky-500"
+              />
+              {renderBadge('the_odds_api')}
+            </div>
+
+            <div>
+              <div className="flex items-start justify-between mb-1 gap-2">
+                <div>
+                  <label className="text-slate-300 font-medium block">Football-Data.org Key</label>
+                  <a
+                    href="https://www.football-data.org/client/register"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                  >
+                    Ottieni chiave gratuita
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                </div>
+                {myKeys?.football_data_configured && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-mono-num text-emerald-400">
+                      {myKeys.football_data_api_key_masked}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleClear('football_data_api_key', 'Football-Data Key')}
+                      title="Rimuovi chiave personale"
+                      className="text-slate-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                type="password"
+                value={fdKey}
+                onChange={(e) => setFdKey(e.target.value)}
+                placeholder={myKeys?.football_data_configured ? '•••••••• (attiva)' : 'Chiave classifiche'}
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-sky-500"
+              />
+              {renderBadge('football_data')}
+            </div>
+
+            <div>
+              <div className="flex items-start justify-between mb-1 gap-2">
+                <div>
+                  <label className="text-slate-300 font-medium block">API-Football Key</label>
+                  <a
+                    href="https://dashboard.api-football.com/register"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                  >
+                    Ottieni chiave gratuita
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                </div>
+                {myKeys?.api_football_configured && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-mono-num text-emerald-400">
+                      {myKeys.api_football_key_masked}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleClear('api_football_key', 'API-Football Key')}
+                      title="Rimuovi chiave personale"
+                      className="text-slate-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <input
+                type="password"
+                value={apifKey}
+                onChange={(e) => setApifKey(e.target.value)}
+                placeholder={myKeys?.api_football_configured ? '•••••••• (attiva)' : 'Chiave risultati live'}
+                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-sky-500"
+              />
+              {renderBadge('api_football')}
+            </div>
           </div>
         </div>
 

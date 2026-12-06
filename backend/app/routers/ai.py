@@ -21,6 +21,7 @@ from app.services.ai_assistant import (
     parse_bet_slip_text,
     verify_ai_keys_live,
 )
+from app.services.data_sync import verify_live_data_keys
 from app.services.notifications import mask_secret
 
 router = APIRouter(prefix="/api/ai", tags=["Assistente AI"])
@@ -29,7 +30,12 @@ router = APIRouter(prefix="/api/ai", tags=["Assistente AI"])
 def _serialize_personal_keys(user: User) -> dict:
     chain = _get_ordered_ai_providers(user=user)
     first = chain[0] if chain else None
-    has_personal = any(c["scope"] == "personale" for c in chain)
+    has_live_personal = bool(
+        (user.the_odds_api_key or "").strip()
+        or (user.football_data_api_key or "").strip()
+        or (user.api_football_key or "").strip()
+    )
+    has_personal = any(c["scope"] == "personale" for c in chain) or has_live_personal
     return {
         "has_personal_keys": has_personal,
         "effective_provider": (f"{first['provider']} / {first['model']} ({first['scope']})" if first else "locale"),
@@ -44,6 +50,12 @@ def _serialize_personal_keys(user: User) -> dict:
         "openai_api_key_masked": mask_secret(user.openai_api_key or ""),
         "openai_model": user.openai_model or "gpt-4o-mini",
         "ai_provider_preference": (user.ai_provider_preference or "auto").strip().lower(),
+        "the_odds_api_configured": bool((user.the_odds_api_key or "").strip()),
+        "the_odds_api_key_masked": mask_secret(user.the_odds_api_key or ""),
+        "football_data_configured": bool((user.football_data_api_key or "").strip()),
+        "football_data_api_key_masked": mask_secret(user.football_data_api_key or ""),
+        "api_football_configured": bool((user.api_football_key or "").strip()),
+        "api_football_key_masked": mask_secret(user.api_football_key or ""),
     }
 
 
@@ -79,6 +91,12 @@ def update_my_ai_keys(
         pref = payload.ai_provider_preference.strip().lower()
         if pref in ("auto", "gemini", "deepseek", "openai"):
             user.ai_provider_preference = pref
+    if payload.the_odds_api_key is not None:
+        user.the_odds_api_key = payload.the_odds_api_key.strip()
+    if payload.football_data_api_key is not None:
+        user.football_data_api_key = payload.football_data_api_key.strip()
+    if payload.api_football_key is not None:
+        user.api_football_key = payload.api_football_key.strip()
     db.commit()
     db.refresh(user)
     return {"ok": True, **_serialize_personal_keys(user)}
@@ -93,6 +111,12 @@ async def test_my_ai_keys(user: User = Depends(get_current_user)):
         user.deepseek_model or "deepseek-chat",
         user.openai_api_key or "",
     )
+    live_results = await verify_live_data_keys(
+        user.the_odds_api_key or "",
+        user.football_data_api_key or "",
+        user.api_football_key or "",
+    )
+    results.update(live_results)
     return {"checked_at": datetime.now(timezone.utc).isoformat(), "results": results}
 
 
@@ -112,6 +136,9 @@ def export_my_ai_keys_backup(user: User = Depends(get_current_user)):
             "openai_api_key": user.openai_api_key or "",
             "openai_model": user.openai_model or "gpt-4o-mini",
             "ai_provider_preference": (user.ai_provider_preference or "auto").strip().lower(),
+            "the_odds_api_key": user.the_odds_api_key or "",
+            "football_data_api_key": user.football_data_api_key or "",
+            "api_football_key": user.api_football_key or "",
         },
     }
 

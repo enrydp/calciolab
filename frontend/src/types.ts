@@ -287,6 +287,12 @@ export interface PersonalAiKeys {
   openai_api_key_masked: string;
   openai_model: string;
   ai_provider_preference: 'auto' | 'gemini' | 'deepseek' | 'openai';
+  the_odds_api_configured: boolean;
+  the_odds_api_key_masked: string;
+  football_data_configured: boolean;
+  football_data_api_key_masked: string;
+  api_football_configured: boolean;
+  api_football_key_masked: string;
 }
 
 export interface AiNewsSummary {

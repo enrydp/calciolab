@@ -8,7 +8,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import ApiCache, Match, OddsSnapshot, TeamStats
+from app.models import ApiCache, Match, OddsSnapshot, TeamStats, User
 from app.services.poisson import (
     compute_expected_goals,
     compute_market_consensus,
@@ -78,16 +78,116 @@ def _set_cache(
     return row
 
 
-async def sync_odds_from_the_odds_api(db: Session, force: bool = False) -> dict[str, Any]:
+def _resolve_live_keys(user: User | None = None) -> tuple[str, str, str]:
+    """Restituisce (the_odds_api_key, football_data_api_key, api_football_key) dando priorità alle chiavi personali dell'utente."""
+    odds_key = ((getattr(user, "the_odds_api_key", "") or "").strip() if user is not None else "") or (
+        settings.THE_ODDS_API_KEY or ""
+    ).strip()
+    fd_key = ((getattr(user, "football_data_api_key", "") or "").strip() if user is not None else "") or (
+        settings.FOOTBALL_DATA_API_KEY or ""
+    ).strip()
+    apif_key = ((getattr(user, "api_football_key", "") or "").strip() if user is not None else "") or (
+        settings.API_FOOTBALL_KEY or ""
+    ).strip()
+    return odds_key, fd_key, apif_key
+
+
+async def verify_live_data_keys(
+    odds_key: str = "",
+    fd_key: str = "",
+    apif_key: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Verifica a costo zero le chiavi Dati Live Partite & Quote."""
+    results: dict[str, dict[str, Any]] = {}
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        ok_clean = (odds_key or "").strip()
+        if not ok_clean:
+            results["the_odds_api"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get("https://api.the-odds-api.com/v4/sports/", params={"apiKey": ok_clean})
+                if resp.status_code == 200:
+                    rem = resp.headers.get("x-requests-remaining")
+                    msg = f"Valida ({rem} crediti residui)" if rem else "Valida"
+                    results["the_odds_api"] = {"status": "ok", "ok": True, "message": msg}
+                else:
+                    results["the_odds_api"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["the_odds_api"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        fd_clean = (fd_key or "").strip()
+        if not fd_clean:
+            results["football_data"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.football-data.org/v4/competitions/SA",
+                    headers={"X-Auth-Token": fd_clean},
+                )
+                if resp.status_code == 200:
+                    results["football_data"] = {"status": "ok", "ok": True, "message": "Valida (Serie A accessibile)"}
+                else:
+                    results["football_data"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["football_data"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        af_clean = (apif_key or "").strip()
+        if not af_clean:
+            results["api_football"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://v3.football.api-sports.io/status",
+                    headers={"x-apisports-key": af_clean},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    errs = payload.get("errors")
+                    if errs and (isinstance(errs, dict) and len(errs) > 0 or isinstance(errs, list) and len(errs) > 0):
+                        results["api_football"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave rifiutata: {str(errs)[:80]}",
+                        }
+                    else:
+                        req_info = payload.get("response", {}).get("requests", {})
+                        cur = req_info.get("current")
+                        lim = req_info.get("limit_day")
+                        msg = f"Valida ({cur}/{lim} oggi)" if cur is not None and lim is not None else "Valida"
+                        results["api_football"] = {"status": "ok", "ok": True, "message": msg}
+                else:
+                    results["api_football"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["api_football"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+    return results
+
+
+async def sync_odds_from_the_odds_api(
+    db: Session, force: bool = False, user: User | None = None
+) -> dict[str, Any]:
     """
     Scarica le quote in tempo reale da The Odds API (regione EU, mercati h2h e totals)
     con caching a 15 minuti per non esaurire le chiamate del piano gratuito.
+    Usa prima la chiave personale dell'utente (se configurata) e in fallback quella del gruppo.
     """
-    if not settings.has_odds_api:
+    odds_api_key, _, _ = _resolve_live_keys(user)
+    if not odds_api_key:
         return {
             "source": "demo",
             "status": "no_api_key",
-            "message": "Chiave THE_ODDS_API_KEY non configurata in .env: attivi i dati demo realistici.",
+            "message": "Chiave THE_ODDS_API_KEY non configurata: attivi i dati demo realistici.",
             "matches_updated": 0,
         }
 
@@ -116,7 +216,7 @@ async def sync_odds_from_the_odds_api(db: Session, force: bool = False) -> dict[
         for lg in LEAGUES:
             url = f"https://api.the-odds-api.com/v4/sports/{lg['odds_sport']}/odds/"
             params = {
-                "apiKey": settings.THE_ODDS_API_KEY,
+                "apiKey": odds_api_key,
                 "regions": "eu",
                 "markets": "h2h,totals",
                 "oddsFormat": "decimal",
@@ -253,12 +353,16 @@ async def sync_odds_from_the_odds_api(db: Session, force: bool = False) -> dict[
     return summary
 
 
-async def sync_stats_from_football_api(db: Session, force: bool = False) -> dict[str, Any]:
+async def sync_stats_from_football_api(
+    db: Session, force: bool = False, user: User | None = None
+) -> dict[str, Any]:
     """
     Scarica classifiche, gol fatti/subiti casa/trasferta e risultati reali da
     football-data.org oppure API-Football (con cache 15 min).
+    Usa prima le chiavi personali dell'utente (se configurate) e in fallback quelle del gruppo.
     """
-    if not settings.has_stats_api:
+    _, fd_key, apif_key = _resolve_live_keys(user)
+    if not fd_key and not apif_key:
         return {
             "source": "demo",
             "status": "no_api_key",
@@ -280,9 +384,9 @@ async def sync_stats_from_football_api(db: Session, force: bool = False) -> dict
     teams_updated = 0
     errors: list[str] = []
 
-    if settings.FOOTBALL_DATA_API_KEY:
+    if fd_key:
         source = "football-data.org"
-        headers = {"X-Auth-Token": settings.FOOTBALL_DATA_API_KEY}
+        headers = {"X-Auth-Token": fd_key}
         async with httpx.AsyncClient(timeout=18.0, headers=headers) as client:
             for lg in LEAGUES:
                 if lg["code"] == "CL":
@@ -363,7 +467,7 @@ async def sync_stats_from_football_api(db: Session, force: bool = False) -> dict
             db.commit()
     else:
         source = "api-football"
-        headers = {"x-apisports-key": settings.API_FOOTBALL_KEY}
+        headers = {"x-apisports-key": apif_key}
         season_year = now.year if now.month >= 7 else now.year - 1
         async with httpx.AsyncClient(timeout=18.0, headers=headers) as client:
             for lg in LEAGUES:
@@ -593,15 +697,18 @@ def build_match_analysis(
     }
 
 
-def get_sync_status(db: Session) -> dict[str, Any]:
+def get_sync_status(db: Session, user: User | None = None) -> dict[str, Any]:
     odds_cache = db.query(ApiCache).filter(ApiCache.cache_key == "the_odds_api_all_leagues").first()
     stats_cache = db.query(ApiCache).filter(ApiCache.cache_key == "football_stats_sync").first()
+    odds_key, fd_key, apif_key = _resolve_live_keys(user)
+    has_odds = bool(odds_key)
+    has_stats = bool(fd_key or apif_key)
     return {
         "sync_interval_minutes": settings.SYNC_INTERVAL_MINUTES,
-        "odds_api_configured": settings.has_odds_api,
-        "stats_api_configured": settings.has_stats_api,
+        "odds_api_configured": has_odds,
+        "stats_api_configured": has_stats,
         "ai_provider": settings.ai_provider,
-        "is_demo_mode": not settings.has_odds_api,
+        "is_demo_mode": not has_odds,
         "odds_last_sync": odds_cache.fetched_at.isoformat() if odds_cache else None,
         "odds_next_sync": odds_cache.expires_at.isoformat() if odds_cache else None,
         "odds_requests_remaining": odds_cache.requests_remaining if odds_cache else None,
