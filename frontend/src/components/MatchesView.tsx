@@ -6,9 +6,12 @@ import {
   TrendingUp,
   Search,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Database,
   Clock,
   SlidersHorizontal,
+  BookOpen,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { MatchAnalysis, SyncStatus } from '../types';
@@ -37,6 +40,59 @@ const LEAGUES = [
   { code: 'ALL', label: 'Tutti i Campionati' },
 ];
 
+const GLOSSARY_TERMS: { term: string; badge: string; desc: string }[] = [
+  {
+    term: 'Edge (%)',
+    badge: 'Vantaggio matematico',
+    desc: 'Percentuale di valore stimato rispetto alla quota del bookmaker: (Probabilità Poisson × Miglior Quota − 1) × 100. Esempio: probabilità 50% (quota equa 2.00) giocata a 2.20 genera un Edge del +10%.',
+  },
+  {
+    term: 'Value / Value Bet',
+    badge: 'Quota di valore',
+    desc: 'Una giocata con Edge positivo, cioè pagata dal bookmaker più di quanto il modello statistico ritenga equo. Non garantisce la vincita singola, ma punta al rendimento positivo nel lungo periodo.',
+  },
+  {
+    term: 'EV (Valore Atteso, P×Q)',
+    badge: 'Expected Value',
+    desc: 'Prodotto tra probabilità stimata (P) e miglior quota (Q). Se EV > 1.00 c’è valore positivo: ad esempio EV 1.08 equivale a un Edge del +8%.',
+  },
+  {
+    term: 'Poisson xG (Dixon-Coles)',
+    badge: 'Modello statistico',
+    desc: 'Gol attesi stimati per squadra di casa e trasferta in base alle medie gol fatti/subiti. Da questi due valori il modello calcola le probabilità di 1X2, Over/Under 2.5, Gol/NoGol e risultati esatti.',
+  },
+  {
+    term: 'Quota Fair (Poisson & Mercato De-Vig)',
+    badge: 'Quota equa',
+    desc: 'La quota “giusta” priva del margine del bookmaker. La Fair Poisson deriva dal modello statistico; la Fair Mercato (De-Vig) è il consenso medio dei bookmaker depurato dall’aggio.',
+  },
+  {
+    term: 'Margine / Aggio (%)',
+    badge: 'Commissione bookmaker',
+    desc: 'Il margine implicito applicato dal bookmaker sulle quote (overround). Più l’aggio è basso, più le quote offerte da quel bookmaker sono convenienti.',
+  },
+  {
+    term: 'Fiducia (Alto / Medio / Basso)',
+    badge: 'Affidabilità segnale',
+    desc: 'Indicatore sintetico basato sull’ampiezza dell’Edge, sulla quantità di partite storiche disponibili per le due squadre e sulla coerenza col mercato.',
+  },
+  {
+    term: 'Movimento Quote (Calo / Rialzo)',
+    badge: 'Trend mercato',
+    desc: 'Variazione % della quota media dall’apertura a ora. Un Calo (es. −6%) indica forte richiesta su quell’esito; un Rialzo (+6%) segnala allontanamento del mercato.',
+  },
+  {
+    term: 'Mercati: 1X2, Over 2.5, Gol (BTTS)',
+    badge: 'Tipologie di esito',
+    desc: '1X2: vittoria casa (1), pareggio (X) o trasferta (2). Over/Under 2.5: almeno 3 gol totali o al massimo 2. Gol/NoGol (BTTS): segnano entrambe le squadre oppure almeno una resta a 0.',
+  },
+  {
+    term: 'Kelly frazionario (1/4) & CLV',
+    badge: 'Gestione stake & qualità',
+    desc: 'Kelly 1/4 dosa la puntata prudente in proporzione all’Edge (usato nei Consigli AI). Il CLV (Closing Line Value) misura se hai giocato a una quota migliore di quella finale di chiusura pre-partita.',
+  },
+];
+
 export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
   const [matches, setMatches] = useState<MatchAnalysis[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
@@ -51,6 +107,7 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [selectedMatch, setSelectedMatch] = useState<MatchAnalysis | null>(null);
   const [autoSyncedOnce, setAutoSyncedOnce] = useState(false);
+  const [glossaryOpen, setGlossaryOpen] = useState(true);
 
   const loadMatches = async () => {
     setLoading(true);
@@ -455,6 +512,48 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
           )}
         </div>
       )}
+
+      {/* Glossario termini in fondo alle partite */}
+      <section className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setGlossaryOpen((prev) => !prev)}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-900 transition"
+        >
+          <div className="flex items-center gap-2.5">
+            <BookOpen className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div>
+              <h3 className="text-sm font-bold text-white">Guida ai termini utilizzati</h3>
+              <p className="text-[11px] text-slate-400">
+                Significato di Edge, Value Bet, EV, Poisson xG, De-Vig, Aggio, Fiducia e Movimento Quote
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-300 shrink-0">
+            {glossaryOpen ? 'Nascondi' : 'Mostra'}
+            {glossaryOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </span>
+        </button>
+
+        {glossaryOpen && (
+          <div className="px-4 pb-4 pt-2 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-2 gap-3">
+            {GLOSSARY_TERMS.map((item) => (
+              <div
+                key={item.term}
+                className="p-3 rounded-xl bg-slate-950/65 border border-slate-800/80 space-y-1"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-emerald-300">{item.term}</span>
+                  <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-[10px] text-slate-400 font-medium">
+                    {item.badge}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">{item.desc}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {selectedMatch && (
         <MatchDetailModal
