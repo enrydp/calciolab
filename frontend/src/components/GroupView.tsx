@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   RefreshCw,
   Users,
+  ExternalLink,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AppTheme } from '../theme';
@@ -850,8 +851,19 @@ export const GroupView: React.FC<Props> = ({
                 <div className="grid lg:grid-cols-3 gap-3">
                   {/* Gemini */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="font-semibold text-slate-200">Google Gemini API Key</label>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <label className="font-semibold text-slate-200 block">Google Gemini API Key</label>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          Genera chiave su Google AI Studio
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.gemini_configured && (
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] font-mono-num text-emerald-400">
@@ -898,8 +910,19 @@ export const GroupView: React.FC<Props> = ({
 
                   {/* OpenAI */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="font-semibold text-slate-200">OpenAI API Key (alternativa)</label>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <label className="font-semibold text-slate-200 block">OpenAI API Key (alternativa)</label>
+                        <a
+                          href="https://platform.openai.com/api-keys"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          Genera chiave su OpenAI Platform
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.openai_configured && (
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] font-mono-num text-emerald-400">
@@ -946,8 +969,19 @@ export const GroupView: React.FC<Props> = ({
 
                   {/* DeepSeek */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="font-semibold text-slate-200">DeepSeek API Key</label>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <label className="font-semibold text-slate-200 block">DeepSeek API Key</label>
+                        <a
+                          href="https://platform.deepseek.com/api_keys"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          Genera chiave su DeepSeek Platform
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.deepseek_configured && (
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] font-mono-num text-emerald-400">
@@ -1032,8 +1066,19 @@ export const GroupView: React.FC<Props> = ({
 
                 <div className="grid md:grid-cols-3 gap-3">
                   <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-300 font-medium">The Odds API Key</label>
+                    <div className="flex items-start justify-between mb-1 gap-2">
+                      <div>
+                        <label className="text-slate-300 font-medium block">The Odds API Key</label>
+                        <a
+                          href="https://the-odds-api.com/#get-access"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                        >
+                          Ottieni chiave gratuita
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.the_odds_api_configured && (
                         <div className="flex items-center gap-1">
                           <span className="text-[10px] font-mono-num text-emerald-400">
@@ -1063,8 +1108,19 @@ export const GroupView: React.FC<Props> = ({
                   </div>
 
                   <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-300 font-medium">Football-Data.org Key</label>
+                    <div className="flex items-start justify-between mb-1 gap-2">
+                      <div>
+                        <label className="text-slate-300 font-medium block">Football-Data.org Key</label>
+                        <a
+                          href="https://www.football-data.org/client/register"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                        >
+                          Ottieni chiave gratuita
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.football_data_configured && (
                         <div className="flex items-center gap-1">
                           <span className="text-[10px] font-mono-num text-emerald-400">
@@ -1094,8 +1150,19 @@ export const GroupView: React.FC<Props> = ({
                   </div>
 
                   <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-300 font-medium">API-Football Key</label>
+                    <div className="flex items-start justify-between mb-1 gap-2">
+                      <div>
+                        <label className="text-slate-300 font-medium block">API-Football Key</label>
+                        <a
+                          href="https://dashboard.api-football.com/register"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:text-sky-300 underline underline-offset-2"
+                        >
+                          Ottieni chiave gratuita
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
                       {settings?.api_football_configured && (
                         <div className="flex items-center gap-1">
                           <span className="text-[10px] font-mono-num text-emerald-400">
