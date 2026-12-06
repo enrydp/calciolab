@@ -108,6 +108,16 @@ class GroupSettingsUpdateRequest(BaseModel):
 
 
 # --- AI ---
+class PersonalAiKeysUpdateRequest(BaseModel):
+    gemini_api_key: str | None = None
+    gemini_model: str | None = Field(default=None, max_length=80)
+    deepseek_api_key: str | None = None
+    deepseek_model: str | None = Field(default=None, max_length=80)
+    openai_api_key: str | None = None
+    openai_model: str | None = Field(default=None, max_length=80)
+    ai_provider_preference: str | None = Field(default=None, max_length=30)
+
+
 class AiChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     history: list[dict[str, str]] = Field(default_factory=list)

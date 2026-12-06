@@ -90,6 +90,13 @@ const BUNDESLIGA_TEAMS: [string, number, number, number, number, number, string]
 
 interface StoredUser extends User {
   password_hash: string;
+  gemini_api_key?: string;
+  gemini_model?: string;
+  deepseek_api_key?: string;
+  deepseek_model?: string;
+  openai_api_key?: string;
+  openai_model?: string;
+  ai_provider_preference?: string;
 }
 
 interface StoredMatch {
@@ -2094,6 +2101,123 @@ export async function handleLocalApi<T = any>(
   // ==================== AI ASSISTANT ====================
   if (path === '/api/ai/status' && method === 'GET') {
     return getAiQuota(db) as T;
+  }
+
+  const serializeMyKeys = (u: StoredUser) => {
+    const hasPersonal = Boolean(
+      (u.gemini_api_key || '').trim() || (u.deepseek_api_key || '').trim() || (u.openai_api_key || '').trim()
+    );
+    const grp = activeAiProvider(db.settings);
+    let effScope: 'personale' | 'gruppo' | 'locale' = 'locale';
+    let effProv = 'locale';
+    if (hasPersonal) {
+      effScope = 'personale';
+      const p = (u.gemini_api_key || '').trim()
+        ? `gemini / ${u.gemini_model || 'gemini-2.5-flash'}`
+        : (u.deepseek_api_key || '').trim()
+        ? `deepseek / ${u.deepseek_model || 'deepseek-chat'}`
+        : `openai / ${u.openai_model || 'gpt-4o-mini'}`;
+      effProv = `${p} (personale)`;
+    } else if (grp) {
+      effScope = 'gruppo';
+      effProv = `${grp} (gruppo)`;
+    }
+    return {
+      has_personal_keys: hasPersonal,
+      effective_provider: effProv,
+      effective_scope: effScope,
+      gemini_configured: Boolean((u.gemini_api_key || '').trim()),
+      gemini_api_key_masked: maskSecret(u.gemini_api_key || ''),
+      gemini_model: u.gemini_model || 'gemini-2.5-flash',
+      deepseek_configured: Boolean((u.deepseek_api_key || '').trim()),
+      deepseek_api_key_masked: maskSecret(u.deepseek_api_key || ''),
+      deepseek_model: u.deepseek_model || 'deepseek-chat',
+      openai_configured: Boolean((u.openai_api_key || '').trim()),
+      openai_api_key_masked: maskSecret(u.openai_api_key || ''),
+      openai_model: u.openai_model || 'gpt-4o-mini',
+      ai_provider_preference: ((u.ai_provider_preference || 'auto') as any),
+    };
+  };
+
+  if (path === '/api/ai/my-keys' && method === 'GET') {
+    return serializeMyKeys(currentUser) as T;
+  }
+
+  if (path === '/api/ai/my-keys' && method === 'PATCH') {
+    const body = readBody();
+    if (body.gemini_api_key !== undefined) currentUser.gemini_api_key = String(body.gemini_api_key).trim();
+    if (body.gemini_model !== undefined && String(body.gemini_model).trim()) {
+      currentUser.gemini_model = String(body.gemini_model).trim();
+    }
+    if (body.deepseek_api_key !== undefined) currentUser.deepseek_api_key = String(body.deepseek_api_key).trim();
+    if (body.deepseek_model !== undefined && String(body.deepseek_model).trim()) {
+      currentUser.deepseek_model = String(body.deepseek_model).trim();
+    }
+    if (body.openai_api_key !== undefined) currentUser.openai_api_key = String(body.openai_api_key).trim();
+    if (body.openai_model !== undefined && String(body.openai_model).trim()) {
+      currentUser.openai_model = String(body.openai_model).trim();
+    }
+    if (body.ai_provider_preference !== undefined) {
+      currentUser.ai_provider_preference = String(body.ai_provider_preference).trim().toLowerCase() || 'auto';
+    }
+    saveDb(db);
+    return { ok: true, ...serializeMyKeys(currentUser) } as T;
+  }
+
+  if (path === '/api/ai/my-keys/backup' && method === 'GET') {
+    return {
+      app: 'Calcio Lab',
+      scope: 'personal',
+      username: currentUser.username,
+      version: 1,
+      exported_at: new Date().toISOString(),
+      keys: {
+        gemini_api_key: currentUser.gemini_api_key || '',
+        gemini_model: currentUser.gemini_model || 'gemini-2.5-flash',
+        deepseek_api_key: currentUser.deepseek_api_key || '',
+        deepseek_model: currentUser.deepseek_model || 'deepseek-chat',
+        openai_api_key: currentUser.openai_api_key || '',
+        openai_model: currentUser.openai_model || 'gpt-4o-mini',
+        ai_provider_preference: currentUser.ai_provider_preference || 'auto',
+      },
+    } as T;
+  }
+
+  if (path === '/api/ai/my-keys/test' && method === 'POST') {
+    const results: Record<string, { status: 'ok' | 'error' | 'warning' | 'missing'; ok: boolean; message: string }> = {};
+    const gk = (currentUser.gemini_api_key || '').trim();
+    const gm = (currentUser.gemini_model || 'gemini-2.5-flash').trim();
+    if (!gk) results.gemini = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm)}?key=${encodeURIComponent(gk)}`);
+        results.gemini = r.ok ? { status: 'ok', ok: true, message: `Valida (${gm})` } : { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.gemini = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
+      }
+    }
+    const dk = (currentUser.deepseek_api_key || '').trim();
+    const dm = (currentUser.deepseek_model || 'deepseek-chat').trim();
+    if (!dk) results.deepseek = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      try {
+        const r = await fetch('https://api.deepseek.com/models', { headers: { Authorization: `Bearer ${dk}` } });
+        results.deepseek = r.ok ? { status: 'ok', ok: true, message: `Valida (${dm})` } : { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.deepseek = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
+      }
+    }
+    const okk = (currentUser.openai_api_key || '').trim();
+    if (!okk) results.openai = { status: 'missing', ok: false, message: 'Non configurata' };
+    else {
+      try {
+        const r = await fetch('https://api.openai.com/v1/models', { headers: { Authorization: `Bearer ${okk}` } });
+        results.openai = r.ok ? { status: 'ok', ok: true, message: 'Valida' } : { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.openai = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
+      }
+    }
+    return { checked_at: new Date().toISOString(), results } as T;
   }
 
   const newsMatch = path.match(/^\/api\/ai\/news\/(\d+)$/);

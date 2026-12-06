@@ -21,7 +21,7 @@ Base = declarative_base()
 
 def ensure_schema_columns() -> None:
     """Migrazione leggera per database SQLite e PostgreSQL già esistenti."""
-    new_cols = [
+    group_cols = [
         ("gemini_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("gemini_model", "VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash'"),
         ("openai_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
@@ -34,21 +34,34 @@ def ensure_schema_columns() -> None:
         ("api_football_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("ai_daily_limit", "INTEGER NOT NULL DEFAULT 50"),
     ]
+    user_cols = [
+        ("gemini_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("gemini_model", "VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash'"),
+        ("deepseek_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("deepseek_model", "VARCHAR(80) NOT NULL DEFAULT 'deepseek-chat'"),
+        ("openai_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("openai_model", "VARCHAR(80) NOT NULL DEFAULT 'gpt-4o-mini'"),
+        ("ai_provider_preference", "VARCHAR(30) NOT NULL DEFAULT 'auto'"),
+    ]
+    table_migrations = [("group_settings", group_cols), ("users", user_cols)]
+
     if settings.DATABASE_URL.startswith("sqlite"):
         with engine.begin() as conn:
-            rows = conn.execute(text("PRAGMA table_info(group_settings)")).fetchall()
-            existing = {row[1] for row in rows}
-            if not existing:
-                return
-            for col_name, col_def in new_cols:
-                if col_name not in existing:
-                    conn.execute(text(f"ALTER TABLE group_settings ADD COLUMN {col_name} {col_def}"))
+            for table_name, cols in table_migrations:
+                rows = conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+                existing = {row[1] for row in rows}
+                if not existing:
+                    continue
+                for col_name, col_def in cols:
+                    if col_name not in existing:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
     else:
         with engine.begin() as conn:
-            for col_name, col_def in new_cols:
-                conn.execute(
-                    text(f"ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
-                )
+            for table_name, cols in table_migrations:
+                for col_name, col_def in cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                    )
 
 
 def get_db():

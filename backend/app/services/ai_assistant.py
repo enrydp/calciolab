@@ -38,27 +38,104 @@ REGOLE OPERATIVE:
 4. Rispondi sempre in italiano chiaro, concreto, trasparente sui rischi e orientato al gioco responsabile."""
 
 
-def get_ai_quota_status(db: Session) -> dict[str, Any]:
+def _get_ordered_ai_providers(
+    user: User | None = None,
+    require_vision: bool = False,
+) -> list[dict[str, str]]:
+    """
+    Restituisce la catena ordinata dei provider AI configurati per fallback automatico:
+    1) Prima le chiavi AI personali dell'utente corrente (se inserite)
+    2) Poi le chiavi AI del gruppo (se inserite dall'Admin)
+    Ogni voce: {"scope": "personale"|"gruppo", "provider": "gemini"|"deepseek"|"openai", "api_key": ..., "model": ...}
+    """
+    base_order = ["gemini", "deepseek", "openai"]
+    chain: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _append_group(
+        scope: str,
+        pref_raw: str,
+        gem_key: str,
+        gem_model: str,
+        ds_key: str,
+        ds_model: str,
+        oai_key: str,
+        oai_model: str,
+    ) -> None:
+        pref = (pref_raw or "auto").strip().lower()
+        order = [pref] + [p for p in base_order if p != pref] if pref in base_order else base_order
+        for p in order:
+            if require_vision and p == "deepseek":
+                continue
+            if p == "gemini" and gem_key.strip():
+                k = gem_key.strip()
+                if ("gemini", k) not in seen_keys:
+                    seen_keys.add(("gemini", k))
+                    chain.append({"scope": scope, "provider": "gemini", "api_key": k, "model": gem_model.strip() or "gemini-2.5-flash"})
+            elif p == "deepseek" and ds_key.strip():
+                k = ds_key.strip()
+                if ("deepseek", k) not in seen_keys:
+                    seen_keys.add(("deepseek", k))
+                    chain.append({"scope": scope, "provider": "deepseek", "api_key": k, "model": ds_model.strip() or "deepseek-chat"})
+            elif p == "openai" and oai_key.strip():
+                k = oai_key.strip()
+                if ("openai", k) not in seen_keys:
+                    seen_keys.add(("openai", k))
+                    chain.append({"scope": scope, "provider": "openai", "api_key": k, "model": oai_model.strip() or "gpt-4o-mini"})
+
+    # 1. Chiavi personali dell'utente (massima priorità, isolate dagli altri)
+    if user is not None:
+        _append_group(
+            "personale",
+            getattr(user, "ai_provider_preference", "auto") or "auto",
+            getattr(user, "gemini_api_key", "") or "",
+            getattr(user, "gemini_model", "gemini-2.5-flash") or "gemini-2.5-flash",
+            getattr(user, "deepseek_api_key", "") or "",
+            getattr(user, "deepseek_model", "deepseek-chat") or "deepseek-chat",
+            getattr(user, "openai_api_key", "") or "",
+            getattr(user, "openai_model", "gpt-4o-mini") or "gpt-4o-mini",
+        )
+
+    # 2. Chiavi condivise del gruppo (fallback automatico)
+    _append_group(
+        "gruppo",
+        settings.AI_PROVIDER_PREFERENCE or "auto",
+        settings.GEMINI_API_KEY or "",
+        settings.GEMINI_MODEL or "gemini-2.5-flash",
+        settings.DEEPSEEK_API_KEY or "",
+        settings.DEEPSEEK_MODEL or "deepseek-chat",
+        settings.OPENAI_API_KEY or "",
+        settings.OPENAI_MODEL or "gpt-4o-mini",
+    )
+
+    return chain
+
+
+def get_ai_quota_status(db: Session, user: User | None = None) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    used_today = (
-        db.query(AiUsageLog)
-        .filter(AiUsageLog.created_at >= start_of_day)
-        .count()
-    )
+    chain = _get_ordered_ai_providers(user=user)
+    first = chain[0] if chain else None
+    using_personal = bool(first and first["scope"] == "personale")
+
+    q = db.query(AiUsageLog).filter(AiUsageLog.created_at >= start_of_day)
+    if using_personal and user is not None:
+        q = q.filter(AiUsageLog.user_id == user.id)
+    used_today = q.count()
     limit = settings.AI_DAILY_LIMIT
-    model_name = "parser-locale"
-    if settings.ai_provider == "gemini":
-        model_name = settings.GEMINI_MODEL
-    elif settings.ai_provider == "deepseek":
-        model_name = settings.DEEPSEEK_MODEL
-    elif settings.ai_provider == "openai":
-        model_name = settings.OPENAI_MODEL
+
+    if first:
+        provider_label = f"{first['provider']} ({first['scope']})"
+        model_name = first["model"]
+    else:
+        provider_label = "locale (configura API Key in Impostazioni)"
+        model_name = "parser-locale"
 
     return {
-        "ai_enabled": settings.ai_provider is not None,
-        "provider": settings.ai_provider or "locale (configura API Key in Impostazioni)",
+        "ai_enabled": first is not None,
+        "provider": provider_label,
         "model": model_name,
+        "scope": first["scope"] if first else "locale",
         "daily_limit": limit,
         "used_today": used_today,
         "remaining_today": max(0, limit - used_today),
@@ -66,48 +143,28 @@ def get_ai_quota_status(db: Session) -> dict[str, Any]:
     }
 
 
-def _check_and_log_ai_call(db: Session, user_id: int | None, feature: str, provider: str) -> None:
-    status = get_ai_quota_status(db)
+def _check_and_log_ai_call(db: Session, user: User | None, feature: str, provider: str) -> None:
+    status = get_ai_quota_status(db, user=user)
     if status["remaining_today"] <= 0:
         raise RuntimeError(
-            f"Limite giornaliero di {status['daily_limit']} chiamate AI raggiunto. Riprova domani o aumenta AI_DAILY_LIMIT in .env."
+            f"Limite giornaliero di {status['daily_limit']} chiamate AI raggiunto. Riprova domani o aumenta il limite nelle Impostazioni."
         )
-    db.add(AiUsageLog(user_id=user_id, feature=feature, provider=provider))
+    db.add(AiUsageLog(user_id=user.id if user else None, feature=feature, provider=provider))
     db.commit()
-
-
-def _get_ordered_ai_providers(require_vision: bool = False) -> list[str]:
-    """Restituisce la catena ordinata dei provider AI configurati per fallback automatico."""
-    configured: list[str] = []
-    pref = (settings.AI_PROVIDER_PREFERENCE or "auto").strip().lower()
-    base_order = ["gemini", "deepseek", "openai"]
-    if pref in base_order:
-        order = [pref] + [p for p in base_order if p != pref]
-    else:
-        order = base_order
-
-    for p in order:
-        if require_vision and p == "deepseek":
-            continue
-        if p == "gemini" and settings.GEMINI_API_KEY:
-            configured.append("gemini")
-        elif p == "deepseek" and settings.DEEPSEEK_API_KEY:
-            configured.append("deepseek")
-        elif p == "openai" and settings.OPENAI_API_KEY:
-            configured.append("openai")
-    return configured
 
 
 async def _call_single_provider(
     provider: str,
+    api_key: str,
+    model: str,
     system_prompt: str,
     user_prompt: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
 ) -> str:
     if provider == "gemini":
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent"
-        is_gemma = "gemma" in settings.GEMINI_MODEL.lower()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        is_gemma = "gemma" in model.lower()
         text_prompt = f"{system_prompt}\n\n{user_prompt}" if is_gemma else user_prompt
         parts: list[dict[str, Any]] = [{"text": text_prompt}]
         if image_bytes:
@@ -124,16 +181,16 @@ async def _call_single_provider(
         if not is_gemma:
             payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
         async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(url, params={"key": settings.GEMINI_API_KEY}, json=payload)
+            resp = await client.post(url, params={"key": api_key}, json=payload)
             resp.raise_for_status()
             data = resp.json()
             return data["candidates"][0]["content"]["parts"][0]["text"].strip()
 
     if provider == "deepseek":
         url = "https://api.deepseek.com/chat/completions"
-        headers = {"Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}"}
+        headers = {"Authorization": f"Bearer {api_key}"}
         payload = {
-            "model": settings.DEEPSEEK_MODEL or "deepseek-chat",
+            "model": model or "deepseek-chat",
             "temperature": 0.2,
             "max_tokens": 1500,
             "messages": [
@@ -149,7 +206,7 @@ async def _call_single_provider(
 
     if provider == "openai":
         url = "https://api.openai.com/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {settings.OPENAI_API_KEY}"}
+        headers = {"Authorization": f"Bearer {api_key}"}
         if image_bytes:
             b64 = base64.b64encode(image_bytes).decode("ascii")
             user_content: Any = [
@@ -159,7 +216,7 @@ async def _call_single_provider(
         else:
             user_content = user_prompt
         payload = {
-            "model": settings.OPENAI_MODEL,
+            "model": model or "gpt-4o-mini",
             "temperature": 0.2,
             "max_tokens": 1500,
             "messages": [
@@ -176,57 +233,171 @@ async def _call_single_provider(
     raise RuntimeError(f"Provider AI non supportato: {provider}")
 
 
-def _provider_model_name(provider: str) -> str:
-    if provider == "gemini":
-        return settings.GEMINI_MODEL
-    if provider == "deepseek":
-        return settings.DEEPSEEK_MODEL or "deepseek-chat"
-    if provider == "openai":
-        return settings.OPENAI_MODEL
-    return "locale"
-
-
 async def _call_llm_with_fallback(
     system_prompt: str,
     user_prompt: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
+    user: User | None = None,
 ) -> tuple[str, str]:
     """
-    Chiama il provider AI preferito e, se fallisce (es. 429 quota esaurita su Gemini),
-    passa automaticamente al successivo provider configurato (es. DeepSeek -> OpenAI).
+    Chiama prima le chiavi AI personali dell'utente (se configurate) e poi le chiavi AI del gruppo.
+    In caso di errore (es. 429 quota esaurita), passa automaticamente al provider successivo.
     Ritorna (testo_risposta, provider_e_modello).
     """
-    providers = _get_ordered_ai_providers(require_vision=bool(image_bytes))
-    if not providers:
+    chain = _get_ordered_ai_providers(user=user, require_vision=bool(image_bytes))
+    if not chain:
         raise RuntimeError("Nessuna chiave AI (Gemini, DeepSeek o OpenAI) configurata nelle Impostazioni.")
 
     last_exc: Exception | None = None
-    for idx, prov in enumerate(providers):
+    for idx, entry in enumerate(chain):
+        prov = entry["provider"]
+        scope = entry["scope"]
+        mname = entry["model"]
         try:
             text = await _call_single_provider(
                 prov,
+                entry["api_key"],
+                mname,
                 system_prompt,
                 user_prompt,
                 image_bytes=image_bytes,
                 image_mime=image_mime,
             )
-            mname = _provider_model_name(prov)
-            label = f"{prov} / {mname}" if idx == 0 else f"{prov} / {mname} (fallback automatico)"
+            tag = scope if idx == 0 else f"{scope} • fallback automatico"
+            label = f"{prov} / {mname} ({tag})"
             return text, label
         except Exception as exc:
             last_exc = exc
-            if idx + 1 < len(providers):
+            if idx + 1 < len(chain):
+                nxt = chain[idx + 1]
                 logger.warning(
-                    "Provider AI %s non disponibile (%s), passaggio automatico a %s",
+                    "Provider AI %s (%s) non disponibile (%s), passaggio automatico a %s (%s)",
                     prov,
+                    scope,
                     exc,
-                    providers[idx + 1],
+                    nxt["provider"],
+                    nxt["scope"],
                 )
             else:
-                logger.warning("Provider AI %s fallito (nessun altro fallback LLM): %s", prov, exc)
+                logger.warning("Provider AI %s (%s) fallito (nessun altro fallback LLM): %s", prov, scope, exc)
 
     raise last_exc or RuntimeError("Tutti i provider AI configurati hanno restituito errore.")
+
+
+async def verify_ai_keys_live(
+    gemini_key: str,
+    gemini_model: str,
+    deepseek_key: str,
+    deepseek_model: str,
+    openai_key: str,
+) -> dict[str, dict[str, Any]]:
+    """Verifica live (0 token) per Gemini, DeepSeek e OpenAI."""
+    results: dict[str, dict[str, Any]] = {}
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        # 1. Gemini
+        gk = (gemini_key or "").strip()
+        gm = (gemini_model or "gemini-2.5-flash").strip()
+        if not gk:
+            results["gemini"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{gm}",
+                    params={"key": gk},
+                )
+                if resp.status_code == 200:
+                    results["gemini"] = {"status": "ok", "ok": True, "message": f"Valida ({gm})"}
+                else:
+                    err_detail = ""
+                    try:
+                        err_detail = resp.json().get("error", {}).get("message", "")
+                    except Exception:
+                        pass
+                    list_resp = await client.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models",
+                        params={"key": gk, "pageSize": 50},
+                    )
+                    if list_resp.status_code == 200:
+                        models_data = list_resp.json().get("models", [])
+                        valid_ids = [
+                            m.get("name", "").replace("models/", "")
+                            for m in models_data
+                            if "generateContent" in (m.get("supportedGenerationMethods") or [])
+                        ]
+                        picks = [m for m in valid_ids if any(k in m for k in ("flash", "gemma-3"))][:4] or valid_ids[:4]
+                        sugg = f" Prova: {', '.join(picks)}" if picks else ""
+                        results["gemini"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave valida, ma modello '{gm}' non riconosciuto.{sugg}",
+                        }
+                    else:
+                        msg_clean = f": {err_detail[:90]}" if err_detail else ""
+                        results["gemini"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave Gemini non valida (HTTP {resp.status_code}){msg_clean}",
+                        }
+            except Exception as exc:
+                results["gemini"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 2. DeepSeek
+        dk = (deepseek_key or "").strip()
+        dm = (deepseek_model or "deepseek-chat").strip()
+        if not dk:
+            results["deepseek"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.deepseek.com/models",
+                    headers={"Authorization": f"Bearer {dk}"},
+                )
+                if resp.status_code == 200:
+                    bal_note = ""
+                    try:
+                        b_resp = await client.get(
+                            "https://api.deepseek.com/user/balance",
+                            headers={"Authorization": f"Bearer {dk}"},
+                        )
+                        if b_resp.status_code == 200:
+                            infos = b_resp.json().get("balance_infos") or []
+                            if infos and infos[0].get("total_balance") is not None:
+                                bal_note = f", saldo {infos[0]['total_balance']} {infos[0].get('currency', 'USD')}"
+                    except Exception:
+                        pass
+                    results["deepseek"] = {"status": "ok", "ok": True, "message": f"Valida ({dm}{bal_note})"}
+                else:
+                    results["deepseek"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["deepseek"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 3. OpenAI
+        ok_key = (openai_key or "").strip()
+        if not ok_key:
+            results["openai"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.openai.com/v1/models",
+                    headers={"Authorization": f"Bearer {ok_key}"},
+                )
+                if resp.status_code == 200:
+                    results["openai"] = {"status": "ok", "ok": True, "message": "Valida"}
+                else:
+                    results["openai"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["openai"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+    return results
 
 
 async def fetch_match_news_rss(home_team: str, away_team: str) -> list[dict[str, str]]:
@@ -308,10 +479,11 @@ async def get_or_generate_match_news_summary(
     analysis = build_match_analysis(match, snaps, team_stats)
 
     today_str = now.strftime("%d/%m/%Y")
-    provider_used = settings.ai_provider or "rss_locale"
+    avail_providers = _get_ordered_ai_providers(user=user)
+    provider_used = avail_providers[0]["provider"] if avail_providers else "rss_locale"
 
-    if settings.ai_provider:
-        _check_and_log_ai_call(db, user.id, "NEWS_SUMMARY", settings.ai_provider)
+    if avail_providers:
+        _check_and_log_ai_call(db, user, "NEWS_SUMMARY", avail_providers[0]["provider"])
         news_block = (
             "\n".join(
                 f"- [{a['source']} | {a['published_at']}] {a['title']} — {a['snippet']}"
@@ -334,7 +506,7 @@ COMPITO:
 Scrivi un riassunto in italiano di MASSIMO 5 RIGHE su infortuni, squalifiche, probabili formazioni e impatto sul quadro statistico fornito.
 Cita SEMPRE fonte e data tra parentesi per ogni notizia. Se non ci sono notizie recenti nei feed, dichiaralo chiaramente citando le fonti verificate e la data ({today_str}) e sintetizza i dati statistici forniti."""
         try:
-            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
             summary_text = _enforce_max_five_lines(raw)
             provider_used = used_label
         except Exception as exc:
@@ -714,8 +886,9 @@ async def generate_bet_recommendations(
     )
 
     provider_used = "motore-statistico-locale"
-    if settings.ai_provider and selected:
-        _check_and_log_ai_call(db, user.id, "RECOMMENDATIONS", settings.ai_provider)
+    avail_providers = _get_ordered_ai_providers(user=user)
+    if avail_providers and selected:
+        _check_and_log_ai_call(db, user, "RECOMMENDATIONS", avail_providers[0]["provider"])
         compact_picks = [
             {
                 "match_id": p["match_id"],
@@ -755,7 +928,7 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
   ]
 }}"""
         try:
-            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, llm_prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, llm_prompt, user=user)
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
             if isinstance(parsed, dict):
@@ -793,7 +966,7 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
         "accumulator": accumulator,
         "available_leagues": available_leagues,
         "provider": provider_used,
-        "quota": get_ai_quota_status(db),
+        "quota": get_ai_quota_status(db, user=user),
     }
 
 
@@ -869,8 +1042,9 @@ async def chat_with_assistant(
         ],
     }
 
-    if settings.ai_provider:
-        _check_and_log_ai_call(db, user.id, "CHAT", settings.ai_provider)
+    avail_providers = _get_ordered_ai_providers(user=user)
+    if avail_providers:
+        _check_and_log_ai_call(db, user, "CHAT", avail_providers[0]["provider"])
         hist_text = ""
         if history:
             recent = history[-6:]
@@ -887,11 +1061,11 @@ DOMANDA DELL'UTENTE ({user.username}):
 Rispondi in italiano basandoti SOLO sui dati forniti sopra.
 Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll (es. basato su kelly_quarto_pct) e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
         try:
-            reply, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
+            reply, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
             return {
                 "reply": reply,
                 "provider": used_label,
-                "quota": get_ai_quota_status(db),
+                "quota": get_ai_quota_status(db, user=user),
             }
         except Exception as exc:
             logger.warning("Errore LLM chat, uso risposta locale: %s", exc)
@@ -901,7 +1075,7 @@ Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake),
     return {
         "reply": reply,
         "provider": "locale",
-        "quota": get_ai_quota_status(db),
+        "quota": get_ai_quota_status(db, user=user),
     }
 
 
@@ -1100,8 +1274,9 @@ def _regex_parse_slip_text(text: str) -> dict[str, Any]:
 
 
 async def parse_bet_slip_text(db: Session, user: User, text: str) -> dict[str, Any]:
-    if settings.ai_provider:
-        _check_and_log_ai_call(db, user.id, "PARSE_SLIP", settings.ai_provider)
+    avail_providers = _get_ordered_ai_providers(user=user)
+    if avail_providers:
+        _check_and_log_ai_call(db, user, "PARSE_SLIP", avail_providers[0]["provider"])
         prompt = f"""Estrai i dettagli della giocata calcistica da questo testo italiano per precompilare il registro personale dell'utente (l'utente confermerà manualmente prima di salvare).
 Testo:
 \"\"\"{text}\"\"\"
@@ -1118,14 +1293,14 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
   "notes": "breve nota opzionale"
 }}"""
         try:
-            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt)
+            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
             return {
                 "parsed": parsed,
                 "provider": used_label,
                 "requires_confirmation": True,
-                "quota": get_ai_quota_status(db),
+                "quota": get_ai_quota_status(db, user=user),
             }
         except Exception as exc:
             logger.warning("Fallback parser testo schedina: %s", exc)
@@ -1134,7 +1309,7 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         "parsed": _regex_parse_slip_text(text),
         "provider": "locale",
         "requires_confirmation": True,
-        "quota": get_ai_quota_status(db),
+        "quota": get_ai_quota_status(db, user=user),
     }
 
 
@@ -1144,21 +1319,17 @@ async def parse_bet_slip_image(
     image_bytes: bytes,
     content_type: str,
 ) -> dict[str, Any]:
-    vision_provider = (
-        "gemini"
-        if settings.GEMINI_API_KEY
-        else ("openai" if settings.OPENAI_API_KEY else None)
-    )
-    if not vision_provider:
+    vision_chain = _get_ordered_ai_providers(user=user, require_vision=True)
+    if not vision_chain:
         return {
             "parsed": None,
             "provider": "none",
             "requires_confirmation": True,
-            "message": "Per leggere foto di schedine serve una chiave Gemini o OpenAI nelle Impostazioni (DeepSeek supporta solo testo). In alternativa usa l'inserimento rapido da testo.",
-            "quota": get_ai_quota_status(db),
+            "message": "Per leggere foto di schedine serve una chiave Gemini o OpenAI (personale o di gruppo; DeepSeek supporta solo testo). In alternativa usa l'inserimento rapido da testo.",
+            "quota": get_ai_quota_status(db, user=user),
         }
 
-    _check_and_log_ai_call(db, user.id, "PARSE_SLIP", vision_provider)
+    _check_and_log_ai_call(db, user, "PARSE_SLIP", vision_chain[0]["provider"])
     prompt = """Leggi questa foto o screenshot di una schedina calcistica ADM italiana ed estrai la giocata principale per precompilare il registro personale (l'utente verificherà e confermerà manualmente).
 Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
 {
@@ -1176,6 +1347,7 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         prompt,
         image_bytes=image_bytes,
         image_mime=content_type or "image/jpeg",
+        user=user,
     )
     cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
     parsed = json.loads(cleaned)
@@ -1183,5 +1355,5 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         "parsed": parsed,
         "provider": used_label,
         "requires_confirmation": True,
-        "quota": get_ai_quota_status(db),
+        "quota": get_ai_quota_status(db, user=user),
     }

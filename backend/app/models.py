@@ -29,6 +29,13 @@ class User(Base):
     is_admin = Column(Boolean, default=False, nullable=False)
     avatar_color = Column(String(20), default="#10b981", nullable=False)
     favorite_bookmaker = Column(String(60), default="Snai", nullable=False)
+    gemini_api_key = Column(String(255), default="", nullable=False)
+    gemini_model = Column(String(80), default="gemini-2.5-flash", nullable=False)
+    deepseek_api_key = Column(String(255), default="", nullable=False)
+    deepseek_model = Column(String(80), default="deepseek-chat", nullable=False)
+    openai_api_key = Column(String(255), default="", nullable=False)
+    openai_model = Column(String(80), default="gpt-4o-mini", nullable=False)
+    ai_provider_preference = Column(String(30), default="auto", nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     bets = relationship("Bet", back_populates="user", cascade="all, delete-orphan")

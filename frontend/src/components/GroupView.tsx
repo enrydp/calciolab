@@ -27,6 +27,7 @@ import {
 import { apiFetch } from '../api';
 import { AppTheme } from '../theme';
 import { BoardItem, GroupSettings, InviteCode, LeaderboardEntry, User } from '../types';
+import { PersonalAiKeysCard } from './PersonalAiKeysCard';
 
 interface Props {
   currentUser: User;
@@ -809,13 +810,16 @@ export const GroupView: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Card Chiavi API (AI & Dati Live) */}
+          {/* Card Chiavi AI Personali (visibile e modificabile da ogni utente senza toccare gli altri) */}
+          <PersonalAiKeysCard />
+
+          {/* Card Chiavi API del Gruppo (AI condivisa di riserva & Dati Live) */}
           <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-emerald-400" />
-                  Chiavi API (Assistente AI &amp; Dati Live)
+                  Chiavi API del Gruppo (AI condivisa di riserva &amp; Dati Live)
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
                   Inserisci qui le tue chiavi API senza modificare file <code className="text-slate-300">.env</code>:

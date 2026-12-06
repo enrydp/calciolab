@@ -1,25 +1,119 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.database import get_db
 from app.models import Match, User
-from app.schemas import AiChatRequest, AiRecommendationsRequest, AiSlipParseTextRequest
+from app.schemas import (
+    AiChatRequest,
+    AiRecommendationsRequest,
+    AiSlipParseTextRequest,
+    PersonalAiKeysUpdateRequest,
+)
 from app.services.ai_assistant import (
+    _get_ordered_ai_providers,
     chat_with_assistant,
     generate_bet_recommendations,
     get_ai_quota_status,
     get_or_generate_match_news_summary,
     parse_bet_slip_image,
     parse_bet_slip_text,
+    verify_ai_keys_live,
 )
+from app.services.notifications import mask_secret
 
 router = APIRouter(prefix="/api/ai", tags=["Assistente AI"])
 
 
+def _serialize_personal_keys(user: User) -> dict:
+    chain = _get_ordered_ai_providers(user=user)
+    first = chain[0] if chain else None
+    has_personal = any(c["scope"] == "personale" for c in chain)
+    return {
+        "has_personal_keys": has_personal,
+        "effective_provider": (f"{first['provider']} / {first['model']} ({first['scope']})" if first else "locale"),
+        "effective_scope": first["scope"] if first else "locale",
+        "gemini_configured": bool((user.gemini_api_key or "").strip()),
+        "gemini_api_key_masked": mask_secret(user.gemini_api_key or ""),
+        "gemini_model": user.gemini_model or "gemini-2.5-flash",
+        "deepseek_configured": bool((user.deepseek_api_key or "").strip()),
+        "deepseek_api_key_masked": mask_secret(user.deepseek_api_key or ""),
+        "deepseek_model": user.deepseek_model or "deepseek-chat",
+        "openai_configured": bool((user.openai_api_key or "").strip()),
+        "openai_api_key_masked": mask_secret(user.openai_api_key or ""),
+        "openai_model": user.openai_model or "gpt-4o-mini",
+        "ai_provider_preference": (user.ai_provider_preference or "auto").strip().lower(),
+    }
+
+
 @router.get("/status")
-def ai_status(db: Session = Depends(get_db), _: User = Depends(get_current_user)):
-    return get_ai_quota_status(db)
+def ai_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return get_ai_quota_status(db, user=user)
+
+
+@router.get("/my-keys")
+def get_my_ai_keys(user: User = Depends(get_current_user)):
+    return _serialize_personal_keys(user)
+
+
+@router.patch("/my-keys")
+def update_my_ai_keys(
+    payload: PersonalAiKeysUpdateRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if payload.gemini_api_key is not None:
+        user.gemini_api_key = payload.gemini_api_key.strip()
+    if payload.gemini_model is not None and payload.gemini_model.strip():
+        user.gemini_model = payload.gemini_model.strip()
+    if payload.deepseek_api_key is not None:
+        user.deepseek_api_key = payload.deepseek_api_key.strip()
+    if payload.deepseek_model is not None and payload.deepseek_model.strip():
+        user.deepseek_model = payload.deepseek_model.strip()
+    if payload.openai_api_key is not None:
+        user.openai_api_key = payload.openai_api_key.strip()
+    if payload.openai_model is not None and payload.openai_model.strip():
+        user.openai_model = payload.openai_model.strip()
+    if payload.ai_provider_preference is not None:
+        pref = payload.ai_provider_preference.strip().lower()
+        if pref in ("auto", "gemini", "deepseek", "openai"):
+            user.ai_provider_preference = pref
+    db.commit()
+    db.refresh(user)
+    return {"ok": True, **_serialize_personal_keys(user)}
+
+
+@router.post("/my-keys/test")
+async def test_my_ai_keys(user: User = Depends(get_current_user)):
+    results = await verify_ai_keys_live(
+        user.gemini_api_key or "",
+        user.gemini_model or "gemini-2.5-flash",
+        user.deepseek_api_key or "",
+        user.deepseek_model or "deepseek-chat",
+        user.openai_api_key or "",
+    )
+    return {"checked_at": datetime.now(timezone.utc).isoformat(), "results": results}
+
+
+@router.get("/my-keys/backup")
+def export_my_ai_keys_backup(user: User = Depends(get_current_user)):
+    return {
+        "app": "Calcio Lab",
+        "scope": "personal",
+        "username": user.username,
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "keys": {
+            "gemini_api_key": user.gemini_api_key or "",
+            "gemini_model": user.gemini_model or "gemini-2.5-flash",
+            "deepseek_api_key": user.deepseek_api_key or "",
+            "deepseek_model": user.deepseek_model or "deepseek-chat",
+            "openai_api_key": user.openai_api_key or "",
+            "openai_model": user.openai_model or "gpt-4o-mini",
+            "ai_provider_preference": (user.ai_provider_preference or "auto").strip().lower(),
+        },
+    }
 
 
 @router.get("/news/{match_id}")
@@ -34,7 +128,7 @@ async def match_news_summary(
         raise HTTPException(status_code=404, detail="Partita non trovata.")
     try:
         res = await get_or_generate_match_news_summary(db, match, user, force_refresh=force)
-        res["quota"] = get_ai_quota_status(db)
+        res["quota"] = get_ai_quota_status(db, user=user)
         return res
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))

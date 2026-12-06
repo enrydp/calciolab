@@ -266,10 +266,27 @@ export interface AiQuotaStatus {
   ai_enabled: boolean;
   provider: string;
   model: string;
+  scope?: 'personale' | 'gruppo' | 'locale';
   daily_limit: number;
   used_today: number;
   remaining_today: number;
   summary_cache_hours: number;
+}
+
+export interface PersonalAiKeys {
+  has_personal_keys: boolean;
+  effective_provider: string;
+  effective_scope: 'personale' | 'gruppo' | 'locale';
+  gemini_configured: boolean;
+  gemini_api_key_masked: string;
+  gemini_model: string;
+  deepseek_configured: boolean;
+  deepseek_api_key_masked: string;
+  deepseek_model: string;
+  openai_configured: boolean;
+  openai_api_key_masked: string;
+  openai_model: string;
+  ai_provider_preference: 'auto' | 'gemini' | 'deepseek' | 'openai';
 }
 
 export interface AiNewsSummary {
