@@ -176,6 +176,16 @@ async def _call_single_provider(
     raise RuntimeError(f"Provider AI non supportato: {provider}")
 
 
+def _provider_model_name(provider: str) -> str:
+    if provider == "gemini":
+        return settings.GEMINI_MODEL
+    if provider == "deepseek":
+        return settings.DEEPSEEK_MODEL or "deepseek-chat"
+    if provider == "openai":
+        return settings.OPENAI_MODEL
+    return "locale"
+
+
 async def _call_llm_with_fallback(
     system_prompt: str,
     user_prompt: str,
@@ -185,7 +195,7 @@ async def _call_llm_with_fallback(
     """
     Chiama il provider AI preferito e, se fallisce (es. 429 quota esaurita su Gemini),
     passa automaticamente al successivo provider configurato (es. DeepSeek -> OpenAI).
-    Ritorna (testo_risposta, provider_label).
+    Ritorna (testo_risposta, provider_e_modello).
     """
     providers = _get_ordered_ai_providers(require_vision=bool(image_bytes))
     if not providers:
@@ -201,7 +211,8 @@ async def _call_llm_with_fallback(
                 image_bytes=image_bytes,
                 image_mime=image_mime,
             )
-            label = prov if idx == 0 else f"{prov} (fallback automatico)"
+            mname = _provider_model_name(prov)
+            label = f"{prov} / {mname}" if idx == 0 else f"{prov} / {mname} (fallback automatico)"
             return text, label
         except Exception as exc:
             last_exc = exc

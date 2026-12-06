@@ -107,6 +107,7 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
   const [leagueFilter, setLeagueFilter] = useState<string>('ALL');
   const [availableLeagues, setAvailableLeagues] = useState<string[]>([]);
   const [allMatches, setAllMatches] = useState<MatchAnalysis[]>([]);
+  const [matchesLoading, setMatchesLoading] = useState<boolean>(true);
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
   const [chatSelectedMatchId, setChatSelectedMatchId] = useState<string>('');
@@ -126,8 +127,8 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
   const [chatLoading, setChatLoading] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    apiFetch<AiQuotaStatus>('/api/ai/status').then(setQuota).catch(console.error);
+  const loadMatchesForPicker = () => {
+    setMatchesLoading(true);
     apiFetch<{ matches: MatchAnalysis[] }>('/api/matches')
       .then((res) => {
         const list = res.matches || [];
@@ -135,7 +136,13 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
         const leagues = Array.from(new Set(list.map((m) => m.league_name).filter(Boolean))).sort();
         if (leagues.length) setAvailableLeagues(leagues);
       })
-      .catch(console.error);
+      .catch(console.error)
+      .finally(() => setMatchesLoading(false));
+  };
+
+  useEffect(() => {
+    apiFetch<AiQuotaStatus>('/api/ai/status').then(setQuota).catch(console.error);
+    loadMatchesForPicker();
   }, []);
 
   const toggleMatchSelection = (id: number) => {
@@ -287,7 +294,7 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
-              Motore: {quota.provider}
+              Modello attivo: {quota.ai_enabled ? `${quota.provider} / ${quota.model}` : quota.provider}
             </span>
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 font-mono-num">
               <Gauge className="w-3.5 h-3.5 text-sky-400" />
@@ -462,92 +469,105 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
               </div>
             </div>
 
-            {/* 6. Selezione manuale squadre / partite */}
-            {allMatches.length > 0 && (
-              <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    6. Scegli squadre / partite specifiche (opzionale, max 10)
-                  </label>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    {selectedMatchIds.length > 0 ? (
-                      <>
-                        <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
-                          {selectedMatchIds.length}/10 selezionate
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedMatchIds([])}
-                          className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300 transition"
-                        >
-                          <X className="w-3 h-3" />
-                          Torna a scelta automatica AI
-                        </button>
-                      </>
-                    ) : (
-                      <span className="text-slate-500">
-                        Nessuna selezionata: l&apos;AI sceglie automaticamente le migliori {maxPicks}
+            {/* 6. Selezione manuale squadre / partite (sempre visibile) */}
+            <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  6. Scegli squadre / partite da giocare (opzionale, max 10)
+                </label>
+                <div className="flex items-center gap-2 text-[11px]">
+                  {selectedMatchIds.length > 0 ? (
+                    <>
+                      <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
+                        {selectedMatchIds.length}/10 selezionate
                       </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    value={teamSearch}
-                    onChange={(e) => setTeamSearch(e.target.value)}
-                    placeholder="Cerca una squadra o partita (es. Inter, Milan, Liverpool, Real Madrid)..."
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-
-                <div className="max-h-44 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pr-1">
-                  {filteredPickerMatches.length === 0 ? (
-                    <div className="col-span-full text-center py-4 text-xs text-slate-500">
-                      Nessuna partita trovata per &quot;{teamSearch}&quot;.
-                    </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMatchIds([])}
+                        className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300 transition"
+                      >
+                        <X className="w-3 h-3" />
+                        Torna a scelta automatica AI
+                      </button>
+                    </>
                   ) : (
-                    filteredPickerMatches.map((m) => {
-                      const isSel = selectedMatchIds.includes(m.id);
-                      const disabledPick = !isSel && selectedMatchIds.length >= 10;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          disabled={disabledPick}
-                          onClick={() => toggleMatchSelection(m.id)}
-                          className={`text-left px-3 py-2 rounded-xl border text-xs transition flex items-center justify-between gap-2 ${
-                            isSel
-                              ? 'bg-emerald-500/20 border-emerald-400/60 text-white shadow-sm'
-                              : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 disabled:opacity-40'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="font-semibold truncate">
-                              {m.home_team} - {m.away_team}
-                            </div>
-                            <div className="text-[10px] text-slate-400 truncate">
-                              {m.league_name} • {formatKickoff(m.commence_time)}
-                            </div>
-                          </div>
-                          <span
-                            className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
-                              isSel
-                                ? 'bg-emerald-500 border-emerald-400 text-white'
-                                : 'border-slate-700'
-                            }`}
-                          >
-                            {isSel && <Check className="w-3 h-3" />}
-                          </span>
-                        </button>
-                      );
-                    })
+                    <span className="text-slate-500">
+                      Nessuna selezionata: l&apos;AI sceglie automaticamente le migliori {maxPicks}
+                    </span>
                   )}
                 </div>
               </div>
-            )}
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={teamSearch}
+                  onChange={(e) => setTeamSearch(e.target.value)}
+                  placeholder="Cerca una squadra o partita (es. Inter, Milan, Liverpool, Real Madrid)..."
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pr-1">
+                {matchesLoading ? (
+                  <div className="col-span-full text-center py-4 text-xs text-slate-400">
+                    Caricamento partite disponibili...
+                  </div>
+                ) : allMatches.length === 0 ? (
+                  <div className="col-span-full text-center py-4 text-xs text-slate-400 flex items-center justify-center gap-2">
+                    <span>Nessuna partita in cache al momento.</span>
+                    <button
+                      type="button"
+                      onClick={loadMatchesForPicker}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 font-semibold"
+                    >
+                      Ricarica partite
+                    </button>
+                  </div>
+                ) : filteredPickerMatches.length === 0 ? (
+                  <div className="col-span-full text-center py-4 text-xs text-slate-500">
+                    Nessuna partita trovata per &quot;{teamSearch}&quot;.
+                  </div>
+                ) : (
+                  filteredPickerMatches.map((m) => {
+                    const isSel = selectedMatchIds.includes(m.id);
+                    const disabledPick = !isSel && selectedMatchIds.length >= 10;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={disabledPick}
+                        onClick={() => toggleMatchSelection(m.id)}
+                        className={`text-left px-3 py-2 rounded-xl border text-xs transition flex items-center justify-between gap-2 ${
+                          isSel
+                            ? 'bg-emerald-500/20 border-emerald-400/60 text-white shadow-sm'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 disabled:opacity-40'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate">
+                            {m.home_team} - {m.away_team}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {m.league_name} • {formatKickoff(m.commence_time)}
+                          </div>
+                        </div>
+                        <span
+                          className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+                            isSel
+                              ? 'bg-emerald-500 border-emerald-400 text-white'
+                              : 'border-slate-700'
+                          }`}
+                        >
+                          {isSel && <Check className="w-3 h-3" />}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
               <p className="text-[11px] text-slate-400">
@@ -603,7 +623,16 @@ export const AiAssistantView: React.FC<Props> = ({ onQuickRegister }) => {
                     <Sparkles className="w-4 h-4" />
                     Strategia consigliata • {recResult.risk_profile} ({recResult.bet_mode})
                   </div>
-                  <span className="text-[11px] text-slate-500">Fonte: {recResult.provider}</span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono-num font-semibold ${
+                      recResult.provider.includes('locale')
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                        : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                    }`}
+                  >
+                    <Bot className="w-3.5 h-3.5" />
+                    Modello usato: {recResult.provider}
+                  </span>
                 </div>
                 <p className="text-xs text-slate-200 leading-relaxed">{recResult.strategy_summary}</p>
                 <p className="text-[11px] text-amber-300/90">{recResult.risk_warning}</p>
