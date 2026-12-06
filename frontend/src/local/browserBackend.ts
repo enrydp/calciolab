@@ -140,6 +140,9 @@ interface StoredSettings {
   gemini_model: string;
   openai_api_key: string;
   openai_model: string;
+  deepseek_api_key: string;
+  deepseek_model: string;
+  ai_provider_preference: string;
   the_odds_api_key: string;
   football_data_api_key: string;
   api_football_key: string;
@@ -484,6 +487,9 @@ function loadDb(): BrowserDb {
       gemini_model: 'gemini-2.5-flash',
       openai_api_key: '',
       openai_model: 'gpt-4o-mini',
+      deepseek_api_key: '',
+      deepseek_model: 'deepseek-chat',
+      ai_provider_preference: 'auto',
       the_odds_api_key: '',
       football_data_api_key: '',
       api_football_key: '',
@@ -507,8 +513,13 @@ function saveDb(db: BrowserDb): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
 }
 
-function activeAiProvider(s: StoredSettings): 'gemini' | 'openai' | null {
+function activeAiProvider(s: StoredSettings): 'gemini' | 'deepseek' | 'openai' | null {
+  const pref = (s.ai_provider_preference || 'auto').toLowerCase();
+  if (pref === 'gemini' && s.gemini_api_key.trim()) return 'gemini';
+  if (pref === 'deepseek' && (s.deepseek_api_key || '').trim()) return 'deepseek';
+  if (pref === 'openai' && s.openai_api_key.trim()) return 'openai';
   if (s.gemini_api_key.trim()) return 'gemini';
+  if ((s.deepseek_api_key || '').trim()) return 'deepseek';
   if (s.openai_api_key.trim()) return 'openai';
   return null;
 }
@@ -524,6 +535,8 @@ function getAiQuota(db: BrowserDb): AiQuotaStatus {
     model:
       prov === 'gemini'
         ? db.settings.gemini_model || 'gemini-2.5-flash'
+        : prov === 'deepseek'
+        ? db.settings.deepseek_model || 'deepseek-chat'
         : prov === 'openai'
         ? db.settings.openai_model || 'gpt-4o-mini'
         : 'parser-locale',
@@ -565,6 +578,10 @@ function serializeSettings(db: BrowserDb): GroupSettings {
     openai_configured: Boolean(s.openai_api_key.trim()),
     openai_api_key_masked: maskSecret(s.openai_api_key),
     openai_model: s.openai_model || 'gpt-4o-mini',
+    deepseek_configured: Boolean((s.deepseek_api_key || '').trim()),
+    deepseek_api_key_masked: maskSecret(s.deepseek_api_key || ''),
+    deepseek_model: s.deepseek_model || 'deepseek-chat',
+    ai_provider_preference: ((s.ai_provider_preference || 'auto') as GroupSettings['ai_provider_preference']),
     the_odds_api_configured: Boolean(s.the_odds_api_key.trim()),
     the_odds_api_key_masked: maskSecret(s.the_odds_api_key),
     football_data_configured: Boolean(s.football_data_api_key.trim()),
@@ -890,6 +907,32 @@ async function callLlmFromBrowser(
     }
     const data = await resp.json();
     return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  }
+
+  if (provider === 'deepseek') {
+    const model = db.settings.deepseek_model || 'deepseek-chat';
+    const resp = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${(db.settings.deepseek_api_key || '').trim()}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.25,
+        max_tokens: 1500,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(`DeepSeek HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    }
+    const data = await resp.json();
+    return String(data?.choices?.[0]?.message?.content || '').trim();
   }
 
   if (provider === 'openai') {
@@ -1772,6 +1815,9 @@ export async function handleLocalApi<T = any>(
         gemini_model: s.gemini_model || 'gemini-2.5-flash',
         openai_api_key: s.openai_api_key || '',
         openai_model: s.openai_model || 'gpt-4o-mini',
+        deepseek_api_key: s.deepseek_api_key || '',
+        deepseek_model: s.deepseek_model || 'deepseek-chat',
+        ai_provider_preference: s.ai_provider_preference || 'auto',
         the_odds_api_key: s.the_odds_api_key || '',
         football_data_api_key: s.football_data_api_key || '',
         api_football_key: s.api_football_key || '',
@@ -1819,6 +1865,24 @@ export async function handleLocalApi<T = any>(
           : { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
       } catch (e: any) {
         results.openai = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    // 2b. DeepSeek
+    const dsKey = (s.deepseek_api_key || '').trim();
+    const dsModel = (s.deepseek_model || 'deepseek-chat').trim();
+    if (!dsKey) {
+      results.deepseek = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else {
+      try {
+        const r = await fetch('https://api.deepseek.com/models', {
+          headers: { Authorization: `Bearer ${dsKey}` },
+        });
+        results.deepseek = r.ok
+          ? { status: 'ok', ok: true, message: `Valida (${dsModel})` }
+          : { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+      } catch (e: any) {
+        results.deepseek = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
       }
     }
 
@@ -1921,6 +1985,13 @@ export async function handleLocalApi<T = any>(
     if (body.openai_api_key !== undefined) s.openai_api_key = String(body.openai_api_key).trim();
     if (body.openai_model !== undefined && String(body.openai_model).trim()) {
       s.openai_model = String(body.openai_model).trim();
+    }
+    if (body.deepseek_api_key !== undefined) s.deepseek_api_key = String(body.deepseek_api_key).trim();
+    if (body.deepseek_model !== undefined && String(body.deepseek_model).trim()) {
+      s.deepseek_model = String(body.deepseek_model).trim();
+    }
+    if (body.ai_provider_preference !== undefined) {
+      s.ai_provider_preference = String(body.ai_provider_preference).trim().toLowerCase() || 'auto';
     }
     if (body.the_odds_api_key !== undefined) s.the_odds_api_key = String(body.the_odds_api_key).trim();
     if (body.football_data_api_key !== undefined) s.football_data_api_key = String(body.football_data_api_key).trim();

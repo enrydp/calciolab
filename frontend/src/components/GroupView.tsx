@@ -69,6 +69,9 @@ export const GroupView: React.FC<Props> = ({
   const [geminiModel, setGeminiModel] = useState('gemini-2.5-flash');
   const [openaiKey, setOpenaiKey] = useState('');
   const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini');
+  const [deepseekKey, setDeepseekKey] = useState('');
+  const [deepseekModel, setDeepseekModel] = useState('deepseek-chat');
+  const [aiProviderPref, setAiProviderPref] = useState<'auto' | 'gemini' | 'deepseek' | 'openai'>('auto');
   const [aiDailyLimit, setAiDailyLimit] = useState(50);
   const [oddsKey, setOddsKey] = useState('');
   const [fdKey, setFdKey] = useState('');
@@ -107,6 +110,8 @@ export const GroupView: React.FC<Props> = ({
     setMinEdge(setRes.value_bet_min_edge_pct);
     setGeminiModel(setRes.gemini_model || 'gemini-2.5-flash');
     setOpenaiModel(setRes.openai_model || 'gpt-4o-mini');
+    setDeepseekModel(setRes.deepseek_model || 'deepseek-chat');
+    setAiProviderPref(setRes.ai_provider_preference || 'auto');
     setAiDailyLimit(setRes.ai_daily_limit || 50);
   };
 
@@ -192,10 +197,13 @@ export const GroupView: React.FC<Props> = ({
     const body: Record<string, any> = {
       gemini_model: geminiModel.trim() || 'gemini-2.5-flash',
       openai_model: openaiModel.trim() || 'gpt-4o-mini',
+      deepseek_model: deepseekModel.trim() || 'deepseek-chat',
+      ai_provider_preference: aiProviderPref,
       ai_daily_limit: Math.max(1, Number(aiDailyLimit) || 50),
     };
     if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
     if (openaiKey.trim()) body.openai_api_key = openaiKey.trim();
+    if (deepseekKey.trim()) body.deepseek_api_key = deepseekKey.trim();
     if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
     if (fdKey.trim()) body.football_data_api_key = fdKey.trim();
     if (apifKey.trim()) body.api_football_key = apifKey.trim();
@@ -206,6 +214,7 @@ export const GroupView: React.FC<Props> = ({
     });
     setGeminiKey('');
     setOpenaiKey('');
+    setDeepseekKey('');
     setOddsKey('');
     setFdKey('');
     setApifKey('');
@@ -251,7 +260,7 @@ export const GroupView: React.FC<Props> = ({
 
   const handleTestApiKeysClick = async () => {
     setApiKeysMsg(null);
-    if (geminiKey.trim() || openaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+    if (geminiKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
       setSavingApiKeys(true);
       try {
         await savePendingApiKeys();
@@ -289,7 +298,7 @@ export const GroupView: React.FC<Props> = ({
     setSavingApiKeys(true);
     try {
       // Se ci sono chiavi appena digitate nel form, le salva prima di esportare
-      if (geminiKey.trim() || openaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+      if (geminiKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
         await savePendingApiKeys();
         await loadInvitesAndSettings();
       }
@@ -326,6 +335,9 @@ export const GroupView: React.FC<Props> = ({
         'gemini_model',
         'openai_api_key',
         'openai_model',
+        'deepseek_api_key',
+        'deepseek_model',
+        'ai_provider_preference',
         'the_odds_api_key',
         'football_data_api_key',
         'api_football_key',
@@ -360,6 +372,7 @@ export const GroupView: React.FC<Props> = ({
     field:
       | 'gemini_api_key'
       | 'openai_api_key'
+      | 'deepseek_api_key'
       | 'the_odds_api_key'
       | 'football_data_api_key'
       | 'api_football_key',
@@ -831,10 +844,10 @@ export const GroupView: React.FC<Props> = ({
               <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
                 <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
-                  Assistente AI (Gemini o OpenAI)
+                  Assistente AI (Gemini, DeepSeek o OpenAI)
                 </div>
 
-                <div className="grid lg:grid-cols-2 gap-3">
+                <div className="grid lg:grid-cols-3 gap-3">
                   {/* Gemini */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div className="flex items-center justify-between gap-2">
@@ -930,22 +943,83 @@ export const GroupView: React.FC<Props> = ({
                     </div>
                     {renderKeyCheckBadge('openai')}
                   </div>
+
+                  {/* DeepSeek */}
+                  <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-semibold text-slate-200">DeepSeek API Key</label>
+                      {settings?.deepseek_configured && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono-num text-emerald-400">
+                            {settings.deepseek_api_key_masked}
+                          </span>
+                          {currentUser.is_admin && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearApiKey('deepseek_api_key', 'DeepSeek API Key')}
+                              title="Rimuovi chiave"
+                              className="p-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={deepseekKey}
+                      onChange={(e) => setDeepseekKey(e.target.value)}
+                      disabled={!currentUser.is_admin}
+                      placeholder={
+                        settings?.deepseek_configured
+                          ? 'Incolla una nuova chiave per sostituirla...'
+                          : 'sk-...'
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-emerald-500"
+                    />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400 shrink-0">Modello:</span>
+                      <input
+                        type="text"
+                        value={deepseekModel}
+                        onChange={(e) => setDeepseekModel(e.target.value)}
+                        disabled={!currentUser.is_admin}
+                        placeholder="deepseek-chat"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
+                      />
+                    </div>
+                    {renderKeyCheckBadge('deepseek')}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <label className="text-slate-400">Limite giornaliero chiamate AI:</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={5000}
-                    value={aiDailyLimit}
-                    onChange={(e) => setAiDailyLimit(Number(e.target.value))}
-                    disabled={!currentUser.is_admin}
-                    className="w-24 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono-num"
-                  />
-                  <span className="text-[11px] text-slate-500">
-                    (Se inserisci sia Gemini sia OpenAI, Gemini ha priorità.)
-                  </span>
+                <div className="flex flex-wrap items-center gap-4 pt-1">
+                  <div className="flex items-center gap-2">
+                    <label className="text-slate-400">Provider AI preferito:</label>
+                    <select
+                      value={aiProviderPref}
+                      onChange={(e) => setAiProviderPref(e.target.value as any)}
+                      disabled={!currentUser.is_admin}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                    >
+                      <option value="auto">Automatico (Gemini → DeepSeek → OpenAI)</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="openai">OpenAI</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-slate-400">Limite giornaliero chiamate AI:</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5000}
+                      value={aiDailyLimit}
+                      onChange={(e) => setAiDailyLimit(Number(e.target.value))}
+                      disabled={!currentUser.is_admin}
+                      className="w-24 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono-num"
+                    />
+                  </div>
                 </div>
               </div>
 

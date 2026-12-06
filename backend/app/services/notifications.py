@@ -34,6 +34,9 @@ def get_or_create_group_settings(db: Session) -> GroupSettings:
             gemini_model=settings.GEMINI_MODEL,
             openai_api_key=settings.OPENAI_API_KEY,
             openai_model=settings.OPENAI_MODEL,
+            deepseek_api_key=settings.DEEPSEEK_API_KEY,
+            deepseek_model=settings.DEEPSEEK_MODEL,
+            ai_provider_preference=settings.AI_PROVIDER_PREFERENCE or "auto",
             the_odds_api_key=settings.THE_ODDS_API_KEY,
             football_data_api_key=settings.FOOTBALL_DATA_API_KEY,
             api_football_key=settings.API_FOOTBALL_KEY,
@@ -52,6 +55,9 @@ def apply_group_settings_to_runtime(db: Session) -> GroupSettings:
     settings.GEMINI_MODEL = (gs.gemini_model or "gemini-2.5-flash").strip()
     settings.OPENAI_API_KEY = (gs.openai_api_key or "").strip()
     settings.OPENAI_MODEL = (gs.openai_model or "gpt-4o-mini").strip()
+    settings.DEEPSEEK_API_KEY = (gs.deepseek_api_key or "").strip()
+    settings.DEEPSEEK_MODEL = (gs.deepseek_model or "deepseek-chat").strip()
+    settings.AI_PROVIDER_PREFERENCE = (gs.ai_provider_preference or "auto").strip().lower()
     settings.THE_ODDS_API_KEY = (gs.the_odds_api_key or "").strip()
     settings.FOOTBALL_DATA_API_KEY = (gs.football_data_api_key or "").strip()
     settings.API_FOOTBALL_KEY = (gs.api_football_key or "").strip()

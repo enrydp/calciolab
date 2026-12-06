@@ -224,6 +224,10 @@ def _serialize_group_settings(gs: GroupSettings) -> dict:
         "openai_configured": bool((gs.openai_api_key or "").strip()),
         "openai_api_key_masked": mask_secret(gs.openai_api_key),
         "openai_model": gs.openai_model or "gpt-4o-mini",
+        "deepseek_configured": bool((gs.deepseek_api_key or "").strip()),
+        "deepseek_api_key_masked": mask_secret(gs.deepseek_api_key),
+        "deepseek_model": gs.deepseek_model or "deepseek-chat",
+        "ai_provider_preference": (gs.ai_provider_preference or "auto").strip().lower(),
         "the_odds_api_configured": bool((gs.the_odds_api_key or "").strip()),
         "the_odds_api_key_masked": mask_secret(gs.the_odds_api_key),
         "football_data_configured": bool((gs.football_data_api_key or "").strip()),
@@ -258,6 +262,9 @@ def export_keybackup_endpoint(
             "gemini_model": gs.gemini_model or "gemini-2.5-flash",
             "openai_api_key": gs.openai_api_key or "",
             "openai_model": gs.openai_model or "gpt-4o-mini",
+            "deepseek_api_key": gs.deepseek_api_key or "",
+            "deepseek_model": gs.deepseek_model or "deepseek-chat",
+            "ai_provider_preference": (gs.ai_provider_preference or "auto").strip().lower(),
             "the_odds_api_key": gs.the_odds_api_key or "",
             "football_data_api_key": gs.football_data_api_key or "",
             "api_football_key": gs.api_football_key or "",
@@ -319,6 +326,44 @@ async def test_api_keys_endpoint(
                     }
             except Exception as exc:
                 results["openai"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 2b. DeepSeek (/models: 0 token + saldo opzionale)
+        ds_key = (gs.deepseek_api_key or "").strip()
+        ds_model = (gs.deepseek_model or "deepseek-chat").strip()
+        if not ds_key:
+            results["deepseek"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        else:
+            try:
+                resp = await client.get(
+                    "https://api.deepseek.com/models",
+                    headers={"Authorization": f"Bearer {ds_key}"},
+                )
+                if resp.status_code == 200:
+                    bal_note = ""
+                    try:
+                        b_resp = await client.get(
+                            "https://api.deepseek.com/user/balance",
+                            headers={"Authorization": f"Bearer {ds_key}"},
+                        )
+                        if b_resp.status_code == 200:
+                            b_data = b_resp.json()
+                            infos = b_data.get("balance_infos") or []
+                            if infos:
+                                bal = infos[0].get("total_balance")
+                                cur = infos[0].get("currency", "USD")
+                                if bal is not None:
+                                    bal_note = f", saldo {bal} {cur}"
+                    except Exception:
+                        pass
+                    results["deepseek"] = {"status": "ok", "ok": True, "message": f"Valida ({ds_model}{bal_note})"}
+                else:
+                    results["deepseek"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["deepseek"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
 
         # 3. The Odds API (/v4/sports: 0 crediti consumati)
         odds_key = (gs.the_odds_api_key or "").strip()
@@ -428,6 +473,14 @@ def update_settings_endpoint(
         gs.openai_api_key = payload.openai_api_key.strip()
     if payload.openai_model is not None and payload.openai_model.strip():
         gs.openai_model = payload.openai_model.strip()
+    if payload.deepseek_api_key is not None:
+        gs.deepseek_api_key = payload.deepseek_api_key.strip()
+    if payload.deepseek_model is not None and payload.deepseek_model.strip():
+        gs.deepseek_model = payload.deepseek_model.strip()
+    if payload.ai_provider_preference is not None:
+        pref = payload.ai_provider_preference.strip().lower()
+        if pref in ("auto", "gemini", "deepseek", "openai"):
+            gs.ai_provider_preference = pref
     if payload.the_odds_api_key is not None:
         gs.the_odds_api_key = payload.the_odds_api_key.strip()
     if payload.football_data_api_key is not None:

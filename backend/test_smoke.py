@@ -86,32 +86,40 @@ def run_tests():
                 json={
                     "gemini_api_key": "AIzaTestKey1234567890",
                     "gemini_model": "gemini-2.5-flash",
+                    "deepseek_api_key": "sk-deepseek-test-12345",
+                    "deepseek_model": "deepseek-chat",
+                    "ai_provider_preference": "deepseek",
                     "ai_daily_limit": 75,
                 },
             )
             assert r_set_upd.status_code == 200, r_set_upd.text
             st_set = r_set_upd.json()
             assert st_set["gemini_configured"] is True
-            assert st_set["active_ai_provider"] == "gemini"
+            assert st_set["deepseek_configured"] is True
+            assert st_set["active_ai_provider"] == "deepseek"
             assert "AIzaTestKey1234567890" not in str(st_set)  # mai restituita in chiaro
+            assert "sk-deepseek-test-12345" not in str(st_set)
 
             r_ai_st = client.get("/api/ai/status", headers=headers)
             assert r_ai_st.status_code == 200
-            assert r_ai_st.json()["provider"] == "gemini"
+            assert r_ai_st.json()["provider"] == "deepseek"
+            assert r_ai_st.json()["model"] == "deepseek-chat"
             assert r_ai_st.json()["daily_limit"] == 75
 
             r_kb = client.get("/api/group/settings/keybackup", headers=headers)
             assert r_kb.status_code == 200, r_kb.text
             assert r_kb.json()["keys"]["gemini_api_key"] == "AIzaTestKey1234567890"
+            assert r_kb.json()["keys"]["deepseek_api_key"] == "sk-deepseek-test-12345"
 
-            # Rimuovi la chiave fittizia per testare i flussi AI locali senza chiamate esterne
+            # Rimuovi le chiavi fittizie per testare i flussi AI locali senza chiamate esterne
             r_set_clr = client.patch(
                 "/api/group/settings",
                 headers=headers,
-                json={"gemini_api_key": "", "openai_api_key": ""},
+                json={"gemini_api_key": "", "deepseek_api_key": "", "openai_api_key": "", "ai_provider_preference": "auto"},
             )
             assert r_set_clr.status_code == 200
             assert r_set_clr.json()["gemini_configured"] is False
+            assert r_set_clr.json()["deepseek_configured"] is False
             assert r_set_clr.json()["active_ai_provider"] is None
 
             r_tk = client.post("/api/group/settings/test-keys", headers=headers)

@@ -398,6 +398,10 @@ export interface GroupSettings {
   openai_configured: boolean;
   openai_api_key_masked: string;
   openai_model: string;
+  deepseek_configured: boolean;
+  deepseek_api_key_masked: string;
+  deepseek_model: string;
+  ai_provider_preference: 'auto' | 'gemini' | 'deepseek' | 'openai';
   the_odds_api_configured: boolean;
   the_odds_api_key_masked: string;
   football_data_configured: boolean;

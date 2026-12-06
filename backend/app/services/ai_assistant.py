@@ -47,14 +47,18 @@ def get_ai_quota_status(db: Session) -> dict[str, Any]:
         .count()
     )
     limit = settings.AI_DAILY_LIMIT
+    model_name = "parser-locale"
+    if settings.ai_provider == "gemini":
+        model_name = settings.GEMINI_MODEL
+    elif settings.ai_provider == "deepseek":
+        model_name = settings.DEEPSEEK_MODEL
+    elif settings.ai_provider == "openai":
+        model_name = settings.OPENAI_MODEL
+
     return {
         "ai_enabled": settings.ai_provider is not None,
         "provider": settings.ai_provider or "locale (configura API Key in Impostazioni)",
-        "model": (
-            settings.GEMINI_MODEL
-            if settings.ai_provider == "gemini"
-            else (settings.OPENAI_MODEL if settings.ai_provider == "openai" else "parser-locale")
-        ),
+        "model": model_name,
         "daily_limit": limit,
         "used_today": used_today,
         "remaining_today": max(0, limit - used_today),
@@ -77,11 +81,14 @@ async def _call_llm(
     user_prompt: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
+    provider_override: str | None = None,
 ) -> str:
-    provider = settings.ai_provider
+    provider = provider_override or settings.ai_provider
     if provider == "gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent"
-        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        is_gemma = "gemma" in settings.GEMINI_MODEL.lower()
+        text_prompt = f"{system_prompt}\n\n{user_prompt}" if is_gemma else user_prompt
+        parts: list[dict[str, Any]] = [{"text": text_prompt}]
         if image_bytes:
             parts.append({
                 "inline_data": {
@@ -89,16 +96,35 @@ async def _call_llm(
                     "data": base64.b64encode(image_bytes).decode("ascii"),
                 }
             })
-        payload = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
+        payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1500},
         }
+        if not is_gemma:
+            payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
         async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(url, params={"key": settings.GEMINI_API_KEY}, json=payload)
             resp.raise_for_status()
             data = resp.json()
             return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    if provider == "deepseek":
+        url = "https://api.deepseek.com/chat/completions"
+        headers = {"Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}"}
+        payload = {
+            "model": settings.DEEPSEEK_MODEL or "deepseek-chat",
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"].strip()
 
     if provider == "openai":
         url = "https://api.openai.com/v1/chat/completions"
@@ -126,7 +152,7 @@ async def _call_llm(
             data = resp.json()
             return data["choices"][0]["message"]["content"].strip()
 
-    raise RuntimeError("Nessuna chiave AI (GEMINI_API_KEY o OPENAI_API_KEY) configurata in .env.")
+    raise RuntimeError("Nessuna chiave AI (Gemini, DeepSeek o OpenAI) configurata nelle Impostazioni.")
 
 
 async def fetch_match_news_rss(home_team: str, away_team: str) -> list[dict[str, str]]:
@@ -1043,16 +1069,21 @@ async def parse_bet_slip_image(
     image_bytes: bytes,
     content_type: str,
 ) -> dict[str, Any]:
-    if not settings.ai_provider:
+    vision_provider = (
+        "gemini"
+        if settings.GEMINI_API_KEY
+        else ("openai" if settings.OPENAI_API_KEY else None)
+    )
+    if not vision_provider:
         return {
             "parsed": None,
             "provider": "none",
             "requires_confirmation": True,
-            "message": "Per leggere automaticamente le foto delle schedine inserisci GEMINI_API_KEY o OPENAI_API_KEY nel file .env. In alternativa puoi usare l'inserimento rapido da testo o manuale.",
+            "message": "Per leggere foto di schedine serve una chiave Gemini o OpenAI nelle Impostazioni (DeepSeek supporta solo testo). In alternativa usa l'inserimento rapido da testo.",
             "quota": get_ai_quota_status(db),
         }
 
-    _check_and_log_ai_call(db, user.id, "PARSE_SLIP", settings.ai_provider)
+    _check_and_log_ai_call(db, user.id, "PARSE_SLIP", vision_provider)
     prompt = """Leggi questa foto o screenshot di una schedina calcistica ADM italiana ed estrai la giocata principale per precompilare il registro personale (l'utente verificherà e confermerà manualmente).
 Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
 {
@@ -1070,12 +1101,13 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         prompt,
         image_bytes=image_bytes,
         image_mime=content_type or "image/jpeg",
+        provider_override=vision_provider,
     )
     cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
     parsed = json.loads(cleaned)
     return {
         "parsed": parsed,
-        "provider": settings.ai_provider,
+        "provider": vision_provider,
         "requires_confirmation": True,
         "quota": get_ai_quota_status(db),
     }
