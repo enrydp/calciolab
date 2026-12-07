@@ -79,26 +79,76 @@ def run_tests():
             assert r_u2.status_code == 200, r_u2.text
             assert r_u2.json()["user"]["is_admin"] is False
 
-            # 4. Salvataggio API Key nelle impostazioni e attivazione immediata
+            # 4. Salvataggio API Key nelle impostazioni e attivazione immediata + blocco OpenRouter solo free
+            r_or_paid = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={"openrouter_api_key": "sk-or-v1-test-12345", "openrouter_model": "openai/gpt-4o"},
+            )
+            assert r_or_paid.status_code == 400, r_or_paid.text
+
             r_set_upd = client.patch(
                 "/api/group/settings",
                 headers=headers,
                 json={
                     "gemini_api_key": "AIzaTestKey1234567890",
                     "gemini_model": "gemini-2.5-flash",
+                    "openrouter_api_key": "sk-or-v1-test-12345",
+                    "openrouter_model": "openrouter/free",
                     "deepseek_api_key": "sk-deepseek-test-12345",
                     "deepseek_model": "deepseek-chat",
-                    "ai_provider_preference": "deepseek",
+                    "openai_api_key": "sk-openai-test-12345",
+                    "openai_model": "gpt-4o-mini",
+                    "ai_provider_preference": "auto",
                     "ai_daily_limit": 75,
                 },
             )
             assert r_set_upd.status_code == 200, r_set_upd.text
             st_set = r_set_upd.json()
             assert st_set["gemini_configured"] is True
+            assert st_set["openrouter_configured"] is True
+            assert st_set["openrouter_model"] == "openrouter/free"
             assert st_set["deepseek_configured"] is True
-            assert st_set["active_ai_provider"] == "deepseek"
+            assert st_set["openai_configured"] is True
+            # Priorità auto: Gemini -> OpenRouter -> DeepSeek -> OpenAI
+            assert st_set["active_ai_provider"] == "gemini"
             assert "AIzaTestKey1234567890" not in str(st_set)  # mai restituita in chiaro
+            assert "sk-or-v1-test-12345" not in str(st_set)
             assert "sk-deepseek-test-12345" not in str(st_set)
+
+            # Senza Gemini, la priorità auto passa a OpenRouter (prima di DeepSeek e OpenAI)
+            r_no_gem = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={"gemini_api_key": ""},
+            )
+            assert r_no_gem.status_code == 200, r_no_gem.text
+            assert r_no_gem.json()["active_ai_provider"] == "openrouter"
+
+            # Senza OpenRouter, passa a DeepSeek (prima di OpenAI)
+            r_no_or = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={"openrouter_api_key": ""},
+            )
+            assert r_no_or.status_code == 200, r_no_or.text
+            assert r_no_or.json()["active_ai_provider"] == "deepseek"
+
+            # Ripristina Gemini + OpenRouter + DeepSeek con preferenza deepseek per i test successivi
+            r_set_upd = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={
+                    "gemini_api_key": "AIzaTestKey1234567890",
+                    "openrouter_api_key": "sk-or-v1-test-12345",
+                    "openrouter_model": "meta-llama/llama-3.3-70b-instruct:free",
+                    "ai_provider_preference": "deepseek",
+                },
+            )
+            assert r_set_upd.status_code == 200, r_set_upd.text
+            st_set = r_set_upd.json()
+            assert st_set["openrouter_model"] == "meta-llama/llama-3.3-70b-instruct:free"
+            assert st_set["active_ai_provider"] == "deepseek"
 
             r_ai_st = client.get("/api/ai/status", headers=headers)
             assert r_ai_st.status_code == 200
@@ -110,6 +160,7 @@ def run_tests():
             r_kb = client.get("/api/group/settings/keybackup", headers=headers)
             assert r_kb.status_code == 200, r_kb.text
             assert r_kb.json()["keys"]["gemini_api_key"] == "AIzaTestKey1234567890"
+            assert r_kb.json()["keys"]["openrouter_api_key"] == "sk-or-v1-test-12345"
             assert r_kb.json()["keys"]["deepseek_api_key"] == "sk-deepseek-test-12345"
 
             # 4b. Chiavi AI personali isolate per utente non-admin (Amico1)
@@ -134,14 +185,24 @@ def run_tests():
             assert r_u2_st0.json()["scope"] == "gruppo"
             assert r_u2_st0.json()["provider"] == "deepseek (gruppo)"
 
-            # Amico1 inserisce una propria chiave personale Gemini + chiavi Dati Live (isolate dagli altri!)
+            # Amico1 non può salvare un modello OpenRouter a pagamento
+            r_u2_paid = client.patch(
+                "/api/ai/my-keys",
+                headers=headers_u2,
+                json={"openrouter_api_key": "sk-or-v1-amico1", "openrouter_model": "anthropic/claude-3.5-sonnet"},
+            )
+            assert r_u2_paid.status_code == 400, r_u2_paid.text
+
+            # Amico1 inserisce una propria chiave personale Gemini + OpenRouter free + chiavi Dati Live (isolate dagli altri!)
             r_u2_mk = client.patch(
                 "/api/ai/my-keys",
                 headers=headers_u2,
                 json={
                     "gemini_api_key": "AIzaAmico1PersonalKey999",
                     "gemini_model": "gemini-2.5-flash",
-                    "ai_provider_preference": "gemini",
+                    "openrouter_api_key": "sk-or-v1-amico1-free",
+                    "openrouter_model": "openrouter/free",
+                    "ai_provider_preference": "auto",
                     "the_odds_api_key": "odds_amico1_secret_123",
                     "football_data_api_key": "fd_amico1_secret_456",
                     "api_football_key": "apif_amico1_secret_789",
@@ -151,11 +212,14 @@ def run_tests():
             mk_data = r_u2_mk.json()
             assert mk_data["has_personal_keys"] is True
             assert mk_data["gemini_configured"] is True
+            assert mk_data["openrouter_configured"] is True
+            assert mk_data["openrouter_model"] == "openrouter/free"
             assert mk_data["the_odds_api_configured"] is True
             assert mk_data["football_data_configured"] is True
             assert mk_data["api_football_configured"] is True
             assert mk_data["effective_scope"] == "personale"
             assert "AIzaAmico1PersonalKey999" not in str(mk_data)  # mai restituita in chiaro
+            assert "sk-or-v1-amico1-free" not in str(mk_data)
             assert "odds_amico1_secret_123" not in str(mk_data)
 
             # /api/matches/sync/status per Amico1 vede le sue chiavi live personali, mentre l'Admin no
@@ -203,6 +267,7 @@ def run_tests():
                 headers=headers_u2,
                 json={
                     "gemini_api_key": "",
+                    "openrouter_api_key": "",
                     "the_odds_api_key": "",
                     "football_data_api_key": "",
                     "api_football_key": "",
@@ -211,12 +276,14 @@ def run_tests():
             )
             assert r_u2_clr.status_code == 200
             assert r_u2_clr.json()["has_personal_keys"] is False
+            assert r_u2_clr.json()["openrouter_configured"] is False
             assert r_u2_clr.json()["the_odds_api_configured"] is False
             assert r_u2_clr.json()["effective_scope"] == "gruppo"
 
             r_u2_tk = client.post("/api/ai/my-keys/test", headers=headers_u2)
             assert r_u2_tk.status_code == 200, r_u2_tk.text
             assert r_u2_tk.json()["results"]["gemini"]["status"] == "missing"
+            assert r_u2_tk.json()["results"]["openrouter"]["status"] == "missing"
             assert r_u2_tk.json()["results"]["the_odds_api"]["status"] == "missing"
             assert r_u2_tk.json()["results"]["football_data"]["status"] == "missing"
             assert r_u2_tk.json()["results"]["api_football"]["status"] == "missing"
@@ -225,16 +292,24 @@ def run_tests():
             r_set_clr = client.patch(
                 "/api/group/settings",
                 headers=headers,
-                json={"gemini_api_key": "", "deepseek_api_key": "", "openai_api_key": "", "ai_provider_preference": "auto"},
+                json={
+                    "gemini_api_key": "",
+                    "openrouter_api_key": "",
+                    "deepseek_api_key": "",
+                    "openai_api_key": "",
+                    "ai_provider_preference": "auto",
+                },
             )
             assert r_set_clr.status_code == 200
             assert r_set_clr.json()["gemini_configured"] is False
+            assert r_set_clr.json()["openrouter_configured"] is False
             assert r_set_clr.json()["deepseek_configured"] is False
             assert r_set_clr.json()["active_ai_provider"] is None
 
             r_tk = client.post("/api/group/settings/test-keys", headers=headers)
             assert r_tk.status_code == 200, r_tk.text
             assert r_tk.json()["results"]["gemini"]["status"] == "missing"
+            assert r_tk.json()["results"]["openrouter"]["status"] == "missing"
 
             # 5. Matches, Poisson, Value Bets, Movements (inclusa Serie A e Serie B)
             r = client.get("/api/matches", headers=headers)

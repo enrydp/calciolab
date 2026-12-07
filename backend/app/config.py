@@ -46,10 +46,12 @@ class Settings:
     # Assistente AI (opzionale)
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
-    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "").strip()
+    OPENROUTER_MODEL: str = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free"
     DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
     DEEPSEEK_MODEL: str = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
     AI_PROVIDER_PREFERENCE: str = os.getenv("AI_PROVIDER_PREFERENCE", "auto").strip().lower()
     AI_DAILY_LIMIT: int = int(os.getenv("AI_DAILY_LIMIT", "50"))
     AI_SUMMARY_CACHE_HOURS: int = int(os.getenv("AI_SUMMARY_CACHE_HOURS", "6"))
@@ -67,12 +69,16 @@ class Settings:
         pref = (self.AI_PROVIDER_PREFERENCE or "auto").strip().lower()
         if pref == "gemini" and self.GEMINI_API_KEY:
             return "gemini"
+        if pref == "openrouter" and self.OPENROUTER_API_KEY:
+            return "openrouter"
         if pref == "deepseek" and self.DEEPSEEK_API_KEY:
             return "deepseek"
         if pref == "openai" and self.OPENAI_API_KEY:
             return "openai"
         if self.GEMINI_API_KEY:
             return "gemini"
+        if self.OPENROUTER_API_KEY:
+            return "openrouter"
         if self.DEEPSEEK_API_KEY:
             return "deepseek"
         if self.OPENAI_API_KEY:

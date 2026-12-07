@@ -96,6 +96,8 @@ class GroupSettingsUpdateRequest(BaseModel):
     notify_value_bets: bool | None = None
     gemini_api_key: str | None = None
     gemini_model: str | None = Field(default=None, max_length=80)
+    openrouter_api_key: str | None = None
+    openrouter_model: str | None = Field(default=None, max_length=120)
     openai_api_key: str | None = None
     openai_model: str | None = Field(default=None, max_length=80)
     deepseek_api_key: str | None = None
@@ -111,6 +113,8 @@ class GroupSettingsUpdateRequest(BaseModel):
 class PersonalAiKeysUpdateRequest(BaseModel):
     gemini_api_key: str | None = None
     gemini_model: str | None = Field(default=None, max_length=80)
+    openrouter_api_key: str | None = None
+    openrouter_model: str | None = Field(default=None, max_length=120)
     deepseek_api_key: str | None = None
     deepseek_model: str | None = Field(default=None, max_length=80)
     openai_api_key: str | None = None

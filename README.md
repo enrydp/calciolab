@@ -44,7 +44,7 @@ Fai doppio clic su `start.bat` (oppure esegui `start.ps1`) per avviare contempor
 
 ### 2. Configura il primo account e le API Key
 - Al primo avvio crea il tuo account **Amministratore** inserendo solo **nome utente e password** (nessun account demo pre-caricato, nessuna email richiesta).
-- Vai in **Gruppo & Bacheca → Impostazioni & API Key** per inserire direttamente dall'interfaccia le chiavi opzionali (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `THE_ODDS_API_KEY`, `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`) e gestire i codici invito del gruppo.
+- Vai in **Gruppo & Bacheca → Impostazioni & API Key** per inserire direttamente dall'interfaccia le chiavi opzionali (`GEMINI_API_KEY`, `OPENROUTER_API_KEY` solo modelli free, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `THE_ODDS_API_KEY`, `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`) e gestire i codici invito del gruppo.
 - In alternativa puoi comunque configurarle nel file `.env` (copiando `.env.example`).
 
 ### 3. Avvio manuale Backend & Frontend

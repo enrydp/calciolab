@@ -21,11 +21,13 @@ export const PersonalAiKeysCard: React.FC = () => {
   const [myKeys, setMyKeys] = useState<PersonalAiKeys | null>(null);
   const [gemKey, setGemKey] = useState('');
   const [gemModel, setGemModel] = useState('gemini-2.5-flash');
+  const [orKey, setOrKey] = useState('');
+  const [orModel, setOrModel] = useState('openrouter/free');
   const [dsKey, setDsKey] = useState('');
   const [dsModel, setDsModel] = useState('deepseek-chat');
   const [oaiKey, setOaiKey] = useState('');
   const [oaiModel, setOaiModel] = useState('gpt-4o-mini');
-  const [pref, setPref] = useState<'auto' | 'gemini' | 'deepseek' | 'openai'>('auto');
+  const [pref, setPref] = useState<'auto' | 'gemini' | 'openrouter' | 'deepseek' | 'openai'>('auto');
   const [oddsKey, setOddsKey] = useState('');
   const [fdKey, setFdKey] = useState('');
   const [apifKey, setApifKey] = useState('');
@@ -41,6 +43,7 @@ export const PersonalAiKeysCard: React.FC = () => {
       const res = await apiFetch<PersonalAiKeys>('/api/ai/my-keys');
       setMyKeys(res);
       setGemModel(res.gemini_model || 'gemini-2.5-flash');
+      setOrModel(res.openrouter_model || 'openrouter/free');
       setDsModel(res.deepseek_model || 'deepseek-chat');
       setOaiModel(res.openai_model || 'gpt-4o-mini');
       setPref(res.ai_provider_preference || 'auto');
@@ -54,13 +57,21 @@ export const PersonalAiKeysCard: React.FC = () => {
   }, []);
 
   const savePending = async () => {
+    const cleanOrModel = orModel.trim() || 'openrouter/free';
+    if (cleanOrModel.toLowerCase() !== 'openrouter/free' && !cleanOrModel.toLowerCase().endsWith(':free')) {
+      throw new Error(
+        "OpenRouter è limitato ai soli modelli gratuiti: usa 'openrouter/free' oppure un modello che termina con ':free'."
+      );
+    }
     const body: Record<string, any> = {
       gemini_model: gemModel.trim() || 'gemini-2.5-flash',
+      openrouter_model: cleanOrModel,
       deepseek_model: dsModel.trim() || 'deepseek-chat',
       openai_model: oaiModel.trim() || 'gpt-4o-mini',
       ai_provider_preference: pref,
     };
     if (gemKey.trim()) body.gemini_api_key = gemKey.trim();
+    if (orKey.trim()) body.openrouter_api_key = orKey.trim();
     if (dsKey.trim()) body.deepseek_api_key = dsKey.trim();
     if (oaiKey.trim()) body.openai_api_key = oaiKey.trim();
     if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
@@ -72,6 +83,7 @@ export const PersonalAiKeysCard: React.FC = () => {
       body: JSON.stringify(body),
     });
     setGemKey('');
+    setOrKey('');
     setDsKey('');
     setOaiKey('');
     setOddsKey('');
@@ -138,7 +150,7 @@ export const PersonalAiKeysCard: React.FC = () => {
 
   const handleTestClick = async () => {
     setMsg(null);
-    if (gemKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+    if (gemKey.trim() || orKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
       setSaving(true);
       try {
         await savePending();
@@ -157,6 +169,7 @@ export const PersonalAiKeysCard: React.FC = () => {
   const handleClear = async (
     field:
       | 'gemini_api_key'
+      | 'openrouter_api_key'
       | 'deepseek_api_key'
       | 'openai_api_key'
       | 'the_odds_api_key'
@@ -181,7 +194,7 @@ export const PersonalAiKeysCard: React.FC = () => {
     setMsg(null);
     setSaving(true);
     try {
-      if (gemKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+      if (gemKey.trim() || orKey.trim() || dsKey.trim() || oaiKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
         await savePending();
         await loadMyKeys();
       }
@@ -212,6 +225,8 @@ export const PersonalAiKeysCard: React.FC = () => {
       const fields = [
         'gemini_api_key',
         'gemini_model',
+        'openrouter_api_key',
+        'openrouter_model',
         'deepseek_api_key',
         'deepseek_model',
         'openai_api_key',
@@ -294,12 +309,12 @@ export const PersonalAiKeysCard: React.FC = () => {
       </div>
 
       <form onSubmit={handleSaveAndVerify} className="space-y-4 text-xs">
-        <div className="grid lg:grid-cols-3 gap-3">
-          {/* Gemini Personale */}
+        <div className="grid lg:grid-cols-2 gap-3">
+          {/* 1. Gemini Personale */}
           <div className="space-y-2 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <label className="font-semibold text-slate-200 block">Google Gemini (Personale)</label>
+                <label className="font-semibold text-slate-200 block">1. Google Gemini (Personale)</label>
                 <a
                   href="https://aistudio.google.com/apikey"
                   target="_blank"
@@ -346,11 +361,68 @@ export const PersonalAiKeysCard: React.FC = () => {
             {renderBadge('gemini')}
           </div>
 
-          {/* DeepSeek Personale */}
+          {/* 2. OpenRouter Personale (Solo Modelli Free) */}
           <div className="space-y-2 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <label className="font-semibold text-slate-200 block">DeepSeek (Personale)</label>
+                <label className="font-semibold text-slate-200 block">
+                  2. OpenRouter (Personale • Solo Free)
+                </label>
+                <a
+                  href="https://openrouter.ai/settings/keys"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                >
+                  Genera chiave gratuita (modelli :free)
+                  <ExternalLink className="w-2.5 h-2.5" />
+                </a>
+              </div>
+              {myKeys?.openrouter_configured && (
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-mono-num text-emerald-400">
+                    {myKeys.openrouter_api_key_masked}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleClear('openrouter_api_key', 'OpenRouter API Key')}
+                    title="Rimuovi chiave personale"
+                    className="p-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
+            <input
+              type="password"
+              value={orKey}
+              onChange={(e) => setOrKey(e.target.value)}
+              placeholder={myKeys?.openrouter_configured ? 'Nuova chiave per sostituirla...' : 'sk-or-v1-...'}
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-emerald-500"
+            />
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 shrink-0">Modello free:</span>
+              <input
+                type="text"
+                value={orModel}
+                onChange={(e) => setOrModel(e.target.value)}
+                placeholder="openrouter/free"
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
+              />
+            </div>
+            <div className="text-[10px] text-slate-400">
+              Bloccato solo su <code className="text-emerald-300">openrouter/free</code> o modelli che terminano con{' '}
+              <code className="text-emerald-300">:free</code>.
+            </div>
+            {renderBadge('openrouter')}
+          </div>
+
+          {/* 3. DeepSeek Personale */}
+          <div className="space-y-2 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <label className="font-semibold text-slate-200 block">3. DeepSeek (Personale)</label>
                 <a
                   href="https://platform.deepseek.com/api_keys"
                   target="_blank"
@@ -397,11 +469,11 @@ export const PersonalAiKeysCard: React.FC = () => {
             {renderBadge('deepseek')}
           </div>
 
-          {/* OpenAI Personale */}
+          {/* 4. OpenAI (ChatGPT) Personale */}
           <div className="space-y-2 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
             <div className="flex items-start justify-between gap-2">
               <div>
-                <label className="font-semibold text-slate-200 block">OpenAI (Personale)</label>
+                <label className="font-semibold text-slate-200 block">4. OpenAI / ChatGPT (Personale)</label>
                 <a
                   href="https://platform.openai.com/api-keys"
                   target="_blank"
@@ -586,10 +658,11 @@ export const PersonalAiKeysCard: React.FC = () => {
               onChange={(e) => setPref(e.target.value as any)}
               className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
             >
-              <option value="auto">Automatico (Gemini → DeepSeek → OpenAI → Gruppo)</option>
+              <option value="auto">Automatico (Gemini → OpenRouter Free → DeepSeek → ChatGPT → Gruppo)</option>
               <option value="gemini">Google Gemini prima</option>
+              <option value="openrouter">OpenRouter (Solo Free) prima</option>
               <option value="deepseek">DeepSeek prima</option>
-              <option value="openai">OpenAI prima</option>
+              <option value="openai">OpenAI / ChatGPT prima</option>
             </select>
           </div>
 

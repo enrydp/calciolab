@@ -32,6 +32,8 @@ def get_or_create_group_settings(db: Session) -> GroupSettings:
             notify_value_bets=True,
             gemini_api_key=settings.GEMINI_API_KEY,
             gemini_model=settings.GEMINI_MODEL,
+            openrouter_api_key=settings.OPENROUTER_API_KEY,
+            openrouter_model=settings.OPENROUTER_MODEL or "openrouter/free",
             openai_api_key=settings.OPENAI_API_KEY,
             openai_model=settings.OPENAI_MODEL,
             deepseek_api_key=settings.DEEPSEEK_API_KEY,
@@ -53,6 +55,11 @@ def apply_group_settings_to_runtime(db: Session) -> GroupSettings:
     gs = get_or_create_group_settings(db)
     settings.GEMINI_API_KEY = (gs.gemini_api_key or "").strip()
     settings.GEMINI_MODEL = (gs.gemini_model or "gemini-2.5-flash").strip()
+    settings.OPENROUTER_API_KEY = (gs.openrouter_api_key or "").strip()
+    or_model = (gs.openrouter_model or "openrouter/free").strip()
+    settings.OPENROUTER_MODEL = (
+        or_model if (or_model.lower() == "openrouter/free" or or_model.lower().endswith(":free")) else "openrouter/free"
+    )
     settings.OPENAI_API_KEY = (gs.openai_api_key or "").strip()
     settings.OPENAI_MODEL = (gs.openai_model or "gpt-4o-mini").strip()
     settings.DEEPSEEK_API_KEY = (gs.deepseek_api_key or "").strip()

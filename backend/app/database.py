@@ -24,6 +24,8 @@ def ensure_schema_columns() -> None:
     group_cols = [
         ("gemini_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("gemini_model", "VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash'"),
+        ("openrouter_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("openrouter_model", "VARCHAR(120) NOT NULL DEFAULT 'openrouter/free'"),
         ("openai_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("openai_model", "VARCHAR(80) NOT NULL DEFAULT 'gpt-4o-mini'"),
         ("deepseek_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
@@ -37,6 +39,8 @@ def ensure_schema_columns() -> None:
     user_cols = [
         ("gemini_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("gemini_model", "VARCHAR(80) NOT NULL DEFAULT 'gemini-2.5-flash'"),
+        ("openrouter_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("openrouter_model", "VARCHAR(120) NOT NULL DEFAULT 'openrouter/free'"),
         ("deepseek_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("deepseek_model", "VARCHAR(80) NOT NULL DEFAULT 'deepseek-chat'"),
         ("openai_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),

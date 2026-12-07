@@ -132,6 +132,34 @@ REGOLE OPERATIVE:
 4. Rispondi sempre in italiano chiaro, concreto, trasparente sui rischi e orientato al gioco responsabile."""
 
 
+DEFAULT_OPENROUTER_FREE_MODEL = "openrouter/free"
+
+
+def is_openrouter_free_model(model: str | None) -> bool:
+    """Consente esclusivamente il router gratuito openrouter/free oppure modelli con suffisso :free."""
+    m = (model or "").strip().lower()
+    if not m:
+        return True
+    return m == DEFAULT_OPENROUTER_FREE_MODEL or m.endswith(":free")
+
+
+def normalize_openrouter_free_model(model: str | None, strict: bool = False) -> str:
+    """Normalizza e garantisce che il modello OpenRouter sia sempre gratuito."""
+    m = (model or "").strip()
+    if not m:
+        return DEFAULT_OPENROUTER_FREE_MODEL
+    low = m.lower()
+    if low == DEFAULT_OPENROUTER_FREE_MODEL:
+        return DEFAULT_OPENROUTER_FREE_MODEL
+    if low.endswith(":free"):
+        return m
+    if strict:
+        raise ValueError(
+            "OpenRouter è limitato ai soli modelli gratuiti: usa 'openrouter/free' oppure un modello che termina con ':free'."
+        )
+    return DEFAULT_OPENROUTER_FREE_MODEL
+
+
 def _get_ordered_ai_providers(
     user: User | None = None,
     require_vision: bool = False,
@@ -140,9 +168,10 @@ def _get_ordered_ai_providers(
     Restituisce la catena ordinata dei provider AI configurati per fallback automatico:
     1) Prima le chiavi AI personali dell'utente corrente (se inserite)
     2) Poi le chiavi AI del gruppo (se inserite dall'Admin)
-    Ogni voce: {"scope": "personale"|"gruppo", "provider": "gemini"|"deepseek"|"openai", "api_key": ..., "model": ...}
+    Priorità di default: gemini -> openrouter (solo free) -> deepseek -> openai
+    Ogni voce: {"scope": "personale"|"gruppo", "provider": "gemini"|"openrouter"|"deepseek"|"openai", "api_key": ..., "model": ...}
     """
-    base_order = ["gemini", "deepseek", "openai"]
+    base_order = ["gemini", "openrouter", "deepseek", "openai"]
     chain: list[dict[str, str]] = []
     seen_keys: set[tuple[str, str]] = set()
 
@@ -151,6 +180,8 @@ def _get_ordered_ai_providers(
         pref_raw: str,
         gem_key: str,
         gem_model: str,
+        or_key: str,
+        or_model: str,
         ds_key: str,
         ds_model: str,
         oai_key: str,
@@ -166,6 +197,12 @@ def _get_ordered_ai_providers(
                 if ("gemini", k) not in seen_keys:
                     seen_keys.add(("gemini", k))
                     chain.append({"scope": scope, "provider": "gemini", "api_key": k, "model": gem_model.strip() or "gemini-2.5-flash"})
+            elif p == "openrouter" and or_key.strip():
+                k = or_key.strip()
+                if ("openrouter", k) not in seen_keys:
+                    seen_keys.add(("openrouter", k))
+                    safe_or_model = normalize_openrouter_free_model(or_model, strict=False)
+                    chain.append({"scope": scope, "provider": "openrouter", "api_key": k, "model": safe_or_model})
             elif p == "deepseek" and ds_key.strip():
                 k = ds_key.strip()
                 if ("deepseek", k) not in seen_keys:
@@ -184,6 +221,8 @@ def _get_ordered_ai_providers(
             getattr(user, "ai_provider_preference", "auto") or "auto",
             getattr(user, "gemini_api_key", "") or "",
             getattr(user, "gemini_model", "gemini-2.5-flash") or "gemini-2.5-flash",
+            getattr(user, "openrouter_api_key", "") or "",
+            getattr(user, "openrouter_model", DEFAULT_OPENROUTER_FREE_MODEL) or DEFAULT_OPENROUTER_FREE_MODEL,
             getattr(user, "deepseek_api_key", "") or "",
             getattr(user, "deepseek_model", "deepseek-chat") or "deepseek-chat",
             getattr(user, "openai_api_key", "") or "",
@@ -196,6 +235,8 @@ def _get_ordered_ai_providers(
         settings.AI_PROVIDER_PREFERENCE or "auto",
         settings.GEMINI_API_KEY or "",
         settings.GEMINI_MODEL or "gemini-2.5-flash",
+        settings.OPENROUTER_API_KEY or "",
+        settings.OPENROUTER_MODEL or DEFAULT_OPENROUTER_FREE_MODEL,
         settings.DEEPSEEK_API_KEY or "",
         settings.DEEPSEEK_MODEL or "deepseek-chat",
         settings.OPENAI_API_KEY or "",
@@ -280,6 +321,37 @@ async def _call_single_provider(
             data = resp.json()
             return data["candidates"][0]["content"]["parts"][0]["text"].strip()
 
+    if provider == "openrouter":
+        safe_model = normalize_openrouter_free_model(model, strict=True)
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "HTTP-Referer": "https://enrydp.github.io/calciolab",
+            "X-Title": "Calcio Lab",
+        }
+        if image_bytes:
+            b64 = base64.b64encode(image_bytes).decode("ascii")
+            user_content: Any = [
+                {"type": "text", "text": user_prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{image_mime};base64,{b64}"}},
+            ]
+        else:
+            user_content = user_prompt
+        payload = {
+            "model": safe_model,
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"].strip()
+
     if provider == "deepseek":
         url = "https://api.deepseek.com/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -341,7 +413,7 @@ async def _call_llm_with_fallback(
     """
     chain = _get_ordered_ai_providers(user=user, require_vision=bool(image_bytes))
     if not chain:
-        raise RuntimeError("Nessuna chiave AI (Gemini, DeepSeek o OpenAI) configurata nelle Impostazioni.")
+        raise RuntimeError("Nessuna chiave AI (Gemini, OpenRouter Free, DeepSeek o OpenAI) configurata nelle Impostazioni.")
 
     last_exc: Exception | None = None
     for idx, entry in enumerate(chain):
@@ -382,11 +454,13 @@ async def _call_llm_with_fallback(
 async def verify_ai_keys_live(
     gemini_key: str,
     gemini_model: str,
+    openrouter_key: str,
+    openrouter_model: str,
     deepseek_key: str,
     deepseek_model: str,
     openai_key: str,
 ) -> dict[str, dict[str, Any]]:
-    """Verifica live (0 token) per Gemini, DeepSeek e OpenAI."""
+    """Verifica live (0 token) per Gemini, OpenRouter (solo free), DeepSeek e OpenAI."""
     results: dict[str, dict[str, Any]] = {}
     async with httpx.AsyncClient(timeout=12.0) as client:
         # 1. Gemini
@@ -436,7 +510,48 @@ async def verify_ai_keys_live(
             except Exception as exc:
                 results["gemini"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
 
-        # 2. DeepSeek
+        # 2. OpenRouter (solo modelli free, 0 token consumati)
+        ork = (openrouter_key or "").strip()
+        orm = (openrouter_model or DEFAULT_OPENROUTER_FREE_MODEL).strip() or DEFAULT_OPENROUTER_FREE_MODEL
+        if not ork:
+            results["openrouter"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        elif not is_openrouter_free_model(orm):
+            results["openrouter"] = {
+                "status": "error",
+                "ok": False,
+                "message": f"Modello '{orm}' non gratuito: usa 'openrouter/free' o un modello ':free'.",
+            }
+        else:
+            try:
+                resp = await client.get(
+                    "https://openrouter.ai/api/v1/auth/key",
+                    headers={"Authorization": f"Bearer {ork}"},
+                )
+                if resp.status_code == 200:
+                    key_data = resp.json().get("data") or {}
+                    if key_data.get("disabled"):
+                        results["openrouter"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": "Chiave OpenRouter disabilitata",
+                        }
+                    else:
+                        tier_note = " • solo free"
+                        results["openrouter"] = {
+                            "status": "ok",
+                            "ok": True,
+                            "message": f"Valida ({orm}{tier_note})",
+                        }
+                else:
+                    results["openrouter"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["openrouter"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 3. DeepSeek
         dk = (deepseek_key or "").strip()
         dm = (deepseek_model or "deepseek-chat").strip()
         if not dk:
@@ -1509,7 +1624,7 @@ async def parse_bet_slip_image(
             "parsed": None,
             "provider": "none",
             "requires_confirmation": True,
-            "message": "Per leggere foto di schedine serve una chiave Gemini o OpenAI (personale o di gruppo; DeepSeek supporta solo testo). In alternativa usa l'inserimento rapido da testo.",
+            "message": "Per leggere foto di schedine serve una chiave Gemini, OpenRouter (modello free con vision) o OpenAI (personale o di gruppo; DeepSeek supporta solo testo). In alternativa usa l'inserimento rapido da testo.",
             "quota": get_ai_quota_status(db, user=user),
         }
 

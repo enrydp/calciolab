@@ -9,6 +9,11 @@ from app.config import settings as runtime_settings
 from app.database import get_db
 from app.models import Bet, BetComment, BetReaction, GroupSettings, Notification, User
 from app.schemas import CommentCreateRequest, GroupSettingsUpdateRequest, ReactionToggleRequest
+from app.services.ai_assistant import (
+    DEFAULT_OPENROUTER_FREE_MODEL,
+    is_openrouter_free_model,
+    normalize_openrouter_free_model,
+)
 from app.services.analytics import compute_group_leaderboard
 from app.services.notifications import (
     apply_group_settings_to_runtime,
@@ -221,6 +226,9 @@ def _serialize_group_settings(gs: GroupSettings) -> dict:
         "gemini_configured": bool((gs.gemini_api_key or "").strip()),
         "gemini_api_key_masked": mask_secret(gs.gemini_api_key),
         "gemini_model": gs.gemini_model or "gemini-2.5-flash",
+        "openrouter_configured": bool((gs.openrouter_api_key or "").strip()),
+        "openrouter_api_key_masked": mask_secret(gs.openrouter_api_key),
+        "openrouter_model": normalize_openrouter_free_model(gs.openrouter_model, strict=False),
         "openai_configured": bool((gs.openai_api_key or "").strip()),
         "openai_api_key_masked": mask_secret(gs.openai_api_key),
         "openai_model": gs.openai_model or "gpt-4o-mini",
@@ -260,6 +268,8 @@ def export_keybackup_endpoint(
         "keys": {
             "gemini_api_key": gs.gemini_api_key or "",
             "gemini_model": gs.gemini_model or "gemini-2.5-flash",
+            "openrouter_api_key": gs.openrouter_api_key or "",
+            "openrouter_model": normalize_openrouter_free_model(gs.openrouter_model, strict=False),
             "openai_api_key": gs.openai_api_key or "",
             "openai_model": gs.openai_model or "gpt-4o-mini",
             "deepseek_api_key": gs.deepseek_api_key or "",
@@ -333,6 +343,46 @@ async def test_api_keys_endpoint(
                         }
             except Exception as exc:
                 results["gemini"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        # 1b. OpenRouter (solo modelli free, /auth/key: 0 token consumati)
+        or_key = (gs.openrouter_api_key or "").strip()
+        or_model = (gs.openrouter_model or DEFAULT_OPENROUTER_FREE_MODEL).strip() or DEFAULT_OPENROUTER_FREE_MODEL
+        if not or_key:
+            results["openrouter"] = {"status": "missing", "ok": False, "message": "Non configurata"}
+        elif not is_openrouter_free_model(or_model):
+            results["openrouter"] = {
+                "status": "error",
+                "ok": False,
+                "message": f"Modello '{or_model}' non gratuito: usa 'openrouter/free' o un modello ':free'.",
+            }
+        else:
+            try:
+                resp = await client.get(
+                    "https://openrouter.ai/api/v1/auth/key",
+                    headers={"Authorization": f"Bearer {or_key}"},
+                )
+                if resp.status_code == 200:
+                    key_data = resp.json().get("data") or {}
+                    if key_data.get("disabled"):
+                        results["openrouter"] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": "Chiave OpenRouter disabilitata",
+                        }
+                    else:
+                        results["openrouter"] = {
+                            "status": "ok",
+                            "ok": True,
+                            "message": f"Valida ({or_model} • solo free)",
+                        }
+                else:
+                    results["openrouter"] = {
+                        "status": "error",
+                        "ok": False,
+                        "message": f"Chiave non valida (HTTP {resp.status_code})",
+                    }
+            except Exception as exc:
+                results["openrouter"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
 
         # 2. OpenAI (lista modelli: 0 token consumati)
         oai_key = (gs.openai_api_key or "").strip()
@@ -497,6 +547,13 @@ def update_settings_endpoint(
         gs.gemini_api_key = payload.gemini_api_key.strip()
     if payload.gemini_model is not None and payload.gemini_model.strip():
         gs.gemini_model = payload.gemini_model.strip()
+    if payload.openrouter_api_key is not None:
+        gs.openrouter_api_key = payload.openrouter_api_key.strip()
+    if payload.openrouter_model is not None and payload.openrouter_model.strip():
+        try:
+            gs.openrouter_model = normalize_openrouter_free_model(payload.openrouter_model, strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if payload.openai_api_key is not None:
         gs.openai_api_key = payload.openai_api_key.strip()
     if payload.openai_model is not None and payload.openai_model.strip():
@@ -507,7 +564,7 @@ def update_settings_endpoint(
         gs.deepseek_model = payload.deepseek_model.strip()
     if payload.ai_provider_preference is not None:
         pref = payload.ai_provider_preference.strip().lower()
-        if pref in ("auto", "gemini", "deepseek", "openai"):
+        if pref in ("auto", "gemini", "openrouter", "deepseek", "openai"):
             gs.ai_provider_preference = pref
     if payload.the_odds_api_key is not None:
         gs.the_odds_api_key = payload.the_odds_api_key.strip()

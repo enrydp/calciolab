@@ -69,11 +69,13 @@ export const GroupView: React.FC<Props> = ({
   // API Keys form (AI & Dati Live)
   const [geminiKey, setGeminiKey] = useState('');
   const [geminiModel, setGeminiModel] = useState('gemini-2.5-flash');
+  const [openrouterKey, setOpenrouterKey] = useState('');
+  const [openrouterModel, setOpenrouterModel] = useState('openrouter/free');
   const [openaiKey, setOpenaiKey] = useState('');
   const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini');
   const [deepseekKey, setDeepseekKey] = useState('');
   const [deepseekModel, setDeepseekModel] = useState('deepseek-chat');
-  const [aiProviderPref, setAiProviderPref] = useState<'auto' | 'gemini' | 'deepseek' | 'openai'>('auto');
+  const [aiProviderPref, setAiProviderPref] = useState<'auto' | 'gemini' | 'openrouter' | 'deepseek' | 'openai'>('auto');
   const [aiDailyLimit, setAiDailyLimit] = useState(50);
   const [oddsKey, setOddsKey] = useState('');
   const [fdKey, setFdKey] = useState('');
@@ -111,6 +113,7 @@ export const GroupView: React.FC<Props> = ({
     setTgChatId(setRes.telegram_chat_id || '');
     setMinEdge(setRes.value_bet_min_edge_pct);
     setGeminiModel(setRes.gemini_model || 'gemini-2.5-flash');
+    setOpenrouterModel(setRes.openrouter_model || 'openrouter/free');
     setOpenaiModel(setRes.openai_model || 'gpt-4o-mini');
     setDeepseekModel(setRes.deepseek_model || 'deepseek-chat');
     setAiProviderPref(setRes.ai_provider_preference || 'auto');
@@ -196,14 +199,22 @@ export const GroupView: React.FC<Props> = ({
   };
 
   const savePendingApiKeys = async () => {
+    const cleanOrModel = openrouterModel.trim() || 'openrouter/free';
+    if (cleanOrModel.toLowerCase() !== 'openrouter/free' && !cleanOrModel.toLowerCase().endsWith(':free')) {
+      throw new Error(
+        "OpenRouter è limitato ai soli modelli gratuiti: usa 'openrouter/free' oppure un modello che termina con ':free'."
+      );
+    }
     const body: Record<string, any> = {
       gemini_model: geminiModel.trim() || 'gemini-2.5-flash',
+      openrouter_model: cleanOrModel,
       openai_model: openaiModel.trim() || 'gpt-4o-mini',
       deepseek_model: deepseekModel.trim() || 'deepseek-chat',
       ai_provider_preference: aiProviderPref,
       ai_daily_limit: Math.max(1, Number(aiDailyLimit) || 50),
     };
     if (geminiKey.trim()) body.gemini_api_key = geminiKey.trim();
+    if (openrouterKey.trim()) body.openrouter_api_key = openrouterKey.trim();
     if (openaiKey.trim()) body.openai_api_key = openaiKey.trim();
     if (deepseekKey.trim()) body.deepseek_api_key = deepseekKey.trim();
     if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
@@ -215,6 +226,7 @@ export const GroupView: React.FC<Props> = ({
       body: JSON.stringify(body),
     });
     setGeminiKey('');
+    setOpenrouterKey('');
     setOpenaiKey('');
     setDeepseekKey('');
     setOddsKey('');
@@ -262,7 +274,7 @@ export const GroupView: React.FC<Props> = ({
 
   const handleTestApiKeysClick = async () => {
     setApiKeysMsg(null);
-    if (geminiKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+    if (geminiKey.trim() || openrouterKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
       setSavingApiKeys(true);
       try {
         await savePendingApiKeys();
@@ -300,7 +312,7 @@ export const GroupView: React.FC<Props> = ({
     setSavingApiKeys(true);
     try {
       // Se ci sono chiavi appena digitate nel form, le salva prima di esportare
-      if (geminiKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+      if (geminiKey.trim() || openrouterKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
         await savePendingApiKeys();
         await loadInvitesAndSettings();
       }
@@ -335,6 +347,8 @@ export const GroupView: React.FC<Props> = ({
       const allowedFields = [
         'gemini_api_key',
         'gemini_model',
+        'openrouter_api_key',
+        'openrouter_model',
         'openai_api_key',
         'openai_model',
         'deepseek_api_key',
@@ -373,6 +387,7 @@ export const GroupView: React.FC<Props> = ({
   const handleClearApiKey = async (
     field:
       | 'gemini_api_key'
+      | 'openrouter_api_key'
       | 'openai_api_key'
       | 'deepseek_api_key'
       | 'the_odds_api_key'
@@ -849,15 +864,15 @@ export const GroupView: React.FC<Props> = ({
               <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
                 <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
-                  Assistente AI (Gemini, DeepSeek o OpenAI)
+                  Assistente AI (Priorità: Gemini → OpenRouter Free → DeepSeek → ChatGPT)
                 </div>
 
-                <div className="grid lg:grid-cols-3 gap-3">
-                  {/* Gemini */}
+                <div className="grid lg:grid-cols-2 gap-3">
+                  {/* 1. Gemini */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <label className="font-semibold text-slate-200 block">Google Gemini API Key</label>
+                        <label className="font-semibold text-slate-200 block">1. Google Gemini API Key</label>
                         <a
                           href="https://aistudio.google.com/apikey"
                           target="_blank"
@@ -912,30 +927,32 @@ export const GroupView: React.FC<Props> = ({
                     {renderKeyCheckBadge('gemini')}
                   </div>
 
-                  {/* OpenAI */}
+                  {/* 2. OpenRouter (Solo Free) */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <label className="font-semibold text-slate-200 block">OpenAI API Key (alternativa)</label>
+                        <label className="font-semibold text-slate-200 block">
+                          2. OpenRouter API Key (Solo Free)
+                        </label>
                         <a
-                          href="https://platform.openai.com/api-keys"
+                          href="https://openrouter.ai/settings/keys"
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
                         >
-                          Genera chiave su OpenAI Platform
+                          Genera chiave gratuita su OpenRouter
                           <ExternalLink className="w-2.5 h-2.5" />
                         </a>
                       </div>
-                      {settings?.openai_configured && (
+                      {settings?.openrouter_configured && (
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] font-mono-num text-emerald-400">
-                            {settings.openai_api_key_masked}
+                            {settings.openrouter_api_key_masked}
                           </span>
                           {currentUser.is_admin && (
                             <button
                               type="button"
-                              onClick={() => handleClearApiKey('openai_api_key', 'OpenAI API Key')}
+                              onClick={() => handleClearApiKey('openrouter_api_key', 'OpenRouter API Key')}
                               title="Rimuovi chiave"
                               className="p-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
                             >
@@ -947,35 +964,39 @@ export const GroupView: React.FC<Props> = ({
                     </div>
                     <input
                       type="password"
-                      value={openaiKey}
-                      onChange={(e) => setOpenaiKey(e.target.value)}
+                      value={openrouterKey}
+                      onChange={(e) => setOpenrouterKey(e.target.value)}
                       disabled={!currentUser.is_admin}
                       placeholder={
-                        settings?.openai_configured
+                        settings?.openrouter_configured
                           ? 'Incolla una nuova chiave per sostituirla...'
-                          : 'sk-...'
+                          : 'sk-or-v1-...'
                       }
                       className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-emerald-500"
                     />
                     <div className="flex items-center gap-2">
-                      <span className="text-[11px] text-slate-400 shrink-0">Modello:</span>
+                      <span className="text-[11px] text-slate-400 shrink-0">Modello free:</span>
                       <input
                         type="text"
-                        value={openaiModel}
-                        onChange={(e) => setOpenaiModel(e.target.value)}
+                        value={openrouterModel}
+                        onChange={(e) => setOpenrouterModel(e.target.value)}
                         disabled={!currentUser.is_admin}
-                        placeholder="gpt-4o-mini"
+                        placeholder="openrouter/free"
                         className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
                       />
                     </div>
-                    {renderKeyCheckBadge('openai')}
+                    <div className="text-[10px] text-slate-400">
+                      Consente solo <code className="text-emerald-300">openrouter/free</code> o modelli{' '}
+                      <code className="text-emerald-300">:free</code> (zero addebiti).
+                    </div>
+                    {renderKeyCheckBadge('openrouter')}
                   </div>
 
-                  {/* DeepSeek */}
+                  {/* 3. DeepSeek */}
                   <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <label className="font-semibold text-slate-200 block">DeepSeek API Key</label>
+                        <label className="font-semibold text-slate-200 block">3. DeepSeek API Key</label>
                         <a
                           href="https://platform.deepseek.com/api_keys"
                           target="_blank"
@@ -1029,6 +1050,65 @@ export const GroupView: React.FC<Props> = ({
                     </div>
                     {renderKeyCheckBadge('deepseek')}
                   </div>
+
+                  {/* 4. OpenAI / ChatGPT */}
+                  <div className="space-y-2 p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <label className="font-semibold text-slate-200 block">4. OpenAI / ChatGPT API Key</label>
+                        <a
+                          href="https://platform.openai.com/api-keys"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                        >
+                          Genera chiave su OpenAI Platform
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </div>
+                      {settings?.openai_configured && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono-num text-emerald-400">
+                            {settings.openai_api_key_masked}
+                          </span>
+                          {currentUser.is_admin && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearApiKey('openai_api_key', 'OpenAI API Key')}
+                              title="Rimuovi chiave"
+                              className="p-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={openaiKey}
+                      onChange={(e) => setOpenaiKey(e.target.value)}
+                      disabled={!currentUser.is_admin}
+                      placeholder={
+                        settings?.openai_configured
+                          ? 'Incolla una nuova chiave per sostituirla...'
+                          : 'sk-...'
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num focus:outline-none focus:border-emerald-500"
+                    />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400 shrink-0">Modello:</span>
+                      <input
+                        type="text"
+                        value={openaiModel}
+                        onChange={(e) => setOpenaiModel(e.target.value)}
+                        disabled={!currentUser.is_admin}
+                        placeholder="gpt-4o-mini"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono-num text-[11px]"
+                      />
+                    </div>
+                    {renderKeyCheckBadge('openai')}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-4 pt-1">
@@ -1040,10 +1120,11 @@ export const GroupView: React.FC<Props> = ({
                       disabled={!currentUser.is_admin}
                       className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
                     >
-                      <option value="auto">Automatico (Gemini → DeepSeek → OpenAI con fallback automatico)</option>
+                      <option value="auto">Automatico (Gemini → OpenRouter Free → DeepSeek → ChatGPT)</option>
                       <option value="gemini">Google Gemini</option>
+                      <option value="openrouter">OpenRouter (Solo Free)</option>
                       <option value="deepseek">DeepSeek</option>
-                      <option value="openai">OpenAI</option>
+                      <option value="openai">OpenAI / ChatGPT</option>
                     </select>
                   </div>
                   <div className="flex items-center gap-2">

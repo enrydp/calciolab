@@ -108,6 +108,8 @@ interface StoredUser extends User {
   password_hash: string;
   gemini_api_key?: string;
   gemini_model?: string;
+  openrouter_api_key?: string;
+  openrouter_model?: string;
   deepseek_api_key?: string;
   deepseek_model?: string;
   openai_api_key?: string;
@@ -164,6 +166,8 @@ interface StoredSettings {
   notify_value_bets: boolean;
   gemini_api_key: string;
   gemini_model: string;
+  openrouter_api_key?: string;
+  openrouter_model?: string;
   openai_api_key: string;
   openai_model: string;
   deepseek_api_key: string;
@@ -520,6 +524,8 @@ function loadDb(): BrowserDb {
       notify_value_bets: true,
       gemini_api_key: '',
       gemini_model: 'gemini-2.5-flash',
+      openrouter_api_key: '',
+      openrouter_model: 'openrouter/free',
       openai_api_key: '',
       openai_model: 'gpt-4o-mini',
       deepseek_api_key: '',
@@ -549,12 +555,37 @@ function saveDb(db: BrowserDb): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
 }
 
-function activeAiProvider(s: StoredSettings): 'gemini' | 'deepseek' | 'openai' | null {
+const DEFAULT_OPENROUTER_FREE_MODEL = 'openrouter/free';
+
+function isOpenRouterFreeModel(model?: string): boolean {
+  const m = (model || '').trim().toLowerCase();
+  if (!m) return true;
+  return m === DEFAULT_OPENROUTER_FREE_MODEL || m.endsWith(':free');
+}
+
+function normalizeOpenRouterFreeModel(model?: string, strict = false): string {
+  const m = (model || '').trim();
+  if (!m) return DEFAULT_OPENROUTER_FREE_MODEL;
+  const low = m.toLowerCase();
+  if (low === DEFAULT_OPENROUTER_FREE_MODEL) return DEFAULT_OPENROUTER_FREE_MODEL;
+  if (low.endsWith(':free')) return m;
+  if (strict) {
+    throw new ApiError(
+      400,
+      "OpenRouter è limitato ai soli modelli gratuiti: usa 'openrouter/free' oppure un modello che termina con ':free'."
+    );
+  }
+  return DEFAULT_OPENROUTER_FREE_MODEL;
+}
+
+function activeAiProvider(s: StoredSettings): 'gemini' | 'openrouter' | 'deepseek' | 'openai' | null {
   const pref = (s.ai_provider_preference || 'auto').toLowerCase();
   if (pref === 'gemini' && s.gemini_api_key.trim()) return 'gemini';
+  if (pref === 'openrouter' && (s.openrouter_api_key || '').trim()) return 'openrouter';
   if (pref === 'deepseek' && (s.deepseek_api_key || '').trim()) return 'deepseek';
   if (pref === 'openai' && s.openai_api_key.trim()) return 'openai';
   if (s.gemini_api_key.trim()) return 'gemini';
+  if ((s.openrouter_api_key || '').trim()) return 'openrouter';
   if ((s.deepseek_api_key || '').trim()) return 'deepseek';
   if (s.openai_api_key.trim()) return 'openai';
   return null;
@@ -571,6 +602,8 @@ function getAiQuota(db: BrowserDb): AiQuotaStatus {
     model:
       prov === 'gemini'
         ? db.settings.gemini_model || 'gemini-2.5-flash'
+        : prov === 'openrouter'
+        ? normalizeOpenRouterFreeModel(db.settings.openrouter_model, false)
         : prov === 'deepseek'
         ? db.settings.deepseek_model || 'deepseek-chat'
         : prov === 'openai'
@@ -611,6 +644,9 @@ function serializeSettings(db: BrowserDb): GroupSettings {
     gemini_configured: Boolean(s.gemini_api_key.trim()),
     gemini_api_key_masked: maskSecret(s.gemini_api_key),
     gemini_model: s.gemini_model || 'gemini-2.5-flash',
+    openrouter_configured: Boolean((s.openrouter_api_key || '').trim()),
+    openrouter_api_key_masked: maskSecret(s.openrouter_api_key || ''),
+    openrouter_model: normalizeOpenRouterFreeModel(s.openrouter_model, false),
     openai_configured: Boolean(s.openai_api_key.trim()),
     openai_api_key_masked: maskSecret(s.openai_api_key),
     openai_model: s.openai_model || 'gpt-4o-mini',
@@ -924,17 +960,21 @@ function computeUserStats(bets: Bet[]): UserStats {
   };
 }
 
-function getOrderedBrowserProviders(s: StoredSettings, requireVision = false): ('gemini' | 'deepseek' | 'openai')[] {
+function getOrderedBrowserProviders(
+  s: StoredSettings,
+  requireVision = false
+): ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] {
   const pref = (s.ai_provider_preference || 'auto').toLowerCase();
-  const base: ('gemini' | 'deepseek' | 'openai')[] = ['gemini', 'deepseek', 'openai'];
+  const base: ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] = ['gemini', 'openrouter', 'deepseek', 'openai'];
   const order =
-    pref === 'gemini' || pref === 'deepseek' || pref === 'openai'
+    pref === 'gemini' || pref === 'openrouter' || pref === 'deepseek' || pref === 'openai'
       ? [pref, ...base.filter((p) => p !== pref)]
       : base;
-  const out: ('gemini' | 'deepseek' | 'openai')[] = [];
+  const out: ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] = [];
   for (const p of order) {
     if (requireVision && p === 'deepseek') continue;
     if (p === 'gemini' && s.gemini_api_key.trim()) out.push('gemini');
+    if (p === 'openrouter' && (s.openrouter_api_key || '').trim()) out.push('openrouter');
     if (p === 'deepseek' && (s.deepseek_api_key || '').trim()) out.push('deepseek');
     if (p === 'openai' && s.openai_api_key.trim()) out.push('openai');
   }
@@ -943,7 +983,7 @@ function getOrderedBrowserProviders(s: StoredSettings, requireVision = false): (
 
 async function callSingleBrowserLlm(
   db: BrowserDb,
-  provider: 'gemini' | 'deepseek' | 'openai',
+  provider: 'gemini' | 'openrouter' | 'deepseek' | 'openai',
   systemPrompt: string,
   userPrompt: string,
   imageBase64?: string,
@@ -977,6 +1017,40 @@ async function callSingleBrowserLlm(
     }
     const data = await resp.json();
     return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  }
+
+  if (provider === 'openrouter') {
+    const model = normalizeOpenRouterFreeModel(db.settings.openrouter_model, true);
+    const userContent: any = imageBase64
+      ? [
+          { type: 'text', text: userPrompt },
+          { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
+        ]
+      : userPrompt;
+    const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${(db.settings.openrouter_api_key || '').trim()}`,
+        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
+        'X-Title': 'Calcio Lab',
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.25,
+        max_tokens: 1500,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userContent },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(`OpenRouter HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    }
+    const data = await resp.json();
+    return String(data?.choices?.[0]?.message?.content || '').trim();
   }
 
   if (provider === 'deepseek') {
@@ -1919,6 +1993,8 @@ export async function handleLocalApi<T = any>(
       keys: {
         gemini_api_key: s.gemini_api_key || '',
         gemini_model: s.gemini_model || 'gemini-2.5-flash',
+        openrouter_api_key: s.openrouter_api_key || '',
+        openrouter_model: normalizeOpenRouterFreeModel(s.openrouter_model, false),
         openai_api_key: s.openai_api_key || '',
         openai_model: s.openai_model || 'gpt-4o-mini',
         deepseek_api_key: s.deepseek_api_key || '',
@@ -1984,6 +2060,37 @@ export async function handleLocalApi<T = any>(
         }
       } catch (e: any) {
         results.gemini = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+
+    // 1b. OpenRouter (solo modelli free, 0 token)
+    const orKey = (s.openrouter_api_key || '').trim();
+    const orModel = (s.openrouter_model || DEFAULT_OPENROUTER_FREE_MODEL).trim() || DEFAULT_OPENROUTER_FREE_MODEL;
+    if (!orKey) {
+      results.openrouter = { status: 'missing', ok: false, message: 'Non configurata' };
+    } else if (!isOpenRouterFreeModel(orModel)) {
+      results.openrouter = {
+        status: 'error',
+        ok: false,
+        message: `Modello '${orModel}' non gratuito: usa 'openrouter/free' o un modello ':free'.`,
+      };
+    } else {
+      try {
+        const r = await fetch('https://openrouter.ai/api/v1/auth/key', {
+          headers: { Authorization: `Bearer ${orKey}` },
+        });
+        if (r.ok) {
+          const j = await r.json();
+          if (j?.data?.disabled) {
+            results.openrouter = { status: 'error', ok: false, message: 'Chiave OpenRouter disabilitata' };
+          } else {
+            results.openrouter = { status: 'ok', ok: true, message: `Valida (${orModel} • solo free)` };
+          }
+        } else {
+          results.openrouter = { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+        }
+      } catch (e: any) {
+        results.openrouter = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
       }
     }
 
@@ -2118,6 +2225,10 @@ export async function handleLocalApi<T = any>(
     if (body.gemini_model !== undefined && String(body.gemini_model).trim()) {
       s.gemini_model = String(body.gemini_model).trim();
     }
+    if (body.openrouter_api_key !== undefined) s.openrouter_api_key = String(body.openrouter_api_key).trim();
+    if (body.openrouter_model !== undefined && String(body.openrouter_model).trim()) {
+      s.openrouter_model = normalizeOpenRouterFreeModel(String(body.openrouter_model), true);
+    }
     if (body.openai_api_key !== undefined) s.openai_api_key = String(body.openai_api_key).trim();
     if (body.openai_model !== undefined && String(body.openai_model).trim()) {
       s.openai_model = String(body.openai_model).trim();
@@ -2227,7 +2338,10 @@ export async function handleLocalApi<T = any>(
 
   const serializeMyKeys = (u: StoredUser) => {
     const hasAiPersonal = Boolean(
-      (u.gemini_api_key || '').trim() || (u.deepseek_api_key || '').trim() || (u.openai_api_key || '').trim()
+      (u.gemini_api_key || '').trim() ||
+        (u.openrouter_api_key || '').trim() ||
+        (u.deepseek_api_key || '').trim() ||
+        (u.openai_api_key || '').trim()
     );
     const hasLivePersonal = Boolean(
       (u.the_odds_api_key || '').trim() ||
@@ -2242,6 +2356,8 @@ export async function handleLocalApi<T = any>(
       effScope = 'personale';
       const p = (u.gemini_api_key || '').trim()
         ? `gemini / ${u.gemini_model || 'gemini-2.5-flash'}`
+        : (u.openrouter_api_key || '').trim()
+        ? `openrouter / ${normalizeOpenRouterFreeModel(u.openrouter_model, false)}`
         : (u.deepseek_api_key || '').trim()
         ? `deepseek / ${u.deepseek_model || 'deepseek-chat'}`
         : `openai / ${u.openai_model || 'gpt-4o-mini'}`;
@@ -2257,6 +2373,9 @@ export async function handleLocalApi<T = any>(
       gemini_configured: Boolean((u.gemini_api_key || '').trim()),
       gemini_api_key_masked: maskSecret(u.gemini_api_key || ''),
       gemini_model: u.gemini_model || 'gemini-2.5-flash',
+      openrouter_configured: Boolean((u.openrouter_api_key || '').trim()),
+      openrouter_api_key_masked: maskSecret(u.openrouter_api_key || ''),
+      openrouter_model: normalizeOpenRouterFreeModel(u.openrouter_model, false),
       deepseek_configured: Boolean((u.deepseek_api_key || '').trim()),
       deepseek_api_key_masked: maskSecret(u.deepseek_api_key || ''),
       deepseek_model: u.deepseek_model || 'deepseek-chat',
@@ -2282,6 +2401,10 @@ export async function handleLocalApi<T = any>(
     if (body.gemini_api_key !== undefined) currentUser.gemini_api_key = String(body.gemini_api_key).trim();
     if (body.gemini_model !== undefined && String(body.gemini_model).trim()) {
       currentUser.gemini_model = String(body.gemini_model).trim();
+    }
+    if (body.openrouter_api_key !== undefined) currentUser.openrouter_api_key = String(body.openrouter_api_key).trim();
+    if (body.openrouter_model !== undefined && String(body.openrouter_model).trim()) {
+      currentUser.openrouter_model = normalizeOpenRouterFreeModel(String(body.openrouter_model), true);
     }
     if (body.deepseek_api_key !== undefined) currentUser.deepseek_api_key = String(body.deepseek_api_key).trim();
     if (body.deepseek_model !== undefined && String(body.deepseek_model).trim()) {
@@ -2313,6 +2436,8 @@ export async function handleLocalApi<T = any>(
       keys: {
         gemini_api_key: currentUser.gemini_api_key || '',
         gemini_model: currentUser.gemini_model || 'gemini-2.5-flash',
+        openrouter_api_key: currentUser.openrouter_api_key || '',
+        openrouter_model: normalizeOpenRouterFreeModel(currentUser.openrouter_model, false),
         deepseek_api_key: currentUser.deepseek_api_key || '',
         deepseek_model: currentUser.deepseek_model || 'deepseek-chat',
         openai_api_key: currentUser.openai_api_key || '',
@@ -2336,6 +2461,32 @@ export async function handleLocalApi<T = any>(
         results.gemini = r.ok ? { status: 'ok', ok: true, message: `Valida (${gm})` } : { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
       } catch (e: any) {
         results.gemini = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
+      }
+    }
+    const ork = (currentUser.openrouter_api_key || '').trim();
+    const orm = (currentUser.openrouter_model || DEFAULT_OPENROUTER_FREE_MODEL).trim() || DEFAULT_OPENROUTER_FREE_MODEL;
+    if (!ork) results.openrouter = { status: 'missing', ok: false, message: 'Non configurata' };
+    else if (!isOpenRouterFreeModel(orm)) {
+      results.openrouter = {
+        status: 'error',
+        ok: false,
+        message: `Modello '${orm}' non gratuito: usa 'openrouter/free' o un modello ':free'.`,
+      };
+    } else {
+      try {
+        const r = await fetch('https://openrouter.ai/api/v1/auth/key', {
+          headers: { Authorization: `Bearer ${ork}` },
+        });
+        if (r.ok) {
+          const j = await r.json();
+          results.openrouter = j?.data?.disabled
+            ? { status: 'error', ok: false, message: 'Chiave OpenRouter disabilitata' }
+            : { status: 'ok', ok: true, message: `Valida (${orm} • solo free)` };
+        } else {
+          results.openrouter = { status: 'error', ok: false, message: `Non valida (HTTP ${r.status})` };
+        }
+      } catch (e: any) {
+        results.openrouter = { status: 'error', ok: false, message: e?.message || 'Errore rete' };
       }
     }
     const dk = (currentUser.deepseek_api_key || '').trim();

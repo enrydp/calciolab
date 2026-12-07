@@ -107,6 +107,8 @@ def seed_initial_data(db: Session) -> None:
                 notify_value_bets=True,
                 gemini_api_key=settings.GEMINI_API_KEY,
                 gemini_model=settings.GEMINI_MODEL,
+                openrouter_api_key=settings.OPENROUTER_API_KEY,
+                openrouter_model=settings.OPENROUTER_MODEL or "openrouter/free",
                 openai_api_key=settings.OPENAI_API_KEY,
                 openai_model=settings.OPENAI_MODEL,
                 deepseek_api_key=settings.DEEPSEEK_API_KEY,

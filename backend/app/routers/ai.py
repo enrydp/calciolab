@@ -12,6 +12,7 @@ from app.schemas import (
     PersonalAiKeysUpdateRequest,
 )
 from app.services.ai_assistant import (
+    DEFAULT_OPENROUTER_FREE_MODEL,
     _get_ordered_ai_providers,
     chat_with_assistant,
     delete_ai_history_item,
@@ -19,6 +20,7 @@ from app.services.ai_assistant import (
     get_ai_quota_status,
     get_or_generate_match_news_summary,
     list_ai_history,
+    normalize_openrouter_free_model,
     parse_bet_slip_image,
     parse_bet_slip_text,
     verify_ai_keys_live,
@@ -45,6 +47,9 @@ def _serialize_personal_keys(user: User) -> dict:
         "gemini_configured": bool((user.gemini_api_key or "").strip()),
         "gemini_api_key_masked": mask_secret(user.gemini_api_key or ""),
         "gemini_model": user.gemini_model or "gemini-2.5-flash",
+        "openrouter_configured": bool((user.openrouter_api_key or "").strip()),
+        "openrouter_api_key_masked": mask_secret(user.openrouter_api_key or ""),
+        "openrouter_model": normalize_openrouter_free_model(user.openrouter_model, strict=False),
         "deepseek_configured": bool((user.deepseek_api_key or "").strip()),
         "deepseek_api_key_masked": mask_secret(user.deepseek_api_key or ""),
         "deepseek_model": user.deepseek_model or "deepseek-chat",
@@ -81,6 +86,13 @@ def update_my_ai_keys(
         user.gemini_api_key = payload.gemini_api_key.strip()
     if payload.gemini_model is not None and payload.gemini_model.strip():
         user.gemini_model = payload.gemini_model.strip()
+    if payload.openrouter_api_key is not None:
+        user.openrouter_api_key = payload.openrouter_api_key.strip()
+    if payload.openrouter_model is not None and payload.openrouter_model.strip():
+        try:
+            user.openrouter_model = normalize_openrouter_free_model(payload.openrouter_model, strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     if payload.deepseek_api_key is not None:
         user.deepseek_api_key = payload.deepseek_api_key.strip()
     if payload.deepseek_model is not None and payload.deepseek_model.strip():
@@ -91,7 +103,7 @@ def update_my_ai_keys(
         user.openai_model = payload.openai_model.strip()
     if payload.ai_provider_preference is not None:
         pref = payload.ai_provider_preference.strip().lower()
-        if pref in ("auto", "gemini", "deepseek", "openai"):
+        if pref in ("auto", "gemini", "openrouter", "deepseek", "openai"):
             user.ai_provider_preference = pref
     if payload.the_odds_api_key is not None:
         user.the_odds_api_key = payload.the_odds_api_key.strip()
@@ -109,6 +121,8 @@ async def test_my_ai_keys(user: User = Depends(get_current_user)):
     results = await verify_ai_keys_live(
         user.gemini_api_key or "",
         user.gemini_model or "gemini-2.5-flash",
+        user.openrouter_api_key or "",
+        user.openrouter_model or DEFAULT_OPENROUTER_FREE_MODEL,
         user.deepseek_api_key or "",
         user.deepseek_model or "deepseek-chat",
         user.openai_api_key or "",
@@ -133,6 +147,8 @@ def export_my_ai_keys_backup(user: User = Depends(get_current_user)):
         "keys": {
             "gemini_api_key": user.gemini_api_key or "",
             "gemini_model": user.gemini_model or "gemini-2.5-flash",
+            "openrouter_api_key": user.openrouter_api_key or "",
+            "openrouter_model": normalize_openrouter_free_model(user.openrouter_model, strict=False),
             "deepseek_api_key": user.deepseek_api_key or "",
             "deepseek_model": user.deepseek_model or "deepseek-chat",
             "openai_api_key": user.openai_api_key or "",
