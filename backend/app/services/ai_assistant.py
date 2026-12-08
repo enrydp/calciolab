@@ -330,6 +330,68 @@ def _check_and_log_ai_call(db: Session, user: User | None, feature: str, provide
     db.commit()
 
 
+def _extract_chat_completion_text(data: dict[str, Any], provider_name: str) -> str:
+    """Estrae in modo sicuro il testo da risposte OpenAI-compatible (OpenRouter, DeepSeek, OpenAI)."""
+    if isinstance(data, dict) and data.get("error") and not data.get("choices"):
+        err = data["error"]
+        err_msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"{provider_name}: {err_msg[:180]}")
+
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices or not isinstance(choices, list):
+        raise RuntimeError(f"{provider_name} ha restituito una risposta senza scelte valide.")
+
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = msg.get("content")
+
+    text = ""
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+            elif isinstance(part, str):
+                chunks.append(part)
+        text = "\n".join(chunks).strip()
+
+    if text:
+        return text
+
+    # Alcuni modelli di ragionamento su OpenRouter/DeepSeek restituiscono content=null
+    # quando esauriscono i max_tokens nella fase di reasoning.
+    reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+    if isinstance(reasoning, str) and reasoning.strip():
+        r_clean = reasoning.strip()
+        # Se nel reasoning c'è comunque un oggetto JSON completo, proviamo a usarlo
+        if "{" in r_clean and "}" in r_clean:
+            s_idx = r_clean.rfind("{")
+            # Cerca il blocco JSON più esterno valido
+            try:
+                _extract_json_object(r_clean)
+                return r_clean
+            except Exception:
+                pass
+            if s_idx != -1:
+                try:
+                    _extract_json_object(r_clean[s_idx:])
+                    return r_clean[s_idx:]
+                except Exception:
+                    pass
+        finish_reason = first.get("finish_reason") or ""
+        used_model = data.get("model") or provider_name
+        raise RuntimeError(
+            f"Il modello '{used_model}' ha restituito contenuto vuoto (ragionamento interrotto: {finish_reason or 'length'}). Riprova o seleziona un altro modello :free nelle Impostazioni."
+        )
+
+    used_model = data.get("model") or provider_name
+    raise RuntimeError(
+        f"Il modello '{used_model}' ha restituito una risposta vuota. Riprova tra qualche secondo o cambia modello nelle Impostazioni."
+    )
+
+
 async def _call_single_provider(
     provider: str,
     api_key: str,
@@ -353,7 +415,7 @@ async def _call_single_provider(
             })
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1500},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2500},
         }
         if not is_gemma:
             payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
@@ -361,7 +423,17 @@ async def _call_single_provider(
             resp = await client.post(url, params={"key": api_key}, json=payload)
             resp.raise_for_status()
             data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            cands = data.get("candidates") or []
+            if not cands:
+                raise RuntimeError("Gemini ha restituito una risposta vuota.")
+            resp_parts = ((cands[0].get("content") or {}).get("parts")) or []
+            # Escludi eventuali parti interne 'thought' di Gemini 2.5
+            non_thought = [p.get("text", "") for p in resp_parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+            all_txt = non_thought or [p.get("text", "") for p in resp_parts if isinstance(p, dict) and p.get("text")]
+            out_txt = "\n".join(all_txt).strip()
+            if not out_txt:
+                raise RuntimeError("Gemini ha restituito testo vuoto.")
+            return out_txt
 
     if provider == "openrouter":
         safe_model = normalize_openrouter_free_model(model, strict=True)
@@ -382,17 +454,31 @@ async def _call_single_provider(
         payload = {
             "model": safe_model,
             "temperature": 0.2,
-            "max_tokens": 1500,
+            "max_tokens": 3000,
+            "reasoning": {"effort": "low"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"].strip()
+        # Su openrouter/free alcuni modelli di ragionamento possono restituire content=null:
+        # ritenta 1 volta per ottenere un modello/risposta valida.
+        max_attempts = 2 if safe_model.lower() == DEFAULT_OPENROUTER_FREE_MODEL else 1
+        last_err: Exception | None = None
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    return _extract_chat_completion_text(data, "OpenRouter")
+                except Exception as exc:
+                    last_err = exc
+                    if attempt + 1 < max_attempts:
+                        logger.warning("OpenRouter tentativo %d fallito (%s), nuovo tentativo...", attempt + 1, exc)
+                        continue
+                    raise
+        raise last_err or RuntimeError("OpenRouter non ha restituito una risposta valida.")
 
     if provider == "deepseek":
         url = "https://api.deepseek.com/chat/completions"
@@ -400,7 +486,7 @@ async def _call_single_provider(
         payload = {
             "model": model or "deepseek-chat",
             "temperature": 0.2,
-            "max_tokens": 1500,
+            "max_tokens": 2048,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -410,7 +496,7 @@ async def _call_single_provider(
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-            return data["choices"][0]["message"]["content"].strip()
+            return _extract_chat_completion_text(data, "DeepSeek")
 
     if provider == "openai":
         url = "https://api.openai.com/v1/chat/completions"
@@ -426,7 +512,7 @@ async def _call_single_provider(
         payload = {
             "model": model or "gpt-4o-mini",
             "temperature": 0.2,
-            "max_tokens": 1500,
+            "max_tokens": 2048,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -436,7 +522,7 @@ async def _call_single_provider(
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-            return data["choices"][0]["message"]["content"].strip()
+            return _extract_chat_completion_text(data, "OpenAI")
 
     raise RuntimeError(f"Provider AI non supportato: {provider}")
 
@@ -2253,6 +2339,13 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
 
     prov_summary = ", ".join(r["provider"] for r in results)
     lg_suffix = f" • {league_name}" if league_name and league_name.upper() != "ALL" else ""
+    if explicit_ids and len(analyzed) <= 2:
+        match_names = ", ".join(f"{a['home_team']} - {a['away_team']}" for a in analyzed)
+        scope_label = f" • {match_names}"
+    else:
+        p_word = "partita" if len(analyzed) == 1 else "partite"
+        scope_label = f" ({len(analyzed)} {p_word}){lg_suffix}"
+
     payload_out = {
         "risk_profile": profile,
         "bankroll": bankroll,
@@ -2263,27 +2356,34 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
         "results": results,
         "consensus_by_match": consensus_by_match,
     }
-    hist = save_ai_history(
-        db=db,
-        user=user,
-        kind="COMPARE_PREDICTIONS",
-        title=f"Confronto {len(results)} AI • {profile} ({len(analyzed)} partite){lg_suffix}",
-        request_data={
-            "risk_profile": profile,
-            "max_picks": effective_max,
-            "bankroll": bankroll,
-            "league_name": league_name or "ALL",
-            "match_ids": explicit_ids,
-            "providers": [r["provider"] for r in results],
-        },
-        response_data=payload_out,
-        provider=f"multi-ai: {prov_summary}",
-    )
+
+    # Salva nello storico solo se almeno 1 AI ha risposto con successo (evita voci vuote/in errore)
+    hist_id = None
+    hist_created_at = _iso_utc(datetime.now(timezone.utc))
+    if any(r["status"] == "ok" for r in results):
+        hist = save_ai_history(
+            db=db,
+            user=user,
+            kind="COMPARE_PREDICTIONS",
+            title=f"Confronto {len(results)} AI • {profile}{scope_label}",
+            request_data={
+                "risk_profile": profile,
+                "max_picks": effective_max,
+                "bankroll": bankroll,
+                "league_name": league_name or "ALL",
+                "match_ids": explicit_ids,
+                "providers": [r["provider"] for r in results],
+            },
+            response_data=payload_out,
+            provider=f"multi-ai: {prov_summary}",
+        )
+        hist_id = hist.id
+        hist_created_at = _iso_utc(hist.created_at)
 
     return {
         **payload_out,
-        "history_id": hist.id,
-        "created_at": _iso_utc(hist.created_at),
+        "history_id": hist_id,
+        "created_at": hist_created_at,
         "requested_by": {
             "id": user.id,
             "username": user.username,
@@ -2433,20 +2533,25 @@ Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake),
         "message": clean_msg,
         "results": results,
     }
-    hist = save_ai_history(
-        db=db,
-        user=user,
-        kind="COMPARE_CHAT",
-        title=f"Confronto {len(results)} AI: {clean_msg[:110]}",
-        request_data={"message": clean_msg, "providers": [r["provider"] for r in results]},
-        response_data=payload_out,
-        provider=f"multi-ai: {prov_summary}",
-    )
+    hist_id = None
+    hist_created_at = _iso_utc(datetime.now(timezone.utc))
+    if any(r["status"] == "ok" for r in results):
+        hist = save_ai_history(
+            db=db,
+            user=user,
+            kind="COMPARE_CHAT",
+            title=f"Confronto {len(results)} AI: {clean_msg[:110]}",
+            request_data={"message": clean_msg, "providers": [r["provider"] for r in results]},
+            response_data=payload_out,
+            provider=f"multi-ai: {prov_summary}",
+        )
+        hist_id = hist.id
+        hist_created_at = _iso_utc(hist.created_at)
 
     return {
         **payload_out,
-        "history_id": hist.id,
-        "created_at": _iso_utc(hist.created_at),
+        "history_id": hist_id,
+        "created_at": hist_created_at,
         "requested_by": {
             "id": user.id,
             "username": user.username,

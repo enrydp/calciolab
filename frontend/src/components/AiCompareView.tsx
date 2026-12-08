@@ -172,12 +172,16 @@ export const AiCompareView: React.FC<Props> = ({
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatResult, setChatResult] = useState<AiCompareChatResponse | null>(initialChatResult);
 
-  // Sincronizza provider selezionati quando cambia la lista disponibile
+  // Sincronizza provider selezionati quando cambia la lista disponibile (includendo subito eventuali nuovi provider configurati)
+  const prevAvailRef = React.useRef<AiProviderId[]>(availableProviders.map((p) => p.provider));
   useEffect(() => {
     const availIds = availableProviders.map((p) => p.provider);
+    const newlyAdded = availIds.filter((id) => !prevAvailRef.current.includes(id));
+    prevAvailRef.current = availIds;
     setSelectedProviders((prev) => {
       const kept = prev.filter((id) => availIds.includes(id));
-      return kept.length > 0 ? kept : availIds;
+      const merged = Array.from(new Set([...kept, ...newlyAdded]));
+      return merged.length > 0 ? merged : availIds;
     });
   }, [availableProviders]);
 

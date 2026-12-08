@@ -451,6 +451,8 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
   useEffect(() => {
     if (subTab === 'chat') {
       endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    } else if (subTab === 'compare') {
+      apiFetch<AiQuotaStatus>('/api/ai/status').then(setQuota).catch(console.error);
     }
   }, [messages, subTab]);
 

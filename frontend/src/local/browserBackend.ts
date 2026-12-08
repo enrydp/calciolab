@@ -1160,30 +1160,57 @@ async function callSingleBrowserEntry(
           { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
         ]
       : userPrompt;
-    const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
-        'X-Title': 'Calcio Lab',
-      },
-      body: JSON.stringify({
-        model: safeModel,
-        temperature: 0.25,
-        max_tokens: 1500,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-      }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`OpenRouter HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+    const maxAttempts = safeModel.toLowerCase() === DEFAULT_OPENROUTER_FREE_MODEL ? 2 : 1;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
+            'X-Title': 'Calcio Lab',
+          },
+          body: JSON.stringify({
+            model: safeModel,
+            temperature: 0.25,
+            max_tokens: 3000,
+            reasoning: { effort: 'low' },
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userContent },
+            ],
+          }),
+        });
+        if (!resp.ok) {
+          const txt = await resp.text();
+          throw new Error(`OpenRouter HTTP ${resp.status}: ${txt.slice(0, 160)}`);
+        }
+        const data = await resp.json();
+        const msg = data?.choices?.[0]?.message || {};
+        const rawContent = msg.content;
+        const text =
+          typeof rawContent === 'string'
+            ? rawContent.trim()
+            : Array.isArray(rawContent)
+            ? rawContent.map((p: any) => (typeof p === 'string' ? p : p?.text || '')).join('\n').trim()
+            : '';
+        if (text) return text;
+        const reasoning = String(msg.reasoning || msg.reasoning_content || '').trim();
+        if (reasoning && reasoning.includes('{') && reasoning.includes('}')) {
+          return reasoning;
+        }
+        throw new Error(
+          `Il modello '${data?.model || safeModel}' ha restituito contenuto vuoto (token esauriti nel ragionamento). Riprova o seleziona un altro modello :free.`
+        );
+      } catch (err) {
+        lastErr = err;
+        if (attempt + 1 < maxAttempts) continue;
+        throw err;
+      }
     }
-    const data = await resp.json();
-    return String(data?.choices?.[0]?.message?.content || '').trim();
+    throw lastErr || new Error('OpenRouter ha restituito una risposta vuota.');
   }
 
   if (provider === 'deepseek') {
@@ -3893,26 +3920,37 @@ Rispondi SOLO con JSON valido:
     };
     const provSummary = results.map((r) => r.provider).join(', ');
     const lgSuffix = leagueFilter && leagueFilter.toUpperCase() !== 'ALL' ? ` • ${leagueFilter}` : '';
-    const hist = recordAiHistory(
-      'COMPARE_PREDICTIONS',
-      `Confronto ${results.length} AI • ${profile} (${poolMatches.length} partite)${lgSuffix}`,
-      {
-        risk_profile: profile,
-        max_picks: effectiveMax,
-        bankroll,
-        league_name: leagueFilter || 'ALL',
-        match_ids: explicitIds,
-        providers: results.map((r) => r.provider),
-      },
-      payloadOut,
-      `multi-ai: ${provSummary}`
-    );
+    const scopeLabel =
+      explicitIds.length > 0 && poolMatches.length <= 2
+        ? ` • ${poolMatches.map((m) => `${m.home_team} - ${m.away_team}`).join(', ')}`
+        : ` (${poolMatches.length} ${poolMatches.length === 1 ? 'partita' : 'partite'})${lgSuffix}`;
+    let hist: AiHistoryItem | null = null;
+    if (results.some((r) => r.status === 'ok')) {
+      hist = recordAiHistory(
+        'COMPARE_PREDICTIONS',
+        `Confronto ${results.length} AI • ${profile}${scopeLabel}`,
+        {
+          risk_profile: profile,
+          max_picks: effectiveMax,
+          bankroll,
+          league_name: leagueFilter || 'ALL',
+          match_ids: explicitIds,
+          providers: results.map((r) => r.provider),
+        },
+        payloadOut,
+        `multi-ai: ${provSummary}`
+      );
+    }
 
     return {
       ...payloadOut,
-      history_id: hist.id,
-      created_at: hist.created_at,
-      requested_by: hist.user,
+      history_id: hist?.id,
+      created_at: hist?.created_at || new Date().toISOString(),
+      requested_by: hist?.user || {
+        id: currentUser.id,
+        username: currentUser.username,
+        avatar_color: currentUser.avatar_color || '#10b981',
+      },
       quota: getAiQuota(db, currentUser),
     } as AiComparePredictionsResponse as T;
   }
@@ -4009,19 +4047,26 @@ Rispondi in italiano in modo chiaro e conciso basandoti solo sui dati forniti.`;
 
     const payloadOut = { message: msg, results };
     const provSummary = results.map((r) => r.provider).join(', ');
-    const hist = recordAiHistory(
-      'COMPARE_CHAT',
-      `Confronto ${results.length} AI: ${msg.slice(0, 110)}`,
-      { message: msg, providers: results.map((r) => r.provider) },
-      payloadOut,
-      `multi-ai: ${provSummary}`
-    );
+    let hist: AiHistoryItem | null = null;
+    if (results.some((r) => r.status === 'ok')) {
+      hist = recordAiHistory(
+        'COMPARE_CHAT',
+        `Confronto ${results.length} AI: ${msg.slice(0, 110)}`,
+        { message: msg, providers: results.map((r) => r.provider) },
+        payloadOut,
+        `multi-ai: ${provSummary}`
+      );
+    }
 
     return {
       ...payloadOut,
-      history_id: hist.id,
-      created_at: hist.created_at,
-      requested_by: hist.user,
+      history_id: hist?.id,
+      created_at: hist?.created_at || new Date().toISOString(),
+      requested_by: hist?.user || {
+        id: currentUser.id,
+        username: currentUser.username,
+        avatar_color: currentUser.avatar_color || '#10b981',
+      },
       quota: getAiQuota(db, currentUser),
     } as AiCompareChatResponse as T;
   }
