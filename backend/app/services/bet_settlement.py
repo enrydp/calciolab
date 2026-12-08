@@ -9,11 +9,14 @@ from typing import Any
 import httpx
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import Bet, Match, Notification, User
 from app.services.analytics import compute_bet_profit, compute_clv_pct, lookup_market_closing_line
 from app.services.data_sync import (
     LEAGUES,
+    _get_cache,
     _resolve_live_keys,
+    _set_cache,
     _to_utc,
     request_the_odds_api_with_failover,
     resolve_odds_api_candidates,
@@ -726,14 +729,27 @@ async def auto_settle_pending_bets(
                         still_missing = True
                         break
                 if still_missing:
-                    od_res, rec_slot = await _fetch_scores_the_odds_api(
-                        client, odds_candidates, leagues_needed, is_personal=odds_is_personal
-                    )
-                    if not odds_is_personal and rec_slot is not None:
-                        set_active_group_odds_slot(db, rec_slot)
-                    if od_res:
-                        remote_results.extend(od_res)
-                        sources_used.append("The Odds API")
+                    cooldown_min = max(15, int(settings.ODDS_SCORES_COOLDOWN_MINUTES))
+                    eligible_score_leagues = {
+                        code for code in leagues_needed if not _get_cache(db, f"the_odds_api_scores_{code}")
+                    }
+                    if eligible_score_leagues:
+                        od_res, rec_slot = await _fetch_scores_the_odds_api(
+                            client, odds_candidates, eligible_score_leagues, is_personal=odds_is_personal
+                        )
+                        for code in eligible_score_leagues:
+                            _set_cache(
+                                db,
+                                f"the_odds_api_scores_{code}",
+                                "the_odds_api_scores",
+                                {"checked": True},
+                                ttl_minutes=cooldown_min,
+                            )
+                        if not odds_is_personal and rec_slot is not None:
+                            set_active_group_odds_slot(db, rec_slot)
+                        if od_res:
+                            remote_results.extend(od_res)
+                            sources_used.append("The Odds API")
 
     settled_bets: list[dict[str, Any]] = []
 

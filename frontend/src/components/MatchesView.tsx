@@ -127,7 +127,7 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
       setPlayedCount(data.played_count ?? 0);
       setSyncStatus(data.sync_status);
 
-      // Se la chiave The Odds API è attiva ma in lista ci sono ancora solo partite Demo, sincronizza automaticamente
+      // Se la chiave The Odds API è attiva ma in lista ci sono ancora solo partite Demo, sincronizza automaticamente (rispettando la cache)
       if (
         !autoSyncedOnce &&
         data.sync_status?.odds_api_configured &&
@@ -135,7 +135,7 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
         data.matches.every((m) => m.is_demo)
       ) {
         setAutoSyncedOnce(true);
-        handleSync();
+        handleSync(false, 'ALL');
       }
     } catch (err) {
       console.error(err);
@@ -148,26 +148,37 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
     loadMatches();
   }, [league, onlyValue, minEdge, includePlayed]);
 
-  const handleSync = async () => {
+  const currentLeagueLabel =
+    LEAGUES.find((l) => l.code === league)?.label || 'Tutti i Campionati';
+
+  const handleSync = async (force = true, targetLeague: string = league) => {
     setSyncing(true);
     setSyncMsg(null);
     try {
-      const res = await apiFetch<any>('/api/matches/sync?force=true', { method: 'POST' });
+      const qs = new URLSearchParams({ force: String(force) });
+      if (targetLeague && targetLeague !== 'ALL') {
+        qs.set('league', targetLeague);
+      }
+      const res = await apiFetch<any>(`/api/matches/sync?${qs.toString()}`, { method: 'POST' });
       setSyncStatus(res.sync_status);
       const updated = res.odds?.matches_updated ?? 0;
       const errList: string[] = res.odds?.errors || [];
       if (res.odds?.message) {
         setSyncMsg(res.odds.message);
       } else if (updated > 0) {
+        const scopeText =
+          targetLeague && targetLeague !== 'ALL'
+            ? ` (${LEAGUES.find((l) => l.code === targetLeague)?.label || targetLeague})`
+            : '';
         setSyncMsg(
-          `Scaricate ${updated} partite reali da The Odds API` +
+          `Scaricate ${updated} partite reali${scopeText} da The Odds API` +
             (res.stats?.teams_updated ? ` • ${res.stats.teams_updated} squadre aggiornate` : '') +
             (errList.length ? ` (avvisi: ${errList.slice(0, 2).join('; ')})` : '.')
         );
       } else if (errList.length) {
         setSyncMsg(`Nessuna partita reale scaricata: ${errList.join('; ')}`);
       } else {
-        setSyncMsg('Sincronizzazione completata, nessuna partita trovata nei campionati monitorati.');
+        setSyncMsg('Sincronizzazione completata: nessuna partita in programma nei prossimi giorni per il filtro selezionato (0 crediti).');
       }
       const params = new URLSearchParams({
         league,
@@ -374,7 +385,9 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
           <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
             <span className="inline-flex items-center gap-1">
               <Clock className="w-3.5 h-3.5 text-emerald-400" />
-              Auto-aggiornamento con cache: ogni {syncStatus?.sync_interval_minutes ?? 15} min
+              Auto-sync smart: ogni {Math.round((syncStatus?.sync_interval_minutes ?? 240) / 60)}h (
+              {syncStatus?.odds_prematch_interval_minutes ?? 60}m pre-match • pausa{' '}
+              {syncStatus?.odds_quiet_hours ?? '00:00-08:00'})
             </span>
             <span className="inline-flex items-center gap-1">
               <Flame className="w-3.5 h-3.5 text-amber-400" />
@@ -397,12 +410,21 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
         </div>
 
         <button
-          onClick={handleSync}
+          onClick={() => handleSync(true, league)}
           disabled={syncing}
+          title={
+            league !== 'ALL'
+              ? `Aggiorna solo ${currentLeagueLabel} (2 crediti invece di 12)`
+              : 'Aggiorna tutti i campionati con partite nei prossimi 5 giorni'
+          }
           className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold transition shadow"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-          {syncing ? 'Aggiornamento...' : 'Aggiorna Quote'}
+          {syncing
+            ? 'Aggiornamento...'
+            : league !== 'ALL'
+            ? `Aggiorna ${currentLeagueLabel}`
+            : 'Aggiorna Tutti'}
         </button>
       </div>
 

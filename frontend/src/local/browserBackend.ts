@@ -217,6 +217,8 @@ interface BrowserDb {
   aiHistory: AiHistoryItem[];
   newsCache: Record<number, StoredNews>;
   bttsCache?: Record<number, number>;
+  oddsLeagueCache?: Record<string, number>;
+  oddsScoresCache?: Record<string, number>;
   syncMeta: {
     odds_last_sync: string | null;
     odds_next_sync: string | null;
@@ -949,7 +951,10 @@ function getSyncStatus(db: BrowserDb, user?: StoredUser | null): SyncStatus {
       db.settings.api_football_key.trim()
   );
   return {
-    sync_interval_minutes: 15,
+    sync_interval_minutes: 240,
+    odds_prematch_interval_minutes: 60,
+    odds_quiet_hours: '00:00-08:00',
+    odds_lookahead_days: 5,
     odds_api_configured: hasOdds,
     odds_api_keys_count: candidates.length,
     odds_api_active_slot: !hasOdds || isPersonal ? null : normalizeGroupOddsActiveSlot(db.settings),
@@ -1538,7 +1543,7 @@ async function syncBttsForMatchesBrowser(
   matches: StoredMatch[],
   user?: StoredUser | null,
   force = false,
-  cacheMinutes = 120
+  cacheMinutes = 360
 ): Promise<any> {
   const { candidates, isPersonal } = resolveOddsCandidatesBrowser(db, user);
   if (!candidates.length) {
@@ -1547,7 +1552,6 @@ async function syncBttsForMatchesBrowser(
   if (!db.bttsCache) db.bttsCache = {};
   const sportByCode = new Map(LEAGUES.map((l) => [l.code, l.odds_sport]));
   const now = Date.now();
-  const ttlMs = cacheMinutes * 60_000;
   let fetchedMatches = 0;
   let cachedMatches = 0;
   let snapshotsAdded = 0;
@@ -1557,11 +1561,16 @@ async function syncBttsForMatchesBrowser(
 
   for (const m of matches) {
     if (m.is_demo || !m.external_id.startsWith('oddsapi_')) continue;
-    if (m.status === 'FINISHED' || Date.parse(m.commence_time) <= now) continue;
+    const commenceMs = Date.parse(m.commence_time);
+    if (m.status === 'FINISHED' || commenceMs <= now) continue;
     const sport = sportByCode.get(m.league_code);
     if (!sport) continue;
     const eventId = m.external_id.slice('oddsapi_'.length);
     if (!eventId) continue;
+
+    // Cache adattiva: 90 min se la partita inizia entro 2 ore, altrimenti 6 ore
+    const isImminent = commenceMs - now <= 2 * 3600_000;
+    const effTtlMs = Math.min(cacheMinutes, isImminent ? 90 : cacheMinutes) * 60_000;
 
     const cachedUntil = db.bttsCache[m.id] || 0;
     if (!force && cachedUntil > now) {
@@ -1624,7 +1633,7 @@ async function syncBttsForMatchesBrowser(
         }
       }
       if (addedForMatch > 0) fetchedMatches += 1;
-      db.bttsCache[m.id] = now + (addedForMatch > 0 ? ttlMs : 60 * 60_000);
+      db.bttsCache[m.id] = now + (addedForMatch > 0 ? effTtlMs : 60 * 60_000);
     } catch {
       // ignore network error
     }
@@ -1644,7 +1653,11 @@ async function syncBttsForMatchesBrowser(
   };
 }
 
-async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Promise<any> {
+async function syncOddsFromBrowser(
+  db: BrowserDb,
+  user?: StoredUser | null,
+  options?: { force?: boolean; leagueCode?: string | null }
+): Promise<any> {
   const { candidates, isPersonal } = resolveOddsCandidatesBrowser(db, user);
   if (!candidates.length) {
     return {
@@ -1655,7 +1668,42 @@ async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Pro
     };
   }
 
+  const force = Boolean(options?.force);
+  const reqLeague = (options?.leagueCode || '').trim().toUpperCase();
+  const targetLeagues =
+    reqLeague && reqLeague !== 'ALL' ? LEAGUES.filter((l) => l.code === reqLeague) : [...LEAGUES];
+  const activeLeagues = targetLeagues.length ? targetLeagues : [...LEAGUES];
+
+  if (!db.oddsLeagueCache) db.oddsLeagueCache = {};
   const now = new Date();
+  const nowMs = now.getTime();
+  const leagueEffectiveTtlMs = (code: string): number => {
+    const hasImminent = db.matches.some((m) => {
+      if (m.is_demo || m.status === 'FINISHED' || m.league_code !== code) return false;
+      const diff = Date.parse(m.commence_time) - nowMs;
+      return diff >= -15 * 60_000 && diff <= 3 * 3600_000;
+    });
+    return (hasImminent ? 60 : 240) * 60_000;
+  };
+
+  const leaguesToFetch = activeLeagues.filter((lg) => {
+    if (force) return true;
+    const cachedAt = db.oddsLeagueCache?.[lg.code] || 0;
+    return cachedAt + leagueEffectiveTtlMs(lg.code) <= nowMs;
+  });
+
+  if (!leaguesToFetch.length) {
+    return {
+      source: 'the_odds_api',
+      status: 'cached',
+      matches_updated: 0,
+      requests_remaining: db.syncMeta.odds_requests_remaining,
+      requests_used: db.syncMeta.odds_requests_used,
+      message: 'Quote servite dalla cache (refresh ogni 4h, 60 min nel pre-match).',
+    };
+  }
+
+  const commenceTimeTo = new Date(nowMs + 5 * 24 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
   let matchesUpdated = 0;
   let snapshotsAdded = 0;
   let reqRemaining: number | null = null;
@@ -1663,7 +1711,7 @@ async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Pro
   const errors: string[] = [];
   const exhaustedSlots = new Set<number>();
 
-  for (const lg of LEAGUES) {
+  for (const lg of leaguesToFetch) {
     if (!isPersonal && candidates.every((c) => c.slot !== null && exhaustedSlots.has(c.slot))) {
       errors.push(`${lg.name}: tutte le chiavi The Odds API del gruppo hanno esaurito i crediti`);
       continue;
@@ -1674,7 +1722,7 @@ async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Pro
         (key) =>
           `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/odds/?apiKey=${encodeURIComponent(
             key
-          )}&regions=eu&markets=h2h,totals&oddsFormat=decimal`,
+          )}&regions=eu&markets=h2h,totals&oddsFormat=decimal&commenceTimeTo=${encodeURIComponent(commenceTimeTo)}`,
         candidates,
         exhaustedSlots,
         isPersonal
@@ -1685,6 +1733,7 @@ async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Pro
         errors.push(`${lg.name}: HTTP ${resp ? resp.status : 'N/A'}`);
         continue;
       }
+      db.oddsLeagueCache[lg.code] = nowMs;
       const events: any[] = await resp.json();
       for (const ev of events.slice(0, 10)) {
         const extId = `oddsapi_${ev.id}`;
@@ -1767,7 +1816,7 @@ async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Pro
   }
 
   db.syncMeta.odds_last_sync = now.toISOString();
-  db.syncMeta.odds_next_sync = new Date(now.getTime() + 15 * 60_000).toISOString();
+  db.syncMeta.odds_next_sync = new Date(now.getTime() + 240 * 60_000).toISOString();
   db.syncMeta.odds_requests_remaining = reqRemaining;
   db.syncMeta.odds_requests_used = reqUsed;
   saveDb(db);
@@ -2165,7 +2214,9 @@ export async function handleLocalApi<T = any>(
   }
 
   if (path === '/api/matches/sync' && method === 'POST') {
-    const odds = await syncOddsFromBrowser(db, currentUser);
+    const force = qp.get('force') === 'true';
+    const leagueCode = qp.get('league');
+    const odds = await syncOddsFromBrowser(db, currentUser, { force, leagueCode });
     const stats = await syncStatsFromBrowser(db);
     return { odds, stats, new_value_bet_alerts: 0, sync_status: getSyncStatus(db, currentUser) } as T;
   }
@@ -2225,7 +2276,7 @@ export async function handleLocalApi<T = any>(
     const force = qp.get('force') === 'true';
     const match = db.matches.find((m) => m.id === matchId);
     if (!match) throw new ApiError(404, 'Partita non trovata.');
-    const bttsSync = await syncBttsForMatchesBrowser(db, [match], currentUser, force, 120);
+    const bttsSync = await syncBttsForMatchesBrowser(db, [match], currentUser, force, 360);
     return {
       btts_sync: bttsSync,
       match: buildMatchAnalysis(db, match, 1.0),
@@ -2486,13 +2537,16 @@ export async function handleLocalApi<T = any>(
     }
     if (espnFoundAny) sourcesUsed.push('ESPN');
 
-    // 2. The Odds API /scores se configurata e utile
+    // 2. The Odds API /scores se configurata e utile (con cooldown 60 min per lega)
     const { candidates: oddsCandidates, isPersonal: oddsIsPersonal } = resolveOddsCandidatesBrowser(db, currentUser);
     if (oddsCandidates.length && !remoteResults.length) {
+      if (!db.oddsScoresCache) db.oddsScoresCache = {};
+      const scoresNowMs = Date.now();
       let odFoundAny = false;
       const exhaustedSlots = new Set<number>();
       for (const lg of LEAGUES) {
         if (!leaguesNeeded.has(lg.code)) continue;
+        if ((db.oddsScoresCache[lg.code] || 0) > scoresNowMs) continue;
         if (!oddsIsPersonal && oddsCandidates.every((c) => c.slot !== null && exhaustedSlots.has(c.slot))) break;
         try {
           const { resp } = await fetchOddsApiWithFailoverBrowser(
@@ -2505,6 +2559,7 @@ export async function handleLocalApi<T = any>(
             exhaustedSlots,
             oddsIsPersonal
           );
+          db.oddsScoresCache[lg.code] = scoresNowMs + 60 * 60_000;
           if (!resp || !resp.ok) continue;
           const events: any[] = await resp.json();
           for (const ev of events) {
@@ -3623,8 +3678,10 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     }
 
     if (body.include_btts !== false && poolMatches.length > 0) {
-      const bttsScope = explicitIds.length > 0 ? poolMatches : poolMatches.slice(0, Math.min(6, Math.max(effectiveMax, 5)));
-      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 120);
+      const nearPool = poolMatches.filter((m) => Date.parse(m.commence_time) <= nowMs + 72 * 3600_000);
+      const bttsAutoBase = nearPool.length ? nearPool : poolMatches;
+      const bttsScope = explicitIds.length > 0 ? poolMatches : bttsAutoBase.slice(0, Math.min(4, Math.max(effectiveMax, 3)));
+      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 360);
     }
 
     const cfgMap = {
@@ -3937,8 +3994,10 @@ Rispondi SOLO con JSON valido:
     poolMatches = poolMatches.slice(0, 12);
 
     if (body.include_btts !== false && poolMatches.length > 0) {
-      const bttsScope = explicitIds.length > 0 ? poolMatches : poolMatches.slice(0, Math.min(6, Math.max(effectiveMax, 5)));
-      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 120);
+      const nearPool = poolMatches.filter((m) => Date.parse(m.commence_time) <= nowMs + 72 * 3600_000);
+      const bttsAutoBase = nearPool.length ? nearPool : poolMatches;
+      const bttsScope = explicitIds.length > 0 ? poolMatches : bttsAutoBase.slice(0, Math.min(4, Math.max(effectiveMax, 3)));
+      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 360);
     }
 
     const cfgMap = {

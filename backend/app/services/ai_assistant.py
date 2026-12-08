@@ -1137,9 +1137,9 @@ async def _ensure_btts_for_ai_scope(
     user: User,
     league_name: str | None,
     explicit_ids: list[int],
-    max_auto: int = 6,
+    max_auto: int = 4,
 ) -> dict[str, Any]:
-    """Scarica on-demand (con cache 2h) le quote reali BTTS solo per le partite nel perimetro della richiesta AI."""
+    """Scarica on-demand (con cache adattiva 6h / 90m pre-match) le quote reali BTTS solo per le partite nel perimetro della richiesta AI."""
     now = datetime.now(timezone.utc)
     if explicit_ids:
         target_matches = db.query(Match).filter(Match.id.in_(explicit_ids)).all()
@@ -1153,11 +1153,14 @@ async def _ensure_btts_for_ai_scope(
         if league_name and league_name.strip() and league_name.upper() != "ALL":
             t_low = league_name.strip().lower()
             all_up = [m for m in all_up if (m.league_name or "").lower() == t_low]
-        target_matches = all_up[: max(1, min(6, max_auto))]
+        near_horizon = now + timedelta(hours=72)
+        near_matches = [m for m in all_up if (m.commence_time.replace(tzinfo=timezone.utc) if m.commence_time.tzinfo is None else m.commence_time) <= near_horizon]
+        pool = near_matches if near_matches else all_up
+        target_matches = pool[: max(1, min(4, max_auto))]
     if not target_matches:
         return {"status": "skipped", "fetched_matches": 0, "cached_matches": 0}
     try:
-        return await sync_btts_odds_for_matches(db, target_matches, user=user, force=False, cache_minutes=120)
+        return await sync_btts_odds_for_matches(db, target_matches, user=user, force=False)
     except Exception as exc:
         logger.warning("Sincronizzazione BTTS on-demand saltata: %s", exc)
         return {"status": "error", "fetched_matches": 0, "cached_matches": 0}

@@ -670,6 +670,88 @@ def run_tests():
             assert r_rm1.json()["the_odds_api_configured_count"] == 3
             assert r_rm1.json()["the_odds_api_active_slot"] == 3
 
+            # 12. Ottimizzazioni consumo crediti The Odds API (quiet hours, TTL adattivo, sync per singolo campionato + commenceTimeTo)
+            from app.config import settings as app_settings
+            from app.services.data_sync import (
+                get_league_effective_ttl_minutes,
+                is_in_odds_quiet_hours,
+                sync_odds_from_the_odds_api,
+            )
+
+            db_opt = SessionLocal()
+            orig_sync_interval = app_settings.SYNC_INTERVAL_MINUTES
+            app_settings.SYNC_INTERVAL_MINUTES = 240
+            try:
+                night_dt = datetime(2026, 4, 15, 2, 0, tzinfo=timezone.utc)  # 04:00 Europe/Rome
+                day_dt = datetime(2026, 4, 15, 13, 0, tzinfo=timezone.utc)  # 15:00 Europe/Rome
+                assert is_in_odds_quiet_hours(db_opt, now=night_dt) is True
+                assert is_in_odds_quiet_hours(db_opt, now=day_dt) is False
+
+                # Di base (nessuna partita reale imminente) TTL = 240 min
+                assert get_league_effective_ttl_minutes(db_opt, "SA", now=day_dt) == 240
+
+                # Con partita reale in partenza entro 2 ore, TTL adattivo scende a 60 min (e quiet hours si disattiva)
+                imminent_match = Match(
+                    external_id="oddsapi_test_imminent_1",
+                    league_code="SA",
+                    league_name="Serie A",
+                    home_team="Inter",
+                    away_team="Napoli",
+                    commence_time=day_dt + timedelta(minutes=90),
+                    status="SCHEDULED",
+                    is_demo=False,
+                )
+                db_opt.add(imminent_match)
+                db_opt.commit()
+                assert get_league_effective_ttl_minutes(db_opt, "SA", now=day_dt) == 60
+                assert get_league_effective_ttl_minutes(db_opt, "PL", now=day_dt) == 240
+                db_opt.delete(imminent_match)
+                db_opt.commit()
+
+                # Verifica sync per singola lega ("SA"): chiama solo soccer_italy_serie_a con commenceTimeTo,
+                # e una seconda chiamata non forzata usa la cache con 0 chiamate HTTP.
+                captured_urls: list[str] = []
+
+                class _FakeAsyncClient:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *args):
+                        return False
+
+                    async def get(self, url, params=None):
+                        captured_urls.append(f"{url}|{params.get('commenceTimeTo', '') if params else ''}")
+                        return httpx.Response(
+                            200,
+                            json=[],
+                            headers={"x-requests-remaining": "490", "x-requests-used": "10"},
+                        )
+
+                orig_async_client = httpx.AsyncClient
+                httpx.AsyncClient = _FakeAsyncClient
+                try:
+                    r_sync1 = asyncio.run(
+                        sync_odds_from_the_odds_api(db_opt, force=False, league_codes=["SA"])
+                    )
+                    assert r_sync1["status"] == "synced"
+                    assert len(captured_urls) == 1
+                    assert "soccer_italy_serie_a" in captured_urls[0]
+                    assert captured_urls[0].endswith("Z")
+
+                    r_sync2 = asyncio.run(
+                        sync_odds_from_the_odds_api(db_opt, force=False, league_codes=["SA"])
+                    )
+                    assert r_sync2["status"] == "cached"
+                    assert len(captured_urls) == 1  # 0 nuove chiamate HTTP!
+                finally:
+                    httpx.AsyncClient = orig_async_client
+            finally:
+                app_settings.SYNC_INTERVAL_MINUTES = orig_sync_interval
+                db_opt.close()
+
             # Pulizia finale chiavi fittizie
             client.patch(
                 "/api/group/settings",

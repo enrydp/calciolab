@@ -24,16 +24,19 @@ logger = logging.getLogger("calciolab")
 
 async def _background_sync_loop():
     """
-    Job periodico ogni SYNC_INTERVAL_MINUTES (default 15 min) con cache su DB
-    per aggiornare quote, statistiche e notifiche value bet senza sprecare chiamate.
+    Job periodico leggero (tick ogni 30 min) con cache adattiva su DB per rimanere
+    entro ~2.000 crediti/mese su The Odds API senza perdere affidabilità:
+    - pausa notturna 00:00–08:00 (0 crediti se nessuna partita inizia entro 2h)
+    - refresh ogni 4h di base, ogni 60 min solo sui campionati con partita entro 3h
+    - finestra 5 giorni (0 crediti sui campionati senza turno imminente)
     """
-    interval_sec = max(60, settings.SYNC_INTERVAL_MINUTES * 60)
+    tick_sec = min(30 * 60, max(60, settings.SYNC_INTERVAL_MINUTES * 60))
     while True:
         try:
             db = SessionLocal()
             try:
                 if settings.has_odds_api:
-                    await sync_odds_from_the_odds_api(db, force=False)
+                    await sync_odds_from_the_odds_api(db, force=False, respect_quiet_hours=True)
                 if settings.has_stats_api:
                     await sync_stats_from_football_api(db, force=False)
                 # Notifiche automatiche value bet (solo partite ancora da giocare)
@@ -67,7 +70,7 @@ async def _background_sync_loop():
             break
         except Exception as exc:
             logger.warning("Errore nel ciclo di aggiornamento automatico: %s", exc)
-        await asyncio.sleep(interval_sec)
+        await asyncio.sleep(tick_sec)
 
 
 @asynccontextmanager

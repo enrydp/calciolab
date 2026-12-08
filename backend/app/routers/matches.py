@@ -73,10 +73,12 @@ def sync_status(db: Session = Depends(get_db), user: User = Depends(get_current_
 @router.post("/sync")
 async def trigger_sync(
     force: bool = Query(default=False),
+    league: str | None = Query(default=None),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    odds_res = await sync_odds_from_the_odds_api(db, force=force, user=user)
+    league_codes = [league.strip().upper()] if league and league.strip().upper() != "ALL" else None
+    odds_res = await sync_odds_from_the_odds_api(db, force=force, user=user, league_codes=league_codes)
     stats_res = await sync_stats_from_football_api(db, force=force, user=user)
 
     # Verifica nuove value bet per notifiche (solo partite ancora da giocare)
@@ -196,7 +198,7 @@ async def sync_match_btts(
     match = db.query(Match).filter(Match.id == match_id).first()
     if not match:
         raise HTTPException(status_code=404, detail="Partita non trovata.")
-    sync_res = await sync_btts_odds_for_matches(db, [match], user=user, force=force, cache_minutes=120)
+    sync_res = await sync_btts_odds_for_matches(db, [match], user=user, force=force)
     snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
     all_stats = db.query(TeamStats).all()
     return {

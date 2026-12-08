@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 import httpx
 from sqlalchemy.orm import Session
 
@@ -301,14 +302,87 @@ async def verify_live_data_keys(
     return results
 
 
+def _get_rome_hour(now_utc: datetime) -> int:
+    try:
+        return now_utc.astimezone(ZoneInfo("Europe/Rome")).hour
+    except Exception:
+        # Fallback CET (UTC+1) se tzdata non è disponibile sull'host
+        return now_utc.astimezone(timezone(timedelta(hours=1))).hour
+
+
+def _league_has_imminent_match(db: Session, league_code: str | None, now: datetime, window_hours: int) -> bool:
+    q = db.query(Match).filter(Match.is_demo.is_(False), Match.status != "FINISHED")
+    if league_code:
+        q = q.filter(Match.league_code == league_code)
+    cutoff = now + timedelta(hours=max(1, window_hours))
+    for m in q.all():
+        ct = _to_utc(m.commence_time)
+        if now - timedelta(minutes=15) <= ct <= cutoff:
+            return True
+    return False
+
+
+def is_in_odds_quiet_hours(db: Session, now: datetime | None = None) -> bool:
+    """
+    Restituisce True nella fascia notturna (default 00:00–08:00 Europe/Rome)
+    quando nessuna partita reale inizia entro le prossime 2 ore.
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    start_h = int(settings.ODDS_QUIET_START_HOUR) % 24
+    end_h = int(settings.ODDS_QUIET_END_HOUR) % 24
+    if start_h == end_h:
+        return False
+    cur_h = _get_rome_hour(now_utc)
+    if start_h < end_h:
+        in_window = start_h <= cur_h < end_h
+    else:
+        in_window = cur_h >= start_h or cur_h < end_h
+    if not in_window:
+        return False
+    return not _league_has_imminent_match(db, None, now_utc, window_hours=2)
+
+
+def get_league_effective_ttl_minutes(db: Session, league_code: str, now: datetime | None = None) -> int:
+    """
+    TTL adattivo per campionato:
+    - 60 min se il campionato ha almeno una partita in partenza entro 3 ore (pre-match & closing line)
+    - SYNC_INTERVAL_MINUTES (default 240 min = 4 ore) negli altri casi
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    base_ttl = max(15, int(settings.SYNC_INTERVAL_MINUTES))
+    prematch_ttl = max(15, int(settings.ODDS_PREMATCH_INTERVAL_MINUTES))
+    if prematch_ttl < base_ttl and _league_has_imminent_match(
+        db, league_code, now_utc, window_hours=int(settings.ODDS_PREMATCH_WINDOW_HOURS)
+    ):
+        return prematch_ttl
+    return base_ttl
+
+
+def _is_league_cache_fresh(db: Session, league_code: str, now: datetime) -> tuple[bool, ApiCache | None, int]:
+    eff_ttl = get_league_effective_ttl_minutes(db, league_code, now)
+    row = db.query(ApiCache).filter(ApiCache.cache_key == f"the_odds_api_league_{league_code}").first()
+    if not row:
+        return False, None, eff_ttl
+    fetched = _to_utc(row.fetched_at)
+    if fetched + timedelta(minutes=eff_ttl) > now:
+        return True, row, eff_ttl
+    return False, row, eff_ttl
+
+
 async def sync_odds_from_the_odds_api(
-    db: Session, force: bool = False, user: User | None = None
+    db: Session,
+    force: bool = False,
+    user: User | None = None,
+    league_codes: list[str] | None = None,
+    respect_quiet_hours: bool = False,
 ) -> dict[str, Any]:
     """
     Scarica le quote in tempo reale da The Odds API (regione EU, mercati h2h e totals)
-    con caching a 15 minuti per non esaurire le chiamate del piano gratuito.
-    Usa prima la chiave personale dell'utente (se configurata) e in fallback il pool
-    di chiavi del gruppo (fino a 4, con failover automatico a esaurimento crediti).
+    con budget ottimizzato (~2.000 crediti/mese senza perdere affidabilità):
+    - cache adattiva per singolo campionato (4h di base, 60 min se una partita inizia entro 3h)
+    - pausa notturna automatica (00:00–08:00 ora italiana) se nessuna partita inizia entro 2h
+    - finestra commenceTimeTo a 5 giorni (0 crediti per i campionati fermi o senza turno)
+    - failover automatico tra le chiavi del gruppo (fino a 4)
     """
     candidates, is_personal = resolve_odds_api_candidates(user)
     if not candidates:
@@ -319,22 +393,53 @@ async def sync_odds_from_the_odds_api(
             "matches_updated": 0,
         }
 
-    cache_key = "the_odds_api_all_leagues"
-    if not force:
-        cached = _get_cache(db, cache_key)
-        if cached:
-            return {
-                "source": "the_odds_api",
-                "status": "cached",
-                "fetched_at": cached.fetched_at.isoformat(),
-                "expires_at": cached.expires_at.isoformat(),
-                "requests_remaining": cached.requests_remaining,
-                "requests_used": cached.requests_used,
-                "active_key_slot": None if is_personal else settings.THE_ODDS_API_ACTIVE_SLOT,
-                "message": "Quote servite dalla cache (aggiornamento ogni 15 minuti).",
-            }
-
     now = datetime.now(timezone.utc)
+    if respect_quiet_hours and not force and is_in_odds_quiet_hours(db, now):
+        main_cache = db.query(ApiCache).filter(ApiCache.cache_key == "the_odds_api_all_leagues").first()
+        return {
+            "source": "the_odds_api",
+            "status": "quiet_hours",
+            "fetched_at": main_cache.fetched_at.isoformat() if main_cache else None,
+            "requests_remaining": main_cache.requests_remaining if main_cache else None,
+            "requests_used": main_cache.requests_used if main_cache else None,
+            "active_key_slot": None if is_personal else settings.THE_ODDS_API_ACTIVE_SLOT,
+            "message": f"Pausa notturna attiva ({settings.ODDS_QUIET_START_HOUR:02d}:00–{settings.ODDS_QUIET_END_HOUR:02d}:00): nessun credito consumato.",
+            "matches_updated": 0,
+        }
+
+    normalized_codes = [c.strip().upper() for c in (league_codes or []) if c and c.strip().upper() != "ALL"]
+    target_leagues = [lg for lg in LEAGUES if not normalized_codes or lg["code"] in normalized_codes]
+    if not target_leagues:
+        target_leagues = list(LEAGUES)
+
+    cache_key = "the_odds_api_all_leagues"
+    leagues_to_fetch: list[tuple[dict[str, Any], int]] = []
+    skipped_cached_leagues: list[str] = []
+    for lg in target_leagues:
+        is_fresh, _row, eff_ttl = _is_league_cache_fresh(db, lg["code"], now)
+        if not force and is_fresh:
+            skipped_cached_leagues.append(lg["code"])
+        else:
+            leagues_to_fetch.append((lg, eff_ttl))
+
+    if not leagues_to_fetch:
+        main_cache = db.query(ApiCache).filter(ApiCache.cache_key == cache_key).first()
+        return {
+            "source": "the_odds_api",
+            "status": "cached",
+            "fetched_at": main_cache.fetched_at.isoformat() if main_cache else None,
+            "expires_at": main_cache.expires_at.isoformat() if main_cache else None,
+            "requests_remaining": main_cache.requests_remaining if main_cache else None,
+            "requests_used": main_cache.requests_used if main_cache else None,
+            "active_key_slot": None if is_personal else settings.THE_ODDS_API_ACTIVE_SLOT,
+            "leagues_cached": skipped_cached_leagues,
+            "matches_updated": 0,
+            "message": (
+                f"Quote servite dalla cache (refresh ogni {settings.SYNC_INTERVAL_MINUTES} min, "
+                f"{settings.ODDS_PREMATCH_INTERVAL_MINUTES} min nel pre-match)."
+            ),
+        }
+
     matches_updated = 0
     snapshots_added = 0
     req_remaining = None
@@ -343,9 +448,12 @@ async def sync_odds_from_the_odds_api(
     exhausted_slots: set[int] = set()
     active_slot_used: int | None = None
     recommended_active_slot: int | None = None
+    synced_league_codes: list[str] = []
+    lookahead_days = max(1, int(settings.ODDS_LOOKAHEAD_DAYS))
+    commence_time_to = (now + timedelta(days=lookahead_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     async with httpx.AsyncClient(timeout=18.0) as client:
-        for lg in LEAGUES:
+        for lg, eff_ttl in leagues_to_fetch:
             if not is_personal and all(s in exhausted_slots for s, _ in candidates if s is not None):
                 errors.append(f"{lg['name']}: tutte le chiavi The Odds API del gruppo hanno esaurito i crediti")
                 continue
@@ -354,6 +462,7 @@ async def sync_odds_from_the_odds_api(
                 "regions": "eu",
                 "markets": "h2h,totals",
                 "oddsFormat": "decimal",
+                "commenceTimeTo": commence_time_to,
             }
             try:
                 resp, used_slot, rem, used, rec_slot = await request_the_odds_api_with_failover(
@@ -383,6 +492,8 @@ async def sync_odds_from_the_odds_api(
                 errors.append(f"{lg['name']}: {exc}")
                 continue
 
+            synced_league_codes.append(lg["code"])
+            league_matches_count = 0
             for ev in events[:12]:
                 ext_id = f"oddsapi_{ev['id']}"
                 home_team = ev.get("home_team", "")
@@ -417,6 +528,7 @@ async def sync_odds_from_the_odds_api(
                     match.updated_at = now
 
                 matches_updated += 1
+                league_matches_count += 1
                 near_kickoff = timedelta(0) <= (commence_dt - now) <= timedelta(minutes=25)
 
                 for bm in ev.get("bookmakers", [])[:8]:
@@ -472,6 +584,17 @@ async def sync_odds_from_the_odds_api(
                                 )
                                 snapshots_added += 1
             db.commit()
+            # Salva cache dedicata del campionato con TTL aggiornato (60 min se c'è un match imminente, altrimenti 4h)
+            post_ttl = get_league_effective_ttl_minutes(db, lg["code"], now)
+            _set_cache(
+                db,
+                f"the_odds_api_league_{lg['code']}",
+                "the_odds_api",
+                {"league_code": lg["code"], "matches_updated": league_matches_count},
+                ttl_minutes=post_ttl if league_matches_count > 0 else max(eff_ttl, settings.SYNC_INTERVAL_MINUTES),
+                requests_remaining=req_remaining,
+                requests_used=req_used,
+            )
 
     # Aggiorna lo stato delle partite già terminate nel database
     finished_cutoff = now - timedelta(hours=2)
@@ -500,6 +623,8 @@ async def sync_odds_from_the_odds_api(
         "status": "synced",
         "matches_updated": matches_updated,
         "snapshots_added": snapshots_added,
+        "leagues_synced": synced_league_codes,
+        "leagues_cached": skipped_cached_leagues,
         "requests_remaining": req_remaining,
         "requests_used": req_used,
         "active_key_slot": None if is_personal else (recommended_active_slot or active_slot_used or settings.THE_ODDS_API_ACTIVE_SLOT),
@@ -511,6 +636,7 @@ async def sync_odds_from_the_odds_api(
         cache_key,
         "the_odds_api",
         summary,
+        ttl_minutes=settings.SYNC_INTERVAL_MINUTES,
         requests_remaining=req_remaining,
         requests_used=req_used,
     )
@@ -522,12 +648,12 @@ async def sync_btts_odds_for_matches(
     matches: list[Match],
     user: User | None = None,
     force: bool = False,
-    cache_minutes: int = 120,
+    cache_minutes: int | None = None,
 ) -> dict[str, Any]:
     """
     Scarica on-demand le quote reali Gol/NoGol (BTTS) da The Odds API tramite endpoint
     per singolo evento (/v4/sports/{sport}/events/{eventId}/odds?markets=btts) con cache
-    per partita (default 2 ore) per consumare al massimo 1 credito per partita richiesta.
+    adattiva per partita (default 6 ore; 90 min se la partita inizia entro 2 ore).
     Supporta failover automatico tra le chiavi del gruppo (fino a 4).
     """
     candidates, is_personal = resolve_odds_api_candidates(user)
@@ -540,9 +666,10 @@ async def sync_btts_odds_for_matches(
             "message": "Chiave THE_ODDS_API_KEY non configurata.",
         }
 
+    base_cache_minutes = max(30, int(cache_minutes if cache_minutes is not None else settings.BTTS_CACHE_MINUTES))
     sport_by_code = {lg["code"]: lg["odds_sport"] for lg in LEAGUES}
     now = datetime.now(timezone.utc)
-    to_fetch: list[tuple[Match, str, str]] = []
+    to_fetch: list[tuple[Match, str, str, int]] = []
     cached_count = 0
     skipped_count = 0
 
@@ -562,10 +689,16 @@ async def sync_btts_odds_for_matches(
             skipped_count += 1
             continue
 
+        # TTL adattivo: 90 min se il match parte entro 2h, altrimenti base_cache_minutes (default 360 min = 6h)
+        is_imminent = timedelta(0) <= (_to_utc(m.commence_time) - now) <= timedelta(hours=2)
+        eff_match_ttl = min(base_cache_minutes, 90) if is_imminent else base_cache_minutes
+
         cache_key = f"btts_event_{m.id}"
-        if not force and _get_cache(db, cache_key):
-            cached_count += 1
-            continue
+        if not force:
+            cached_row = db.query(ApiCache).filter(ApiCache.cache_key == cache_key).first()
+            if cached_row and _to_utc(cached_row.fetched_at) + timedelta(minutes=eff_match_ttl) > now:
+                cached_count += 1
+                continue
 
         if not force:
             recent_snap = (
@@ -573,16 +706,16 @@ async def sync_btts_odds_for_matches(
                 .filter(
                     OddsSnapshot.match_id == m.id,
                     OddsSnapshot.market == "BTTS",
-                    OddsSnapshot.captured_at >= now - timedelta(minutes=cache_minutes),
+                    OddsSnapshot.captured_at >= now - timedelta(minutes=eff_match_ttl),
                 )
                 .first()
             )
             if recent_snap:
-                _set_cache(db, cache_key, "the_odds_api_btts", {"cached": True}, ttl_minutes=cache_minutes)
+                _set_cache(db, cache_key, "the_odds_api_btts", {"cached": True}, ttl_minutes=eff_match_ttl)
                 cached_count += 1
                 continue
 
-        to_fetch.append((m, sport, event_id))
+        to_fetch.append((m, sport, event_id, eff_match_ttl))
 
     if not to_fetch:
         return {
@@ -597,7 +730,9 @@ async def sync_btts_odds_for_matches(
     errors: list[str] = []
     exhausted_slots: set[int] = set()
 
-    async def _fetch_one(client: httpx.AsyncClient, m: Match, sport: str, event_id: str) -> dict[str, Any]:
+    async def _fetch_one(
+        client: httpx.AsyncClient, m: Match, sport: str, event_id: str, eff_match_ttl: int
+    ) -> dict[str, Any]:
         url = f"https://api.the-odds-api.com/v4/sports/{sport}/events/{event_id}/odds"
         params = {
             "regions": "eu",
@@ -609,6 +744,7 @@ async def sync_btts_odds_for_matches(
                 if not is_personal and all(s in exhausted_slots for s, _ in candidates if s is not None):
                     return {
                         "match": m,
+                        "eff_ttl": eff_match_ttl,
                         "ok": False,
                         "status_code": 401,
                         "error": f"{m.home_team} - {m.away_team}: crediti esauriti su tutte le chiavi del gruppo",
@@ -629,6 +765,7 @@ async def sync_btts_odds_for_matches(
                     code = resp.status_code if resp is not None else 0
                     return {
                         "match": m,
+                        "eff_ttl": eff_match_ttl,
                         "ok": False,
                         "status_code": code,
                         "error": f"{m.home_team} - {m.away_team}: HTTP {code}",
@@ -640,6 +777,7 @@ async def sync_btts_odds_for_matches(
                 data = resp.json()
                 return {
                     "match": m,
+                    "eff_ttl": eff_match_ttl,
                     "ok": True,
                     "status_code": 200,
                     "error": None,
@@ -651,6 +789,7 @@ async def sync_btts_odds_for_matches(
             except Exception as exc:
                 return {
                     "match": m,
+                    "eff_ttl": eff_match_ttl,
                     "ok": False,
                     "status_code": 0,
                     "error": f"{m.home_team} - {m.away_team}: {exc}",
@@ -661,7 +800,9 @@ async def sync_btts_odds_for_matches(
                 }
 
     async with httpx.AsyncClient(timeout=16.0) as client:
-        fetched_rows = list(await asyncio.gather(*(_fetch_one(client, m, sp, eid) for m, sp, eid in to_fetch)))
+        fetched_rows = list(
+            await asyncio.gather(*(_fetch_one(client, m, sp, eid, eff_ttl) for m, sp, eid, eff_ttl in to_fetch))
+        )
 
     fetched_matches = 0
     snapshots_added = 0
@@ -733,7 +874,7 @@ async def sync_btts_odds_for_matches(
             cache_key,
             "the_odds_api_btts",
             {"snapshots_added": added_for_match},
-            ttl_minutes=cache_minutes if added_for_match > 0 else 60,
+            ttl_minutes=row["eff_ttl"] if added_for_match > 0 else 60,
             requests_remaining=row["remaining"],
             requests_used=row["used"],
         )
@@ -1125,6 +1266,9 @@ def get_sync_status(db: Session, user: User | None = None) -> dict[str, Any]:
     has_stats = bool(fd_key or apif_key)
     return {
         "sync_interval_minutes": settings.SYNC_INTERVAL_MINUTES,
+        "odds_prematch_interval_minutes": settings.ODDS_PREMATCH_INTERVAL_MINUTES,
+        "odds_quiet_hours": f"{settings.ODDS_QUIET_START_HOUR:02d}:00-{settings.ODDS_QUIET_END_HOUR:02d}:00",
+        "odds_lookahead_days": settings.ODDS_LOOKAHEAD_DAYS,
         "odds_api_configured": has_odds,
         "odds_api_keys_count": len(odds_candidates),
         "odds_api_active_slot": None if (not has_odds or odds_is_personal) else settings.THE_ODDS_API_ACTIVE_SLOT,

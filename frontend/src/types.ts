@@ -19,6 +19,9 @@ export interface InviteCode {
 
 export interface SyncStatus {
   sync_interval_minutes: number;
+  odds_prematch_interval_minutes?: number;
+  odds_quiet_hours?: string;
+  odds_lookahead_days?: number;
   odds_api_configured: boolean;
   odds_api_keys_count?: number;
   odds_api_active_slot?: number | null;

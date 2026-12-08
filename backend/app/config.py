@@ -41,7 +41,14 @@ class Settings:
     THE_ODDS_API_ACTIVE_SLOT: int = 1
     FOOTBALL_DATA_API_KEY: str = os.getenv("FOOTBALL_DATA_API_KEY", "").strip()
     API_FOOTBALL_KEY: str = os.getenv("API_FOOTBALL_KEY", "").strip()
-    SYNC_INTERVAL_MINUTES: int = int(os.getenv("SYNC_INTERVAL_MINUTES", "15"))
+    SYNC_INTERVAL_MINUTES: int = int(os.getenv("SYNC_INTERVAL_MINUTES", "240"))
+    ODDS_PREMATCH_INTERVAL_MINUTES: int = int(os.getenv("ODDS_PREMATCH_INTERVAL_MINUTES", "60"))
+    ODDS_PREMATCH_WINDOW_HOURS: int = int(os.getenv("ODDS_PREMATCH_WINDOW_HOURS", "3"))
+    ODDS_QUIET_START_HOUR: int = int(os.getenv("ODDS_QUIET_START_HOUR", "0"))
+    ODDS_QUIET_END_HOUR: int = int(os.getenv("ODDS_QUIET_END_HOUR", "8"))
+    ODDS_LOOKAHEAD_DAYS: int = int(os.getenv("ODDS_LOOKAHEAD_DAYS", "5"))
+    BTTS_CACHE_MINUTES: int = int(os.getenv("BTTS_CACHE_MINUTES", "360"))
+    ODDS_SCORES_COOLDOWN_MINUTES: int = int(os.getenv("ODDS_SCORES_COOLDOWN_MINUTES", "60"))
 
     # Telegram
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
