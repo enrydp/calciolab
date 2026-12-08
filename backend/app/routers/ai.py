@@ -243,6 +243,7 @@ async def ai_recommendations(
             league_name=payload.league_name,
             match_ids=payload.match_ids,
             provider_override=payload.provider_override,
+            include_btts=payload.include_btts,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
@@ -264,6 +265,7 @@ async def ai_compare_predictions(
             league_name=payload.league_name,
             match_ids=payload.match_ids,
             providers=payload.providers,
+            include_btts=payload.include_btts,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

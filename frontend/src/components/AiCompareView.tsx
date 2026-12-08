@@ -161,6 +161,7 @@ export const AiCompareView: React.FC<Props> = ({
   const [leagueFilter, setLeagueFilter] = useState<string>('ALL');
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
+  const [includeBtts, setIncludeBtts] = useState<boolean>(true);
   const [predLoading, setPredLoading] = useState(false);
   const [predError, setPredError] = useState<string | null>(null);
   const [predResult, setPredResult] = useState<AiComparePredictionsResponse | null>(initialPredResult);
@@ -248,6 +249,7 @@ export const AiCompareView: React.FC<Props> = ({
           league_name: leagueFilter === 'ALL' ? null : leagueFilter,
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
           providers: selectedProviders,
+          include_btts: includeBtts,
         }),
       });
       setPredResult(res);
@@ -595,10 +597,22 @@ export const AiCompareView: React.FC<Props> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-              <p className="text-[11px] text-slate-400">
-                Suggerimento: seleziona 2–4 partite precise per forzare tutte le AI a pronunciarsi{' '}
-                <strong className="text-slate-200">sulle stesse partite</strong> e vedere subito le divergenze.
-              </p>
+              <div className="space-y-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeBtts}
+                    onChange={(e) => setIncludeBtts(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                  />
+                  <span className="font-semibold">Includi quote reali Gol / NoGol (BTTS)</span>
+                  <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
+                </label>
+                <p className="text-[11px] text-slate-400">
+                  Suggerimento: seleziona 2–4 partite precise per forzare tutte le AI a pronunciarsi{' '}
+                  <strong className="text-slate-200">sulle stesse partite</strong> e vedere subito le divergenze.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={runComparePredictions}

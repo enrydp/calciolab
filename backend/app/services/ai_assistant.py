@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import AiNewsSummary, AiRequestHistory, AiUsageLog, Match, OddsSnapshot, TeamStats, User
 from app.services.analytics import compute_group_leaderboard, compute_user_stats
-from app.services.data_sync import build_match_analysis
+from app.services.data_sync import build_match_analysis, sync_btts_odds_for_matches
 
 logger = logging.getLogger("calciolab.ai")
 
@@ -1132,6 +1132,37 @@ def _build_local_pick_rationale(pick: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+async def _ensure_btts_for_ai_scope(
+    db: Session,
+    user: User,
+    league_name: str | None,
+    explicit_ids: list[int],
+    max_auto: int = 6,
+) -> dict[str, Any]:
+    """Scarica on-demand (con cache 2h) le quote reali BTTS solo per le partite nel perimetro della richiesta AI."""
+    now = datetime.now(timezone.utc)
+    if explicit_ids:
+        target_matches = db.query(Match).filter(Match.id.in_(explicit_ids)).all()
+    else:
+        q = (
+            db.query(Match)
+            .filter(Match.status != "FINISHED", Match.commence_time > now)
+            .order_by(Match.commence_time.asc())
+        )
+        all_up = q.all()
+        if league_name and league_name.strip() and league_name.upper() != "ALL":
+            t_low = league_name.strip().lower()
+            all_up = [m for m in all_up if (m.league_name or "").lower() == t_low]
+        target_matches = all_up[: max(1, min(6, max_auto))]
+    if not target_matches:
+        return {"status": "skipped", "fetched_matches": 0, "cached_matches": 0}
+    try:
+        return await sync_btts_odds_for_matches(db, target_matches, user=user, force=False, cache_minutes=120)
+    except Exception as exc:
+        logger.warning("Sincronizzazione BTTS on-demand saltata: %s", exc)
+        return {"status": "error", "fetched_matches": 0, "cached_matches": 0}
+
+
 async def generate_bet_recommendations(
     db: Session,
     user: User,
@@ -1142,6 +1173,7 @@ async def generate_bet_recommendations(
     league_name: str | None = None,
     match_ids: list[int] | None = None,
     provider_override: str | None = None,
+    include_btts: bool = True,
 ) -> dict[str, Any]:
     profile = risk_profile.strip().upper()
     if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
@@ -1153,6 +1185,11 @@ async def generate_bet_recommendations(
 
     explicit_ids = [int(mid) for mid in (match_ids or [])][:10]
     effective_max = len(explicit_ids) if explicit_ids else max_picks
+
+    if include_btts:
+        await _ensure_btts_for_ai_scope(
+            db, user=user, league_name=league_name, explicit_ids=explicit_ids, max_auto=max(effective_max, 5)
+        )
 
     analyzed, news_map, available_leagues = _collect_upcoming_analyses(
         db, limit=30, league_name=league_name, match_ids=explicit_ids or None
@@ -2006,6 +2043,7 @@ async def compare_ai_predictions(
     league_name: str | None = None,
     match_ids: list[int] | None = None,
     providers: list[str] | None = None,
+    include_btts: bool = True,
 ) -> dict[str, Any]:
     """
     Interroga IN PARALLELO tutti i provider AI configurati (o il sottoinsieme scelto)
@@ -2019,6 +2057,11 @@ async def compare_ai_predictions(
 
     explicit_ids = [int(mid) for mid in (match_ids or [])][:6]
     effective_max = len(explicit_ids) if explicit_ids else max(1, min(6, max_picks))
+
+    if include_btts:
+        await _ensure_btts_for_ai_scope(
+            db, user=user, league_name=league_name, explicit_ids=explicit_ids, max_auto=max(effective_max, 5)
+        )
 
     analyzed, news_map, available_leagues = _collect_upcoming_analyses(
         db, limit=12, league_name=league_name, match_ids=explicit_ids or None

@@ -50,12 +50,46 @@ const MARKET_SELECTIONS: Record<string, string[]> = {
   BTTS: ['Gol', 'NoGol'],
 };
 
-export const MatchDetailModal: React.FC<Props> = ({ match, onClose, onQuickRegister }) => {
+export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose, onQuickRegister }) => {
+  const [match, setMatch] = useState<MatchAnalysis>(initialMatch);
   const [activeMarket, setActiveMarket] = useState<'1X2' | 'OU25' | 'BTTS'>('1X2');
   const [news, setNews] = useState<AiNewsSummary | null>(null);
   const [loadingNews, setLoadingNews] = useState(false);
   const [newsError, setNewsError] = useState<string | null>(null);
   const [selectedMoveIdx, setSelectedMoveIdx] = useState(0);
+  const [syncingBtts, setSyncingBtts] = useState(false);
+  const [bttsMsg, setBttsMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMatch(initialMatch);
+    setBttsMsg(null);
+  }, [initialMatch]);
+
+  const handleSyncBtts = async (force = false) => {
+    setSyncingBtts(true);
+    setBttsMsg(null);
+    try {
+      const res = await apiFetch<{ btts_sync: any; match: MatchAnalysis }>(
+        `/api/matches/${match.id}/sync-btts?force=${force}`,
+        { method: 'POST' }
+      );
+      if (res.match) setMatch(res.match);
+      const st = res.btts_sync?.status;
+      if (st === 'synced') {
+        setBttsMsg(`Quote reali Gol/NoGol scaricate (${res.btts_sync.snapshots_added} quote da bookmaker, cache 2h).`);
+      } else if (st === 'cached') {
+        setBttsMsg('Quote Gol/NoGol già aggiornate dalla cache (2h).');
+      } else if (st === 'no_api_key') {
+        setBttsMsg('Configura The Odds API Key nelle Impostazioni per scaricare le quote Gol/NoGol.');
+      } else {
+        setBttsMsg('Nessun bookmaker ha ancora pubblicato quote Gol/NoGol per questa partita.');
+      }
+    } catch (err: any) {
+      setBttsMsg(err.message || 'Errore nel caricamento delle quote Gol/NoGol.');
+    } finally {
+      setSyncingBtts(false);
+    }
+  };
 
   const loadNews = async (force = false) => {
     setLoadingNews(true);
@@ -143,6 +177,35 @@ export const MatchDetailModal: React.FC<Props> = ({ match, onClose, onQuickRegis
                   </button>
                 ))}
               </div>
+
+              {activeMarket === 'BTTS' && !match.is_demo && (
+                <div className="mb-3 p-2.5 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="text-slate-300">
+                    {Object.keys(match.markets.BTTS?.consensus || {}).length > 0
+                      ? 'Quote reali Gol/NoGol caricate (cache 2h).'
+                      : 'Quote bookmaker Gol/NoGol non ancora caricate per questa partita.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSyncBtts(Object.keys(match.markets.BTTS?.consensus || {}).length > 0)}
+                    disabled={syncingBtts}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold transition"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncingBtts ? 'animate-spin' : ''}`} />
+                    {syncingBtts
+                      ? 'Caricamento...'
+                      : Object.keys(match.markets.BTTS?.consensus || {}).length > 0
+                      ? 'Aggiorna BTTS (1 cred.)'
+                      : 'Carica quote Gol/NoGol (1 cred.)'}
+                  </button>
+                </div>
+              )}
+
+              {activeMarket === 'BTTS' && bttsMsg && (
+                <div className="mb-3 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-200">
+                  {bttsMsg}
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">

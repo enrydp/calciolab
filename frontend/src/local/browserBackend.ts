@@ -212,6 +212,7 @@ interface BrowserDb {
   aiUsageDates: string[];
   aiHistory: AiHistoryItem[];
   newsCache: Record<number, StoredNews>;
+  bttsCache?: Record<number, number>;
   syncMeta: {
     odds_last_sync: string | null;
     odds_next_sync: string | null;
@@ -1404,6 +1405,108 @@ REGOLE:
 2. Puoi consigliare giocate (singole o multiple) e stake prudente in unità/% bankroll (Kelly frazionario), senza mai inventare partite o quote assenti dal contesto.
 3. Rispondi sempre in italiano chiaro, conciso e trasparente sui rischi.`;
 
+async function syncBttsForMatchesBrowser(
+  db: BrowserDb,
+  matches: StoredMatch[],
+  user?: StoredUser | null,
+  force = false,
+  cacheMinutes = 120
+): Promise<any> {
+  const apiKey = ((user?.the_odds_api_key || '').trim() || (db.settings.the_odds_api_key || '').trim());
+  if (!apiKey) {
+    return { status: 'no_api_key', fetched_matches: 0, cached_matches: 0, snapshots_added: 0 };
+  }
+  if (!db.bttsCache) db.bttsCache = {};
+  const sportByCode = new Map(LEAGUES.map((l) => [l.code, l.odds_sport]));
+  const now = Date.now();
+  const ttlMs = cacheMinutes * 60_000;
+  let fetchedMatches = 0;
+  let cachedMatches = 0;
+  let snapshotsAdded = 0;
+  let reqRemaining: number | null = null;
+  let reqUsed: number | null = null;
+
+  for (const m of matches) {
+    if (m.is_demo || !m.external_id.startsWith('oddsapi_')) continue;
+    if (m.status === 'FINISHED' || Date.parse(m.commence_time) <= now) continue;
+    const sport = sportByCode.get(m.league_code);
+    if (!sport) continue;
+    const eventId = m.external_id.slice('oddsapi_'.length);
+    if (!eventId) continue;
+
+    const cachedUntil = db.bttsCache[m.id] || 0;
+    if (!force && cachedUntil > now) {
+      cachedMatches += 1;
+      continue;
+    }
+
+    try {
+      const url = `https://api.the-odds-api.com/v4/sports/${sport}/events/${encodeURIComponent(
+        eventId
+      )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu&markets=btts&oddsFormat=decimal`;
+      const resp = await fetch(url);
+      const rem = resp.headers.get('x-requests-remaining');
+      const used = resp.headers.get('x-requests-used');
+      if (rem) reqRemaining = Math.floor(Number(rem));
+      if (used) reqUsed = Math.floor(Number(used));
+      if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 422) {
+          db.bttsCache[m.id] = now + 60 * 60_000;
+        }
+        continue;
+      }
+      const data = await resp.json();
+      let addedForMatch = 0;
+      const nowIso = new Date().toISOString();
+      for (const bm of (data.bookmakers || []).slice(0, 8)) {
+        const bmTitle = bm.title || bm.key || 'Bookmaker';
+        for (const mkt of bm.markets || []) {
+          if (mkt.key !== 'btts') continue;
+          for (const out of mkt.outcomes || []) {
+            const oname = String(out.name || '').trim().toLowerCase();
+            const price = Number(out.price || 0);
+            if (price <= 1) continue;
+            const sel =
+              oname === 'yes' || oname === 'gol' || oname === 'si' || oname === 'sì'
+                ? 'Gol'
+                : oname === 'no' || oname === 'nogol' || oname === 'no gol'
+                ? 'NoGol'
+                : null;
+            if (!sel) continue;
+            db.snapshots.push({
+              match_id: m.id,
+              bookmaker: bmTitle,
+              market: 'BTTS',
+              selection: sel,
+              odds: round(price, 2),
+              captured_at: nowIso,
+            });
+            addedForMatch += 1;
+            snapshotsAdded += 1;
+          }
+        }
+      }
+      if (addedForMatch > 0) fetchedMatches += 1;
+      db.bttsCache[m.id] = now + (addedForMatch > 0 ? ttlMs : 60 * 60_000);
+    } catch {
+      // ignore network error
+    }
+  }
+
+  if (reqRemaining !== null) db.syncMeta.odds_requests_remaining = reqRemaining;
+  if (reqUsed !== null) db.syncMeta.odds_requests_used = reqUsed;
+  if (snapshotsAdded > 0 || fetchedMatches > 0) saveDb(db);
+
+  return {
+    status: fetchedMatches > 0 ? 'synced' : cachedMatches > 0 ? 'cached' : 'empty',
+    fetched_matches: fetchedMatches,
+    cached_matches: cachedMatches,
+    snapshots_added: snapshotsAdded,
+    requests_remaining: reqRemaining,
+    requests_used: reqUsed,
+  };
+}
+
 async function syncOddsFromBrowser(db: BrowserDb): Promise<any> {
   const apiKey = db.settings.the_odds_api_key.trim();
   if (!apiKey) {
@@ -1968,6 +2071,20 @@ export async function handleLocalApi<T = any>(
       String(body.market || 'ALL'),
       Number(body.min_history_matches ?? 4)
     ) as T;
+  }
+
+  const bttsSyncMatch = path.match(/^\/api\/matches\/(\d+)\/sync-btts$/);
+  if (bttsSyncMatch && method === 'POST') {
+    const matchId = Number(bttsSyncMatch[1]);
+    const force = qp.get('force') === 'true';
+    const match = db.matches.find((m) => m.id === matchId);
+    if (!match) throw new ApiError(404, 'Partita non trovata.');
+    const bttsSync = await syncBttsForMatchesBrowser(db, [match], currentUser, force, 120);
+    return {
+      btts_sync: bttsSync,
+      match: buildMatchAnalysis(db, match, 1.0),
+      sync_status: getSyncStatus(db),
+    } as T;
   }
 
   // ==================== BETS ====================
@@ -3302,6 +3419,11 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
     }
 
+    if (body.include_btts !== false && poolMatches.length > 0) {
+      const bttsScope = explicitIds.length > 0 ? poolMatches : poolMatches.slice(0, Math.min(6, Math.max(effectiveMax, 5)));
+      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 120);
+    }
+
     const cfgMap = {
       PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
       BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
@@ -3610,6 +3732,11 @@ Rispondi SOLO con JSON valido:
       poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
     }
     poolMatches = poolMatches.slice(0, 12);
+
+    if (body.include_btts !== false && poolMatches.length > 0) {
+      const bttsScope = explicitIds.length > 0 ? poolMatches : poolMatches.slice(0, Math.min(6, Math.max(effectiveMax, 5)));
+      await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 120);
+    }
 
     const cfgMap = {
       PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },

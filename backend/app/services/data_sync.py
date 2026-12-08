@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -386,6 +387,228 @@ async def sync_odds_from_the_odds_api(
         requests_used=req_used,
     )
     return summary
+
+
+async def sync_btts_odds_for_matches(
+    db: Session,
+    matches: list[Match],
+    user: User | None = None,
+    force: bool = False,
+    cache_minutes: int = 120,
+) -> dict[str, Any]:
+    """
+    Scarica on-demand le quote reali Gol/NoGol (BTTS) da The Odds API tramite endpoint
+    per singolo evento (/v4/sports/{sport}/events/{eventId}/odds?markets=btts) con cache
+    per partita (default 2 ore) per consumare al massimo 1 credito per partita richiesta.
+    """
+    odds_api_key, _, _ = _resolve_live_keys(user)
+    if not odds_api_key:
+        return {
+            "status": "no_api_key",
+            "fetched_matches": 0,
+            "cached_matches": 0,
+            "snapshots_added": 0,
+            "message": "Chiave THE_ODDS_API_KEY non configurata.",
+        }
+
+    sport_by_code = {lg["code"]: lg["odds_sport"] for lg in LEAGUES}
+    now = datetime.now(timezone.utc)
+    to_fetch: list[tuple[Match, str, str]] = []
+    cached_count = 0
+    skipped_count = 0
+
+    for m in matches:
+        if m.is_demo or not (m.external_id or "").startswith("oddsapi_"):
+            skipped_count += 1
+            continue
+        if is_match_played_or_started(m, now=now):
+            skipped_count += 1
+            continue
+        sport = sport_by_code.get(m.league_code)
+        if not sport:
+            skipped_count += 1
+            continue
+        event_id = m.external_id[len("oddsapi_") :]
+        if not event_id:
+            skipped_count += 1
+            continue
+
+        cache_key = f"btts_event_{m.id}"
+        if not force and _get_cache(db, cache_key):
+            cached_count += 1
+            continue
+
+        if not force:
+            recent_snap = (
+                db.query(OddsSnapshot)
+                .filter(
+                    OddsSnapshot.match_id == m.id,
+                    OddsSnapshot.market == "BTTS",
+                    OddsSnapshot.captured_at >= now - timedelta(minutes=cache_minutes),
+                )
+                .first()
+            )
+            if recent_snap:
+                _set_cache(db, cache_key, "the_odds_api_btts", {"cached": True}, ttl_minutes=cache_minutes)
+                cached_count += 1
+                continue
+
+        to_fetch.append((m, sport, event_id))
+
+    if not to_fetch:
+        return {
+            "status": "cached" if cached_count > 0 else "skipped",
+            "fetched_matches": 0,
+            "cached_matches": cached_count,
+            "skipped_matches": skipped_count,
+            "snapshots_added": 0,
+        }
+
+    sem = asyncio.Semaphore(4)
+    errors: list[str] = []
+
+    async def _fetch_one(client: httpx.AsyncClient, m: Match, sport: str, event_id: str) -> dict[str, Any]:
+        url = f"https://api.the-odds-api.com/v4/sports/{sport}/events/{event_id}/odds"
+        params = {
+            "apiKey": odds_api_key,
+            "regions": "eu",
+            "markets": "btts",
+            "oddsFormat": "decimal",
+        }
+        async with sem:
+            try:
+                resp = await client.get(url, params=params)
+                rem = int(float(resp.headers["x-requests-remaining"])) if "x-requests-remaining" in resp.headers else None
+                used = int(float(resp.headers["x-requests-used"])) if "x-requests-used" in resp.headers else None
+                if resp.status_code != 200:
+                    return {
+                        "match": m,
+                        "ok": False,
+                        "status_code": resp.status_code,
+                        "error": f"{m.home_team} - {m.away_team}: HTTP {resp.status_code}",
+                        "remaining": rem,
+                        "used": used,
+                        "bookmakers": [],
+                    }
+                data = resp.json()
+                return {
+                    "match": m,
+                    "ok": True,
+                    "status_code": 200,
+                    "error": None,
+                    "remaining": rem,
+                    "used": used,
+                    "bookmakers": data.get("bookmakers") or [],
+                }
+            except Exception as exc:
+                return {
+                    "match": m,
+                    "ok": False,
+                    "status_code": 0,
+                    "error": f"{m.home_team} - {m.away_team}: {exc}",
+                    "remaining": None,
+                    "used": None,
+                    "bookmakers": [],
+                }
+
+    async with httpx.AsyncClient(timeout=16.0) as client:
+        fetched_rows = list(await asyncio.gather(*(_fetch_one(client, m, sp, eid) for m, sp, eid in to_fetch)))
+
+    fetched_matches = 0
+    snapshots_added = 0
+    last_remaining: int | None = None
+    last_used: int | None = None
+
+    for row in fetched_rows:
+        m: Match = row["match"]
+        if row["remaining"] is not None:
+            last_remaining = row["remaining"]
+        if row["used"] is not None:
+            last_used = row["used"]
+
+        cache_key = f"btts_event_{m.id}"
+        if not row["ok"]:
+            errors.append(row["error"])
+            # Su 404/422 metti in cache 60 min per evitare chiamate ripetute a vuoto
+            if row["status_code"] in (404, 422):
+                _set_cache(db, cache_key, "the_odds_api_btts", {"empty": True}, ttl_minutes=60)
+            continue
+
+        has_existing_btts = (
+            db.query(OddsSnapshot.id)
+            .filter(OddsSnapshot.match_id == m.id, OddsSnapshot.market == "BTTS")
+            .first()
+            is not None
+        )
+        near_kickoff = timedelta(0) <= (_to_utc(m.commence_time) - now) <= timedelta(minutes=25)
+        added_for_match = 0
+
+        for bm in row["bookmakers"][:8]:
+            bm_title = bm.get("title", bm.get("key", "Bookmaker"))
+            for mkt in bm.get("markets", []):
+                if mkt.get("key") != "btts":
+                    continue
+                for out in mkt.get("outcomes", []):
+                    oname = (out.get("name") or "").strip().lower()
+                    price = float(out.get("price", 0) or 0)
+                    if price <= 1.0:
+                        continue
+                    if oname in ("yes", "gol", "si", "sì"):
+                        sel = "Gol"
+                    elif oname in ("no", "nogol", "no gol"):
+                        sel = "NoGol"
+                    else:
+                        continue
+                    db.add(
+                        OddsSnapshot(
+                            match_id=m.id,
+                            bookmaker=bm_title,
+                            market="BTTS",
+                            selection=sel,
+                            odds=round(price, 2),
+                            captured_at=now,
+                            is_opening=not has_existing_btts,
+                            is_closing=near_kickoff,
+                        )
+                    )
+                    added_for_match += 1
+                    snapshots_added += 1
+
+        if added_for_match > 0:
+            fetched_matches += 1
+        _set_cache(
+            db,
+            cache_key,
+            "the_odds_api_btts",
+            {"snapshots_added": added_for_match},
+            ttl_minutes=cache_minutes if added_for_match > 0 else 60,
+            requests_remaining=row["remaining"],
+            requests_used=row["used"],
+        )
+
+    if snapshots_added > 0:
+        db.commit()
+
+    # Aggiorna il contatore crediti residui globale in ApiCache
+    if last_remaining is not None or last_used is not None:
+        main_cache = db.query(ApiCache).filter(ApiCache.cache_key == "the_odds_api_all_leagues").first()
+        if main_cache:
+            if last_remaining is not None:
+                main_cache.requests_remaining = last_remaining
+            if last_used is not None:
+                main_cache.requests_used = last_used
+            db.commit()
+
+    return {
+        "status": "synced" if fetched_matches > 0 else ("cached" if cached_count > 0 else "empty"),
+        "fetched_matches": fetched_matches,
+        "cached_matches": cached_count,
+        "skipped_matches": skipped_count,
+        "snapshots_added": snapshots_added,
+        "requests_remaining": last_remaining,
+        "requests_used": last_used,
+        "errors": errors,
+    }
 
 
 async def sync_stats_from_football_api(

@@ -11,6 +11,7 @@ from app.services.data_sync import (
     build_match_analysis,
     get_sync_status,
     is_match_played_or_started,
+    sync_btts_odds_for_matches,
     sync_odds_from_the_odds_api,
     sync_stats_from_football_api,
 )
@@ -183,6 +184,26 @@ def execute_backtest(
         market_filter=payload.market,
         min_history_matches=payload.min_history_matches,
     )
+
+
+@router.post("/{match_id}/sync-btts")
+async def sync_match_btts(
+    match_id: int,
+    force: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    match = db.query(Match).filter(Match.id == match_id).first()
+    if not match:
+        raise HTTPException(status_code=404, detail="Partita non trovata.")
+    sync_res = await sync_btts_odds_for_matches(db, [match], user=user, force=force, cache_minutes=120)
+    snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
+    all_stats = db.query(TeamStats).all()
+    return {
+        "btts_sync": sync_res,
+        "match": build_match_analysis(match, snaps, all_stats, min_edge_pct=1.0),
+        "sync_status": get_sync_status(db, user=user),
+    }
 
 
 @router.get("/{match_id}")

@@ -257,6 +257,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
   const [matchesLoading, setMatchesLoading] = useState<boolean>(true);
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
+  const [includeBtts, setIncludeBtts] = useState<boolean>(true);
   const [chatSelectedMatchId, setChatSelectedMatchId] = useState<string>('');
   const [recLoading, setRecLoading] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
@@ -471,6 +472,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
           league_name: leagueFilter === 'ALL' ? null : leagueFilter,
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
           provider_override: providerOverride === 'auto' ? null : providerOverride,
+          include_btts: includeBtts,
         }),
       });
       setRecResult(res);
@@ -939,9 +941,21 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-              <p className="text-[11px] text-slate-400">
-                Lo stake suggerito in € e unità viene calcolato con <strong className="text-slate-200">Kelly frazionario (1/4)</strong> tarato sul profilo scelto.
-              </p>
+              <div className="space-y-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeBtts}
+                    onChange={(e) => setIncludeBtts(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                  />
+                  <span className="font-semibold">Includi quote reali Gol / NoGol (BTTS)</span>
+                  <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
+                </label>
+                <p className="text-[11px] text-slate-400">
+                  Lo stake suggerito in € e unità viene calcolato con <strong className="text-slate-200">Kelly frazionario (1/4)</strong> tarato sul profilo scelto.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={generateRecommendations}
