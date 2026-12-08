@@ -1934,32 +1934,45 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     raise ValueError("Risposta AI non in formato JSON valido.")
 
 
-def _normalize_market_selection(market_raw: str, selection_raw: str) -> tuple[str, str]:
+def _normalize_market_selection(
+    market_raw: str,
+    selection_raw: str,
+    home_team: str = "",
+    away_team: str = "",
+) -> tuple[str, str]:
     mkt = (market_raw or "").strip().upper().replace(" ", "")
     sel = (selection_raw or "").strip()
     sel_low = sel.lower().replace(",", ".").strip()
 
-    if mkt in ("1X2", "ESITOFINALE", "H2H", "FINALE"):
+    if mkt in ("1X2", "ESITOFINALE", "H2H", "FINALE", "ESITO", "RISULTATOFINALE"):
         mkt = "1X2"
-    elif mkt in ("OU25", "O/U2.5", "OU2.5", "OVER/UNDER2.5", "OVER/UNDER", "TOTALS", "U/O2.5"):
+    elif mkt in ("OU25", "O/U2.5", "OU2.5", "OVER/UNDER2.5", "OVER/UNDER", "TOTALS", "U/O2.5", "GOLTOTALI"):
         mkt = "OU25"
-    elif mkt in ("BTTS", "GOL/NOGOL", "GG/NG", "GOAL/NOGOAL", "BOTH_TEAMS_TO_SCORE"):
+    elif mkt in ("BTTS", "GOL/NOGOL", "GG/NG", "GOAL/NOGOAL", "BOTH_TEAMS_TO_SCORE", "ENTRAMBESEGNO"):
         mkt = "BTTS"
 
-    if sel_low in ("1", "casa", "home"):
+    if sel_low in ("1", "casa", "home", "home win", "vittoria casa", "segno 1", "esito 1"):
         return "1X2", "1"
-    if sel_low in ("x", "pareggio", "draw"):
+    if sel_low in ("x", "pareggio", "draw", "segno x", "esito x"):
         return "1X2", "X"
-    if sel_low in ("2", "trasferta", "away"):
+    if sel_low in ("2", "trasferta", "away", "away win", "vittoria trasferta", "segno 2", "esito 2"):
         return "1X2", "2"
-    if sel_low in ("over 2.5", "over2.5", "o2.5", "over"):
+    if any(k in sel_low for k in ("over 2.5", "over2.5", "o2.5", "+2.5")) or sel_low == "over":
         return "OU25", "Over 2.5"
-    if sel_low in ("under 2.5", "under2.5", "u2.5", "under"):
+    if any(k in sel_low for k in ("under 2.5", "under2.5", "u2.5", "-2.5")) or sel_low == "under":
         return "OU25", "Under 2.5"
-    if sel_low in ("gol", "goal", "gg", "si", "sì", "yes", "btts yes"):
+    if sel_low in ("gol", "goal", "gg", "si", "sì", "yes", "btts yes", "btts sì", "entrambe segnano"):
         return "BTTS", "Gol"
-    if sel_low in ("nogol", "no gol", "no goal", "nogoal", "ng", "no", "btts no"):
+    if sel_low in ("nogol", "no gol", "no goal", "nogoal", "ng", "no", "btts no", "non segnano entrambe"):
         return "BTTS", "NoGol"
+
+    # Se l'AI ha scritto il nome della squadra (es. "Roma", "Vittoria Inter") al posto di "1" o "2"
+    ht = (home_team or "").strip().lower()
+    at = (away_team or "").strip().lower()
+    if ht and len(ht) >= 3 and ht in sel_low and (not at or at not in sel_low):
+        return "1X2", "1"
+    if at and len(at) >= 3 and at in sel_low and (not ht or ht not in sel_low):
+        return "1X2", "2"
 
     return mkt or "1X2", sel
 
@@ -2179,6 +2192,17 @@ async def compare_ai_predictions(
         else f"Scegli autonomamente le {effective_max} partite/giocate migliori dal dossier (massimo 1 giocata per partita)."
     )
 
+    available_market_codes = sorted({mkt for d in dossier for mkt in d.get("mercati", {}).keys()})
+    markets_hint = " | ".join(available_market_codes) if available_market_codes else "1X2 | OU25"
+    allowed_sels: list[str] = []
+    if "1X2" in available_market_codes:
+        allowed_sels.extend(["1", "X", "2"])
+    if "OU25" in available_market_codes:
+        allowed_sels.extend(["Over 2.5", "Under 2.5"])
+    if "BTTS" in available_market_codes:
+        allowed_sels.extend(["Gol", "NoGol"])
+    sels_hint = " | ".join(allowed_sels) if allowed_sels else "1 | X | 2 | Over 2.5 | Under 2.5"
+
     compare_prompt = f"""Agisci come analista calcistico indipendente per Calcio Lab.
 Profilo richiesto dall'utente ({user.username}): {profile} ({profile_rules}).
 Bankroll di riferimento: {bankroll}€.
@@ -2186,8 +2210,8 @@ Bankroll di riferimento: {bankroll}€.
 
 IMPORTANTE:
 - Non limitarti a copiare ciecamente l'edge più alto: valuta nell'insieme forma recente, gol attesi Poisson, probabilità di mercato, movimenti delle quote e notizie.
-- Usa ESCLUSIVAMENTE match_id, mercati ("1X2", "OU25", "BTTS") ed esiti esatti presenti nel dossier JSON qui sotto.
-- NON inventare quote o partite.
+- Usa ESCLUSIVAMENTE match_id, mercati ({markets_hint}) ed esiti ({sels_hint}) realmente presenti dentro "mercati" di quella partita nel dossier JSON qui sotto.
+- NON inventare quote, mercati assenti (es. non proporre BTTS se non è presente in "mercati" della partita) o partite.
 
 DOSSIER PARTITE REALI (JSON):
 {json.dumps(dossier, ensure_ascii=False)}
@@ -2198,8 +2222,8 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
   "picks": [
     {{
       "match_id": 123,
-      "market": "1X2 | OU25 | BTTS",
-      "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol",
+      "market": "{markets_hint}",
+      "selection": "{sels_hint}",
       "confidence": "Alto | Medio | Basso",
       "stake_units": 1.5,
       "rationale": "2 frasi concrete in italiano che spiegano perché hai scelto proprio questo esito rispetto alle alternative"
@@ -2223,23 +2247,68 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
             )
             latency_ms = int((time.perf_counter() - t0) * 1000)
             parsed = _extract_json_object(raw)
-            overall_view = str(parsed.get("overall_view") or "").strip()
-            raw_picks = parsed.get("picks") if isinstance(parsed.get("picks"), list) else []
+            overall_view = str(
+                parsed.get("overall_view")
+                or parsed.get("strategy_summary")
+                or parsed.get("sintesi")
+                or ""
+            ).strip()
+            raw_picks = None
+            for list_key in ("picks", "pronostici", "recommendations", "selections", "giocate", "bets"):
+                if isinstance(parsed.get(list_key), list):
+                    raw_picks = parsed[list_key]
+                    break
+            if raw_picks is None:
+                if any(k in parsed for k in ("market", "mercato", "selection", "esito")):
+                    raw_picks = [parsed]
+                else:
+                    raw_picks = []
 
             validated_picks: list[dict[str, Any]] = []
             seen_mids: set[int] = set()
             for rp in raw_picks:
                 if not isinstance(rp, dict):
                     continue
-                try:
-                    mid = int(rp.get("match_id"))
-                except Exception:
+                mid: int | None = None
+                raw_mid = rp.get("match_id") if rp.get("match_id") is not None else rp.get("id")
+                if raw_mid is not None:
+                    try:
+                        mid = int(raw_mid)
+                    except Exception:
+                        m_num = re.search(r"\d+", str(raw_mid))
+                        if m_num:
+                            mid = int(m_num.group(0))
+                if mid not in match_by_id:
+                    # Prova a risolvere dal nome partita (es. "Roma - Torino")
+                    p_lbl = str(rp.get("partita") or rp.get("match_label") or rp.get("match") or "").lower()
+                    if p_lbl:
+                        for cand_id, cand_m in match_by_id.items():
+                            if (
+                                cand_m["home_team"].lower() in p_lbl
+                                and cand_m["away_team"].lower() in p_lbl
+                            ):
+                                mid = cand_id
+                                break
+                if mid not in match_by_id and len(match_by_id) == 1:
+                    mid = next(iter(match_by_id.keys()))
+                if mid is None or mid not in match_by_id or mid in seen_mids:
                     continue
-                if mid not in match_by_id or mid in seen_mids:
-                    continue
+
+                m_obj = match_by_id[mid]
+                raw_mkt = str(rp.get("market") or rp.get("mercato") or "")
+                raw_sel = str(
+                    rp.get("selection")
+                    or rp.get("esito")
+                    or rp.get("pick")
+                    or rp.get("segno")
+                    or rp.get("outcome")
+                    or ""
+                )
                 mkt_norm, sel_norm = _normalize_market_selection(
-                    str(rp.get("market") or ""),
-                    str(rp.get("selection") or ""),
+                    raw_mkt,
+                    raw_sel,
+                    home_team=m_obj.get("home_team", ""),
+                    away_team=m_obj.get("away_team", ""),
                 )
                 opt = option_lookup.get((mid, mkt_norm, sel_norm))
                 if not opt:
@@ -2252,16 +2321,26 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                     continue
                 seen_mids.add(mid)
 
-                conf_raw = str(rp.get("confidence") or "").strip().capitalize()
+                conf_raw = str(rp.get("confidence") or rp.get("fiducia") or "").strip().capitalize()
                 conf = conf_raw if conf_raw in ("Alto", "Medio", "Basso") else opt["confidence"]
                 try:
-                    su = float(rp.get("stake_units", opt["suggested_stake_units"]))
+                    su_val = rp.get("stake_units") if rp.get("stake_units") is not None else rp.get("stake", opt["suggested_stake_units"])
+                    su = float(su_val)
                     su = round(max(0.5, min(5.0, su)), 1)
                 except Exception:
                     su = opt["suggested_stake_units"]
                 stake_pct = round(max(0.5, min(7.0, su)), 2)
                 stake_amt = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * stake_pct / 100.0), 2)
-                rationale = str(rp.get("rationale") or "").strip() or _build_local_pick_rationale(opt)
+                rationale = (
+                    str(
+                        rp.get("rationale")
+                        or rp.get("motivazione")
+                        or rp.get("spiegazione")
+                        or rp.get("motivo")
+                        or ""
+                    ).strip()
+                    or _build_local_pick_rationale(opt)
+                )
 
                 validated_picks.append({
                     **opt,
@@ -2275,6 +2354,12 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                     break
 
             if not validated_picks:
+                logger.warning(
+                    "Confronto Multi-AI %s (%s): 0 pick validi. Raw picks=%s",
+                    prov,
+                    model_name,
+                    str(raw_picks)[:300],
+                )
                 return {
                     "provider": prov,
                     "label": label,
@@ -2284,7 +2369,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                     "latency_ms": latency_ms,
                     "overall_view": overall_view,
                     "picks": [],
-                    "error": "L'AI ha risposto ma non ha restituito pronostici validi associabili alle partite del dossier.",
+                    "error": "L'AI ha proposto un mercato/esito non presente tra le quote reali del dossier (es. BTTS o Doppia Chance non quotati). Riprova.",
                 }
 
             return {

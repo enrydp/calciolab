@@ -1366,21 +1366,35 @@ function extractJsonObjectBrowser(raw: string): Record<string, any> {
   throw new Error('Risposta AI non in formato JSON valido.');
 }
 
-function normalizeMarketSelectionBrowser(marketRaw: string, selectionRaw: string): [string, string] {
+function normalizeMarketSelectionBrowser(
+  marketRaw: string,
+  selectionRaw: string,
+  homeTeam = '',
+  awayTeam = ''
+): [string, string] {
   let mkt = (marketRaw || '').trim().toUpperCase().replace(/\s+/g, '');
   const sel = (selectionRaw || '').trim();
   const selLow = sel.toLowerCase().replace(',', '.').trim();
-  if (['1X2', 'ESITOFINALE', 'H2H', 'FINALE'].includes(mkt)) mkt = '1X2';
+  if (['1X2', 'ESITOFINALE', 'H2H', 'FINALE', 'ESITO'].includes(mkt)) mkt = '1X2';
   else if (['OU25', 'O/U2.5', 'OU2.5', 'OVER/UNDER2.5', 'OVER/UNDER', 'TOTALS'].includes(mkt)) mkt = 'OU25';
   else if (['BTTS', 'GOL/NOGOL', 'GG/NG', 'GOAL/NOGOAL'].includes(mkt)) mkt = 'BTTS';
 
-  if (['1', 'casa', 'home'].includes(selLow)) return ['1X2', '1'];
-  if (['x', 'pareggio', 'draw'].includes(selLow)) return ['1X2', 'X'];
-  if (['2', 'trasferta', 'away'].includes(selLow)) return ['1X2', '2'];
-  if (['over 2.5', 'over2.5', 'o2.5', 'over'].includes(selLow)) return ['OU25', 'Over 2.5'];
-  if (['under 2.5', 'under2.5', 'u2.5', 'under'].includes(selLow)) return ['OU25', 'Under 2.5'];
-  if (['gol', 'goal', 'gg', 'si', 'sì', 'yes', 'btts yes'].includes(selLow)) return ['BTTS', 'Gol'];
+  if (['1', 'casa', 'home', 'home win', 'vittoria casa', 'segno 1'].includes(selLow)) return ['1X2', '1'];
+  if (['x', 'pareggio', 'draw', 'segno x'].includes(selLow)) return ['1X2', 'X'];
+  if (['2', 'trasferta', 'away', 'away win', 'vittoria trasferta', 'segno 2'].includes(selLow)) return ['1X2', '2'];
+  if (selLow.includes('over 2.5') || selLow.includes('over2.5') || selLow.includes('o2.5') || selLow === 'over') {
+    return ['OU25', 'Over 2.5'];
+  }
+  if (selLow.includes('under 2.5') || selLow.includes('under2.5') || selLow.includes('u2.5') || selLow === 'under') {
+    return ['OU25', 'Under 2.5'];
+  }
+  if (['gol', 'goal', 'gg', 'si', 'sì', 'yes', 'btts yes', 'entrambe segnano'].includes(selLow)) return ['BTTS', 'Gol'];
   if (['nogol', 'no gol', 'no goal', 'nogoal', 'ng', 'no', 'btts no'].includes(selLow)) return ['BTTS', 'NoGol'];
+
+  const ht = homeTeam.trim().toLowerCase();
+  const at = awayTeam.trim().toLowerCase();
+  if (ht.length >= 3 && selLow.includes(ht) && (!at || !selLow.includes(at))) return ['1X2', '1'];
+  if (at.length >= 3 && selLow.includes(at) && (!ht || !selLow.includes(ht))) return ['1X2', '2'];
   return [mkt || '1X2', sel];
 }
 
@@ -3736,14 +3750,16 @@ Rispondi SOLO con JSON valido:
         ? `Formula ESATTAMENTE 1 pronostico indipendente per ciascuna delle ${dossier.length} partite fornite.`
         : `Scegli autonomamente le ${effectiveMax} partite/giocate migliori dal dossier (max 1 per partita).`;
 
+    const availMkts = Array.from(new Set(dossier.flatMap((d) => Object.keys(d.mercati || {})))).sort();
+    const mktsHint = availMkts.length ? availMkts.join(' | ') : '1X2 | OU25';
     const comparePrompt = `Agisci come analista calcistico indipendente per Calcio Lab.
 Profilo: ${profile} (${profileRules}). Bankroll: ${bankroll}€.
 ${selectionRule}
-Usa ESCLUSIVAMENTE match_id, mercati ("1X2", "OU25", "BTTS") ed esiti esatti presenti nel dossier JSON.
+Usa ESCLUSIVAMENTE match_id, mercati (${mktsHint}) ed esiti esatti presenti dentro "mercati" di quella partita nel dossier JSON (non proporre mercati non quotati).
 DOSSIER PARTITE REALI (JSON):
 ${JSON.stringify(dossier)}
 Rispondi SOLO con JSON valido:
-{"overall_view":"2-3 frasi in italiano","picks":[{"match_id":123,"market":"1X2","selection":"1","confidence":"Alto","stake_units":1.5,"rationale":"2 frasi"}]}`;
+{"overall_view":"2-3 frasi in italiano","picks":[{"match_id":123,"market":"${mktsHint}","selection":"1","confidence":"Alto","stake_units":1.5,"rationale":"2 frasi"}]}`;
 
     const results: AiComparePredictionProviderResult[] = await Promise.all(
       targets.map(async (entry): Promise<AiComparePredictionProviderResult> => {
@@ -3752,16 +3768,45 @@ Rispondi SOLO con JSON valido:
           const raw = await callSingleBrowserEntry(entry, ADVISORY_SYSTEM_PROMPT, comparePrompt);
           const latency_ms = Math.round(performance.now() - t0);
           const parsed = extractJsonObjectBrowser(raw);
-          const overall_view = String(parsed.overall_view || '').trim();
-          const rawPicks = Array.isArray(parsed.picks) ? parsed.picks : [];
+          const overall_view = String(parsed.overall_view || parsed.strategy_summary || parsed.sintesi || '').trim();
+          const rawPicks =
+            (Array.isArray(parsed.picks) && parsed.picks) ||
+            (Array.isArray(parsed.pronostici) && parsed.pronostici) ||
+            (Array.isArray(parsed.recommendations) && parsed.recommendations) ||
+            (Array.isArray(parsed.giocate) && parsed.giocate) ||
+            (parsed.market || parsed.mercato || parsed.selection || parsed.esito ? [parsed] : []);
           const validated: AiRecommendedPick[] = [];
           const seenMids = new Set<number>();
 
           for (const rp of rawPicks) {
             if (!rp || typeof rp !== 'object') continue;
-            const mid = Number(rp.match_id);
+            let mid = Number(rp.match_id ?? rp.id);
+            if (!Number.isFinite(mid) || !matchById.has(mid)) {
+              const numM = String(rp.match_id ?? rp.id ?? '').match(/\d+/);
+              if (numM) mid = Number(numM[0]);
+            }
+            if (!Number.isFinite(mid) || !matchById.has(mid)) {
+              const pLbl = String(rp.partita || rp.match_label || rp.match || '').toLowerCase();
+              if (pLbl) {
+                for (const [cid, cm] of matchById.entries()) {
+                  if (pLbl.includes(cm.home_team.toLowerCase()) && pLbl.includes(cm.away_team.toLowerCase())) {
+                    mid = cid;
+                    break;
+                  }
+                }
+              }
+            }
+            if ((!Number.isFinite(mid) || !matchById.has(mid)) && matchById.size === 1) {
+              mid = Array.from(matchById.keys())[0];
+            }
             if (!Number.isFinite(mid) || !matchById.has(mid) || seenMids.has(mid)) continue;
-            const [mktNorm, selNorm] = normalizeMarketSelectionBrowser(String(rp.market || ''), String(rp.selection || ''));
+            const mObj = matchById.get(mid)!;
+            const [mktNorm, selNorm] = normalizeMarketSelectionBrowser(
+              String(rp.market || rp.mercato || ''),
+              String(rp.selection || rp.esito || rp.pick || rp.segno || ''),
+              mObj.home_team,
+              mObj.away_team
+            );
             let opt = optionLookup.get(`${mid}||${mktNorm}||${selNorm}`);
             if (!opt) {
               for (const [k, v] of optionLookup.entries()) {
@@ -3773,11 +3818,11 @@ Rispondi SOLO con JSON valido:
             }
             if (!opt) continue;
             seenMids.add(mid);
-            const confRaw = String(rp.confidence || '').trim();
+            const confRaw = String(rp.confidence || rp.fiducia || '').trim();
             const confCap = confRaw.charAt(0).toUpperCase() + confRaw.slice(1).toLowerCase();
             const conf: 'Alto' | 'Medio' | 'Basso' =
               confCap === 'Alto' || confCap === 'Medio' || confCap === 'Basso' ? confCap : opt.confidence;
-            const suRaw = Number(rp.stake_units);
+            const suRaw = Number(rp.stake_units ?? rp.stake);
             const su = Number.isFinite(suRaw) ? round(Math.max(0.5, Math.min(5.0, suRaw)), 1) : opt.suggested_stake_units;
             const stakePct = round(Math.max(0.5, Math.min(7.0, su)), 2);
             const stakeAmt = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
@@ -3787,7 +3832,7 @@ Rispondi SOLO con JSON valido:
               suggested_stake_units: su,
               suggested_stake_pct: stakePct,
               suggested_stake_amount: stakeAmt,
-              rationale: String(rp.rationale || '').trim() || opt.rationale,
+              rationale: String(rp.rationale || rp.motivazione || rp.spiegazione || '').trim() || opt.rationale,
             });
             if (validated.length >= effectiveMax) break;
           }
@@ -3802,7 +3847,7 @@ Rispondi SOLO con JSON valido:
               latency_ms,
               overall_view,
               picks: [],
-              error: 'Risposta ricevuta ma senza pronostici validi associabili al dossier.',
+              error: "L'AI ha proposto un mercato/esito non presente tra le quote reali del dossier (es. BTTS o Doppia Chance non quotati). Riprova.",
             };
           }
           return {
