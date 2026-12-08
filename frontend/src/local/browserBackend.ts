@@ -1,10 +1,18 @@
 import {
+  AiCompareChatProviderResult,
+  AiCompareChatResponse,
+  AiComparePredictionProviderResult,
+  AiComparePredictionsResponse,
+  AiConfiguredProvider,
+  AiConsensusMatchRow,
   AiHistoryItem,
   AiHistoryKind,
   AiNewsSummary,
+  AiProviderId,
   AiQuotaStatus,
   AiRecommendationsResponse,
   AiRecommendedPick,
+  AutoSettleResponse,
   Bet,
   BoardItem,
   BreakdownRow,
@@ -578,6 +586,153 @@ function normalizeOpenRouterFreeModel(model?: string, strict = false): string {
   return DEFAULT_OPENROUTER_FREE_MODEL;
 }
 
+const BROWSER_PROVIDER_LABELS: Record<AiProviderId, string> = {
+  gemini: 'Google Gemini',
+  openrouter: 'OpenRouter Free',
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI / ChatGPT',
+};
+
+interface BrowserProviderEntry {
+  provider: AiProviderId;
+  apiKey: string;
+  model: string;
+  scope: 'personale' | 'gruppo';
+  label: string;
+}
+
+function getOrderedBrowserProviderEntries(
+  db: BrowserDb,
+  user?: StoredUser | null,
+  requireVision = false
+): BrowserProviderEntry[] {
+  const base: AiProviderId[] = ['gemini', 'openrouter', 'deepseek', 'openai'];
+  const chain: BrowserProviderEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  const appendGroup = (
+    scope: 'personale' | 'gruppo',
+    prefRaw: string,
+    gemKey: string,
+    gemModel: string,
+    orKey: string,
+    orModel: string,
+    dsKey: string,
+    dsModel: string,
+    oaiKey: string,
+    oaiModel: string
+  ) => {
+    const pref = (prefRaw || 'auto').trim().toLowerCase() as AiProviderId | 'auto';
+    const order: AiProviderId[] =
+      pref === 'gemini' || pref === 'openrouter' || pref === 'deepseek' || pref === 'openai'
+        ? [pref, ...base.filter((p) => p !== pref)]
+        : base;
+    for (const p of order) {
+      if (requireVision && p === 'deepseek') continue;
+      if (p === 'gemini' && gemKey.trim()) {
+        const k = gemKey.trim();
+        const sig = `gemini::${k}`;
+        if (!seenKeys.has(sig)) {
+          seenKeys.add(sig);
+          chain.push({
+            provider: 'gemini',
+            apiKey: k,
+            model: gemModel.trim() || 'gemini-2.5-flash',
+            scope,
+            label: BROWSER_PROVIDER_LABELS.gemini,
+          });
+        }
+      } else if (p === 'openrouter' && orKey.trim()) {
+        const k = orKey.trim();
+        const sig = `openrouter::${k}`;
+        if (!seenKeys.has(sig)) {
+          seenKeys.add(sig);
+          chain.push({
+            provider: 'openrouter',
+            apiKey: k,
+            model: normalizeOpenRouterFreeModel(orModel, false),
+            scope,
+            label: BROWSER_PROVIDER_LABELS.openrouter,
+          });
+        }
+      } else if (p === 'deepseek' && dsKey.trim()) {
+        const k = dsKey.trim();
+        const sig = `deepseek::${k}`;
+        if (!seenKeys.has(sig)) {
+          seenKeys.add(sig);
+          chain.push({
+            provider: 'deepseek',
+            apiKey: k,
+            model: dsModel.trim() || 'deepseek-chat',
+            scope,
+            label: BROWSER_PROVIDER_LABELS.deepseek,
+          });
+        }
+      } else if (p === 'openai' && oaiKey.trim()) {
+        const k = oaiKey.trim();
+        const sig = `openai::${k}`;
+        if (!seenKeys.has(sig)) {
+          seenKeys.add(sig);
+          chain.push({
+            provider: 'openai',
+            apiKey: k,
+            model: oaiModel.trim() || 'gpt-4o-mini',
+            scope,
+            label: BROWSER_PROVIDER_LABELS.openai,
+          });
+        }
+      }
+    }
+  };
+
+  if (user) {
+    appendGroup(
+      'personale',
+      user.ai_provider_preference || 'auto',
+      user.gemini_api_key || '',
+      user.gemini_model || 'gemini-2.5-flash',
+      user.openrouter_api_key || '',
+      user.openrouter_model || DEFAULT_OPENROUTER_FREE_MODEL,
+      user.deepseek_api_key || '',
+      user.deepseek_model || 'deepseek-chat',
+      user.openai_api_key || '',
+      user.openai_model || 'gpt-4o-mini'
+    );
+  }
+
+  const s = db.settings;
+  appendGroup(
+    'gruppo',
+    s.ai_provider_preference || 'auto',
+    s.gemini_api_key || '',
+    s.gemini_model || 'gemini-2.5-flash',
+    s.openrouter_api_key || '',
+    s.openrouter_model || DEFAULT_OPENROUTER_FREE_MODEL,
+    s.deepseek_api_key || '',
+    s.deepseek_model || 'deepseek-chat',
+    s.openai_api_key || '',
+    s.openai_model || 'gpt-4o-mini'
+  );
+
+  return chain;
+}
+
+function getUniqueBrowserProviders(
+  db: BrowserDb,
+  user?: StoredUser | null,
+  requireVision = false
+): BrowserProviderEntry[] {
+  const chain = getOrderedBrowserProviderEntries(db, user, requireVision);
+  const seen = new Set<AiProviderId>();
+  const unique: BrowserProviderEntry[] = [];
+  for (const entry of chain) {
+    if (seen.has(entry.provider)) continue;
+    seen.add(entry.provider);
+    unique.push(entry);
+  }
+  return unique;
+}
+
 function activeAiProvider(s: StoredSettings): 'gemini' | 'openrouter' | 'deepseek' | 'openai' | null {
   const pref = (s.ai_provider_preference || 'auto').toLowerCase();
   if (pref === 'gemini' && s.gemini_api_key.trim()) return 'gemini';
@@ -591,24 +746,24 @@ function activeAiProvider(s: StoredSettings): 'gemini' | 'openrouter' | 'deepsee
   return null;
 }
 
-function getAiQuota(db: BrowserDb): AiQuotaStatus {
+function getAiQuota(db: BrowserDb, user?: StoredUser | null): AiQuotaStatus {
   const todayPrefix = new Date().toISOString().slice(0, 10);
   const used = db.aiUsageDates.filter((d) => d.startsWith(todayPrefix)).length;
-  const prov = activeAiProvider(db.settings);
+  const uniqueProviders = getUniqueBrowserProviders(db, user);
+  const first = uniqueProviders[0] || null;
   const limit = db.settings.ai_daily_limit || 50;
+  const avail: AiConfiguredProvider[] = uniqueProviders.map((p) => ({
+    provider: p.provider,
+    model: p.model,
+    scope: p.scope,
+    label: p.label,
+  }));
   return {
-    ai_enabled: prov !== null,
-    provider: prov ?? 'locale (configura API Key in Impostazioni)',
-    model:
-      prov === 'gemini'
-        ? db.settings.gemini_model || 'gemini-2.5-flash'
-        : prov === 'openrouter'
-        ? normalizeOpenRouterFreeModel(db.settings.openrouter_model, false)
-        : prov === 'deepseek'
-        ? db.settings.deepseek_model || 'deepseek-chat'
-        : prov === 'openai'
-        ? db.settings.openai_model || 'gpt-4o-mini'
-        : 'parser-locale',
+    ai_enabled: first !== null,
+    provider: first ? `${first.provider} (${first.scope})` : 'locale (configura API Key in Impostazioni)',
+    model: first ? first.model : 'parser-locale',
+    scope: first ? first.scope : 'locale',
+    available_providers: avail,
     daily_limit: limit,
     used_today: used,
     remaining_today: Math.max(0, limit - used),
@@ -960,41 +1115,19 @@ function computeUserStats(bets: Bet[]): UserStats {
   };
 }
 
-function getOrderedBrowserProviders(
-  s: StoredSettings,
-  requireVision = false
-): ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] {
-  const pref = (s.ai_provider_preference || 'auto').toLowerCase();
-  const base: ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] = ['gemini', 'openrouter', 'deepseek', 'openai'];
-  const order =
-    pref === 'gemini' || pref === 'openrouter' || pref === 'deepseek' || pref === 'openai'
-      ? [pref, ...base.filter((p) => p !== pref)]
-      : base;
-  const out: ('gemini' | 'openrouter' | 'deepseek' | 'openai')[] = [];
-  for (const p of order) {
-    if (requireVision && p === 'deepseek') continue;
-    if (p === 'gemini' && s.gemini_api_key.trim()) out.push('gemini');
-    if (p === 'openrouter' && (s.openrouter_api_key || '').trim()) out.push('openrouter');
-    if (p === 'deepseek' && (s.deepseek_api_key || '').trim()) out.push('deepseek');
-    if (p === 'openai' && s.openai_api_key.trim()) out.push('openai');
-  }
-  return out;
-}
-
-async function callSingleBrowserLlm(
-  db: BrowserDb,
-  provider: 'gemini' | 'openrouter' | 'deepseek' | 'openai',
+async function callSingleBrowserEntry(
+  entry: BrowserProviderEntry,
   systemPrompt: string,
   userPrompt: string,
   imageBase64?: string,
   imageMime = 'image/jpeg'
 ): Promise<string> {
+  const { provider, apiKey, model } = entry;
   if (provider === 'gemini') {
-    const model = db.settings.gemini_model || 'gemini-2.5-flash';
     const isGemma = model.toLowerCase().includes('gemma');
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
-    )}:generateContent?key=${encodeURIComponent(db.settings.gemini_api_key.trim())}`;
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const parts: any[] = [{ text: isGemma ? `${systemPrompt}\n\n${userPrompt}` : userPrompt }];
     if (imageBase64) {
       parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
@@ -1020,7 +1153,7 @@ async function callSingleBrowserLlm(
   }
 
   if (provider === 'openrouter') {
-    const model = normalizeOpenRouterFreeModel(db.settings.openrouter_model, true);
+    const safeModel = normalizeOpenRouterFreeModel(model, true);
     const userContent: any = imageBase64
       ? [
           { type: 'text', text: userPrompt },
@@ -1031,12 +1164,12 @@ async function callSingleBrowserLlm(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${(db.settings.openrouter_api_key || '').trim()}`,
+        Authorization: `Bearer ${apiKey}`,
         'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
         'X-Title': 'Calcio Lab',
       },
       body: JSON.stringify({
-        model,
+        model: safeModel,
         temperature: 0.25,
         max_tokens: 1500,
         messages: [
@@ -1054,15 +1187,14 @@ async function callSingleBrowserLlm(
   }
 
   if (provider === 'deepseek') {
-    const model = db.settings.deepseek_model || 'deepseek-chat';
     const resp = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${(db.settings.deepseek_api_key || '').trim()}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model,
+        model: model || 'deepseek-chat',
         temperature: 0.25,
         max_tokens: 1500,
         messages: [
@@ -1079,7 +1211,6 @@ async function callSingleBrowserLlm(
     return String(data?.choices?.[0]?.message?.content || '').trim();
   }
 
-  const model = db.settings.openai_model || 'gpt-4o-mini';
   const userContent: any = imageBase64
     ? [
         { type: 'text', text: userPrompt },
@@ -1090,10 +1221,10 @@ async function callSingleBrowserLlm(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${db.settings.openai_api_key.trim()}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model,
+      model: model || 'gpt-4o-mini',
       temperature: 0.25,
       max_tokens: 1500,
       messages: [
@@ -1110,24 +1241,102 @@ async function callSingleBrowserLlm(
   return String(data?.choices?.[0]?.message?.content || '').trim();
 }
 
-async function callLlmFromBrowser(
+async function callLlmFromBrowserWithMeta(
   db: BrowserDb,
   systemPrompt: string,
   userPrompt: string,
-  imageBase64?: string,
-  imageMime = 'image/jpeg'
-): Promise<string> {
-  const providers = getOrderedBrowserProviders(db.settings, Boolean(imageBase64));
-  if (!providers.length) throw new Error('Nessuna API Key AI configurata.');
+  opts?: {
+    imageBase64?: string;
+    imageMime?: string;
+    user?: StoredUser | null;
+    providerOverride?: string | null;
+  }
+): Promise<{ text: string; providerLabel: string }> {
+  let chain = getOrderedBrowserProviderEntries(db, opts?.user, Boolean(opts?.imageBase64));
+  const forced = (opts?.providerOverride || '').trim().toLowerCase();
+  if (forced === 'gemini' || forced === 'openrouter' || forced === 'deepseek' || forced === 'openai') {
+    chain = chain.filter((e) => e.provider === forced);
+    if (!chain.length) {
+      throw new ApiError(400, `Il provider '${BROWSER_PROVIDER_LABELS[forced]}' non è configurato nelle Impostazioni.`);
+    }
+  } else if (!chain.length) {
+    throw new Error('Nessuna API Key AI configurata.');
+  }
+
   let lastErr: any = null;
-  for (const prov of providers) {
+  for (let idx = 0; idx < chain.length; idx++) {
+    const entry = chain[idx];
     try {
-      return await callSingleBrowserLlm(db, prov, systemPrompt, userPrompt, imageBase64, imageMime);
+      const text = await callSingleBrowserEntry(
+        entry,
+        systemPrompt,
+        userPrompt,
+        opts?.imageBase64,
+        opts?.imageMime || 'image/jpeg'
+      );
+      const tag =
+        forced === 'gemini' || forced === 'openrouter' || forced === 'deepseek' || forced === 'openai'
+          ? `${entry.scope} • scelto`
+          : idx === 0
+          ? entry.scope
+          : `${entry.scope} • fallback automatico`;
+      return { text, providerLabel: `${entry.provider} / ${entry.model} (${tag})` };
     } catch (err) {
       lastErr = err;
     }
   }
   throw lastErr || new Error('Tutti i provider AI hanno restituito errore.');
+}
+
+async function callLlmFromBrowser(
+  db: BrowserDb,
+  systemPrompt: string,
+  userPrompt: string,
+  imageBase64?: string,
+  imageMime = 'image/jpeg',
+  user?: StoredUser | null
+): Promise<string> {
+  const { text } = await callLlmFromBrowserWithMeta(db, systemPrompt, userPrompt, {
+    imageBase64,
+    imageMime,
+    user,
+  });
+  return text;
+}
+
+function extractJsonObjectBrowser(raw: string): Record<string, any> {
+  const cleaned = (raw || '').trim().replace(/^```(?:json)?|```$/gm, '').trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // fallback slice
+  }
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  }
+  throw new Error('Risposta AI non in formato JSON valido.');
+}
+
+function normalizeMarketSelectionBrowser(marketRaw: string, selectionRaw: string): [string, string] {
+  let mkt = (marketRaw || '').trim().toUpperCase().replace(/\s+/g, '');
+  const sel = (selectionRaw || '').trim();
+  const selLow = sel.toLowerCase().replace(',', '.').trim();
+  if (['1X2', 'ESITOFINALE', 'H2H', 'FINALE'].includes(mkt)) mkt = '1X2';
+  else if (['OU25', 'O/U2.5', 'OU2.5', 'OVER/UNDER2.5', 'OVER/UNDER', 'TOTALS'].includes(mkt)) mkt = 'OU25';
+  else if (['BTTS', 'GOL/NOGOL', 'GG/NG', 'GOAL/NOGOAL'].includes(mkt)) mkt = 'BTTS';
+
+  if (['1', 'casa', 'home'].includes(selLow)) return ['1X2', '1'];
+  if (['x', 'pareggio', 'draw'].includes(selLow)) return ['1X2', 'X'];
+  if (['2', 'trasferta', 'away'].includes(selLow)) return ['1X2', '2'];
+  if (['over 2.5', 'over2.5', 'o2.5', 'over'].includes(selLow)) return ['OU25', 'Over 2.5'];
+  if (['under 2.5', 'under2.5', 'u2.5', 'under'].includes(selLow)) return ['OU25', 'Under 2.5'];
+  if (['gol', 'goal', 'gg', 'si', 'sì', 'yes', 'btts yes'].includes(selLow)) return ['BTTS', 'Gol'];
+  if (['nogol', 'no gol', 'no goal', 'nogoal', 'ng', 'no', 'btts no'].includes(selLow)) return ['BTTS', 'NoGol'];
+  return [mkt || '1X2', sel];
 }
 
 const ADVISORY_SYSTEM_PROMPT = `Sei l'Assistente AI di "Calcio Lab", una web app italiana di analisi statistica e registro personale per scommesse responsabili presso bookmaker con licenza ADM (18+).
@@ -1714,6 +1923,407 @@ export async function handleLocalApi<T = any>(
   if (path === '/api/bets/stats/me' && method === 'GET') {
     const myBets = db.bets.filter((b) => b.user_id === currentUser.id);
     return computeUserStats(myBets) as T;
+  }
+
+  if (path === '/api/bets/auto-settle' && method === 'POST') {
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const pendingBets = db.bets.filter((b) => b.user_id === currentUser.id && b.status === 'PENDING');
+    if (!pendingBets.length) {
+      return {
+        checked_count: 0,
+        settled_count: 0,
+        pending_remaining: 0,
+        sources_used: [],
+        settled_bets: [],
+        unmatched: [],
+        message: 'Non ci sono giocate in attesa (PENDING) da verificare.',
+      } as AutoSettleResponse as T;
+    }
+
+    const normTeam = (name: string): string => {
+      const aliases: Record<string, string> = {
+        'inter milan': 'inter',
+        'fc internazionale': 'inter',
+        internazionale: 'inter',
+        'ac milan': 'milan',
+        'as roma': 'roma',
+        'ss lazio': 'lazio',
+        'ssc napoli': 'napoli',
+        'bayern monaco': 'bayern munich',
+        'fc bayern munchen': 'bayern munich',
+        'bayer 04 leverkusen': 'bayer leverkusen',
+        'eintracht francoforte': 'eintracht frankfurt',
+        'rb lipsia': 'rb leipzig',
+        stoccarda: 'stuttgart',
+        'borussia dortmund': 'dortmund',
+        'man city': 'manchester city',
+        'man utd': 'manchester united',
+        'man united': 'manchester united',
+        'tottenham hotspur': 'tottenham',
+        'newcastle united': 'newcastle',
+        barcellona: 'barcelona',
+        'atletico de madrid': 'atletico madrid',
+      };
+      const clean = (name || '')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (aliases[clean]) return aliases[clean];
+      const noise = new Set(['fc', 'cf', 'ac', 'as', 'ss', 'sc', 'us', 'uc', 'bc', 'cfc', 'ssc', 'acf', 'calcio', 'club']);
+      const reduced = clean
+        .split(' ')
+        .filter((t) => t && !noise.has(t))
+        .join(' ') || clean;
+      return aliases[reduced] || reduced;
+    };
+
+    const teamsMatchBrowser = (a: string, b: string): boolean => {
+      const na = normTeam(a);
+      const nb = normTeam(b);
+      if (!na || !nb) return false;
+      if (na === nb) return true;
+      if ((na.length >= 4 && nb.includes(na)) || (nb.length >= 4 && na.includes(nb))) return true;
+      const ta = new Set(na.split(' '));
+      const tb = new Set(nb.split(' '));
+      const inter = [...ta].filter((x) => tb.has(x));
+      if (!inter.length) return false;
+      if (ta.size >= 2 && tb.size >= 2 && inter.length === 1 && ['manchester', 'real', 'atletico', 'borussia'].includes(inter[0])) {
+        return false;
+      }
+      return inter.length / Math.min(ta.size, tb.size) >= 0.75 && inter.some((x) => x.length >= 4);
+    };
+
+    const evalSingle = (marketRaw: string, selRaw: string, hg: number, ag: number): 'WON' | 'LOST' | 'VOID' | null => {
+      const mkt = (marketRaw || '').trim().toLowerCase();
+      const sel = (selRaw || '').trim().toLowerCase().replace(',', '.').replace(/\s+/g, ' ');
+      const total = hg + ag;
+      const exactM = sel.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+      if (exactM) return hg === Number(exactM[1]) && ag === Number(exactM[2]) ? 'WON' : 'LOST';
+      if (mkt.includes('dnb') || mkt.includes('draw no bet') || sel.startsWith('dnb')) {
+        const tok = sel.replace('dnb', '').trim();
+        if (['1', 'casa', 'home'].includes(tok)) return hg > ag ? 'WON' : hg === ag ? 'VOID' : 'LOST';
+        if (['2', 'trasferta', 'away'].includes(tok)) return ag > hg ? 'WON' : hg === ag ? 'VOID' : 'LOST';
+      }
+      const ouM = sel.match(/\b(over|under|o|u)\s*(\d+(?:\.\d+)?)\b/);
+      if (ouM && (ouM[1] === 'over' || ouM[1] === 'under' || mkt.includes('ou') || mkt.includes('over') || mkt.includes('under'))) {
+        const line = Number(ouM[2]);
+        if (ouM[1] === 'over' || ouM[1] === 'o') return total > line ? 'WON' : total === line ? 'VOID' : 'LOST';
+        return total < line ? 'WON' : total === line ? 'VOID' : 'LOST';
+      }
+      if (['gol', 'goal', 'gg', 'btts yes', 'si', 'sì', 'yes'].includes(sel)) return hg > 0 && ag > 0 ? 'WON' : 'LOST';
+      if (['nogol', 'no gol', 'no goal', 'nogoal', 'ng', 'btts no', 'no'].includes(sel)) return hg === 0 || ag === 0 ? 'WON' : 'LOST';
+      const dc = sel.replace(/\s+/g, '').toUpperCase();
+      if (dc === '1X' || dc === 'X1') return hg >= ag ? 'WON' : 'LOST';
+      if (dc === 'X2' || dc === '2X') return ag >= hg ? 'WON' : 'LOST';
+      if (dc === '12' || dc === '21') return hg !== ag ? 'WON' : 'LOST';
+      if (dc === '1' || sel === 'casa' || sel === 'home') return hg > ag ? 'WON' : 'LOST';
+      if (dc === 'X' || sel === 'pareggio' || sel === 'draw') return hg === ag ? 'WON' : 'LOST';
+      if (dc === '2' || sel === 'trasferta' || sel === 'away') return ag > hg ? 'WON' : 'LOST';
+      return null;
+    };
+
+    const evalOutcome = (market: string, selection: string, hg: number, ag: number): 'WON' | 'LOST' | 'VOID' | null => {
+      const s = (selection || '').trim();
+      if (!s) return null;
+      if (s.includes('+') || s.includes('&')) {
+        const parts = s.split(/[+&]/).map((p) => p.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          const subs = parts.map((p) => evalSingle(market, p, hg, ag));
+          if (subs.some((x) => x === null)) return null;
+          if (subs.some((x) => x === 'LOST')) return 'LOST';
+          if (subs.every((x) => x === 'WON')) return 'WON';
+          return 'VOID';
+        }
+      }
+      return evalSingle(market, s, hg, ag);
+    };
+
+    const cutoffMs = now - 95 * 60_000;
+    const eligible: Bet[] = [];
+    const unmatched: AutoSettleResponse['unmatched'] = [];
+    const leaguesNeeded = new Set<string>();
+    let earliestMs = now - 7 * 86400_000;
+
+    const leagueNameToCode: Record<string, string> = {
+      'serie a': 'SA',
+      'serie b': 'SB',
+      'premier league': 'PL',
+      'la liga': 'PD',
+      bundesliga: 'BL1',
+      'ligue 1': 'FL1',
+      'champions league': 'CL',
+      'europa league': 'EL',
+      'conference league': 'ECL',
+    };
+
+    for (const b of pendingBets) {
+      const m = b.match_id ? db.matches.find((x) => x.id === b.match_id) : undefined;
+      const effCommence = b.commence_time || m?.commence_time || null;
+      const alreadyScored = Boolean(m && m.home_score !== null && m.away_score !== null && m.status === 'FINISHED');
+      if (effCommence && !alreadyScored && Date.parse(effCommence) > cutoffMs) {
+        unmatched.push({ bet_id: b.id, match_label: b.match_label, reason: 'Partita non ancora terminata' });
+        continue;
+      }
+      if (effCommence) {
+        const ms = Date.parse(effCommence);
+        if (Number.isFinite(ms) && ms < earliestMs) {
+          earliestMs = Math.max(now - 21 * 86400_000, ms - 86400_000);
+        }
+      }
+      eligible.push(b);
+      const code = m?.league_code || leagueNameToCode[(b.league_name || '').trim().toLowerCase()];
+      if (code) leaguesNeeded.add(code);
+    }
+
+    if (!eligible.length) {
+      return {
+        checked_count: 0,
+        settled_count: 0,
+        pending_remaining: pendingBets.length,
+        sources_used: [],
+        settled_bets: [],
+        unmatched,
+        message: `Tutte le ${pendingBets.length} giocate in attesa riguardano partite non ancora concluse.`,
+      } as AutoSettleResponse as T;
+    }
+
+    if (!leaguesNeeded.size) {
+      ['SA', 'SB', 'PL', 'PD', 'BL1', 'CL'].forEach((c) => leaguesNeeded.add(c));
+    }
+
+    type RemoteScore = {
+      external_id?: string;
+      home_team: string;
+      home_short: string;
+      away_team: string;
+      away_short: string;
+      home_score: number;
+      away_score: number;
+      commence_ms: number | null;
+      source: string;
+    };
+    const remoteResults: RemoteScore[] = [];
+    const sourcesUsed: string[] = [];
+
+    const espnMap: Record<string, string> = {
+      SA: 'ita.1',
+      SB: 'ita.2',
+      PL: 'eng.1',
+      PD: 'esp.1',
+      BL1: 'ger.1',
+      FL1: 'fra.1',
+      CL: 'uefa.champions',
+      EL: 'uefa.europa',
+      ECL: 'uefa.europa.conf',
+    };
+    const fmtYmd = (ms: number) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '');
+    const dateRange = `${fmtYmd(earliestMs)}-${fmtYmd(now + 86400_000)}`;
+
+    // 1. ESPN Public Scoreboard (gratis, CORS-friendly)
+    let espnFoundAny = false;
+    for (const code of leaguesNeeded) {
+      const slug = espnMap[code];
+      if (!slug) continue;
+      try {
+        const resp = await fetch(
+          `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/scoreboard?dates=${dateRange}&limit=100`
+        );
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        for (const ev of data.events || []) {
+          const comp = ev.competitions?.[0];
+          const stType = comp?.status?.type;
+          if (!stType?.completed) continue;
+          const stName = String(stType.name || '').toUpperCase();
+          if (stName.includes('POSTPONED') || stName.includes('CANCEL')) continue;
+          const hc = (comp.competitors || []).find((c: any) => c.homeAway === 'home');
+          const ac = (comp.competitors || []).find((c: any) => c.homeAway === 'away');
+          if (!hc || !ac) continue;
+          const hg = Number(hc.score);
+          const ag = Number(ac.score);
+          if (!Number.isFinite(hg) || !Number.isFinite(ag)) continue;
+          remoteResults.push({
+            home_team: hc.team?.displayName || '',
+            home_short: hc.team?.shortDisplayName || hc.team?.displayName || '',
+            away_team: ac.team?.displayName || '',
+            away_short: ac.team?.shortDisplayName || ac.team?.displayName || '',
+            home_score: hg,
+            away_score: ag,
+            commence_ms: ev.date ? Date.parse(ev.date) : null,
+            source: 'ESPN',
+          });
+          espnFoundAny = true;
+        }
+      } catch {
+        // ignore network/CORS error
+      }
+    }
+    if (espnFoundAny) sourcesUsed.push('ESPN');
+
+    // 2. The Odds API /scores se configurata e utile
+    const oddsKey = (currentUser.the_odds_api_key || '').trim() || (db.settings.the_odds_api_key || '').trim();
+    if (oddsKey && !remoteResults.length) {
+      let odFoundAny = false;
+      for (const lg of LEAGUES) {
+        if (!leaguesNeeded.has(lg.code)) continue;
+        try {
+          const resp = await fetch(
+            `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/scores/?apiKey=${encodeURIComponent(oddsKey)}&daysFrom=3`
+          );
+          if (!resp.ok) continue;
+          const events: any[] = await resp.json();
+          for (const ev of events) {
+            if (!ev.completed || !Array.isArray(ev.scores)) continue;
+            let hg: number | null = null;
+            let ag: number | null = null;
+            for (const sc of ev.scores) {
+              const v = Number(sc.score);
+              if (!Number.isFinite(v)) continue;
+              if (sc.name === ev.home_team) hg = v;
+              else if (sc.name === ev.away_team) ag = v;
+            }
+            if (hg === null || ag === null) continue;
+            remoteResults.push({
+              external_id: `oddsapi_${ev.id}`,
+              home_team: ev.home_team || '',
+              home_short: ev.home_team || '',
+              away_team: ev.away_team || '',
+              away_short: ev.away_team || '',
+              home_score: hg,
+              away_score: ag,
+              commence_ms: ev.commence_time ? Date.parse(ev.commence_time) : null,
+              source: 'The Odds API',
+            });
+            odFoundAny = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (odFoundAny) sourcesUsed.push('The Odds API');
+    }
+
+    const findScore = (hName: string, aName: string, cIso: string | null, extId?: string): RemoteScore | null => {
+      if (extId) {
+        const exact = remoteResults.find((r) => r.external_id === extId);
+        if (exact) return exact;
+      }
+      const cMs = cIso ? Date.parse(cIso) : null;
+      let best: RemoteScore | null = null;
+      let bestDiff = Infinity;
+      for (const r of remoteResults) {
+        const hOk = teamsMatchBrowser(hName, r.home_team) || teamsMatchBrowser(hName, r.home_short);
+        const aOk = teamsMatchBrowser(aName, r.away_team) || teamsMatchBrowser(aName, r.away_short);
+        if (!hOk || !aOk) continue;
+        if (cMs && Number.isFinite(cMs) && r.commence_ms && Number.isFinite(r.commence_ms)) {
+          const diffH = Math.abs(r.commence_ms - cMs) / 3600_000;
+          if (diffH > 72) continue;
+          if (diffH < bestDiff) {
+            bestDiff = diffH;
+            best = r;
+          }
+        } else if (!best) {
+          best = r;
+        }
+      }
+      return best;
+    };
+
+    const settledBets: AutoSettleResponse['settled_bets'] = [];
+    for (const b of eligible) {
+      const m = b.match_id ? db.matches.find((x) => x.id === b.match_id) : undefined;
+      let hg: number | null = null;
+      let ag: number | null = null;
+      let src = '';
+
+      if (m && m.home_score !== null && m.away_score !== null && m.status === 'FINISHED') {
+        hg = m.home_score;
+        ag = m.away_score;
+        src = 'DB Calcio Lab';
+      } else {
+        let hName = m?.home_team || '';
+        let aName = m?.away_team || '';
+        if (!hName || !aName) {
+          const parts = (b.match_label || '').split(/\s+(?:-|–|—|vs\.?)\s+/i);
+          if (parts.length < 2) {
+            unmatched.push({ bet_id: b.id, match_label: b.match_label, reason: 'Formato nome partita non riconoscibile' });
+            continue;
+          }
+          hName = parts[0].trim();
+          aName = parts[1].trim();
+        }
+        const found = findScore(hName, aName, b.commence_time || m?.commence_time || null, m?.external_id);
+        if (!found) {
+          unmatched.push({ bet_id: b.id, match_label: b.match_label, reason: 'Risultato finale non ancora disponibile' });
+          continue;
+        }
+        hg = found.home_score;
+        ag = found.away_score;
+        src = found.source;
+        if (m) {
+          m.home_score = hg;
+          m.away_score = ag;
+          m.status = 'FINISHED';
+        }
+      }
+
+      const outcome = evalOutcome(b.market, b.selection, hg, ag);
+      if (!outcome) {
+        unmatched.push({
+          bet_id: b.id,
+          match_label: b.match_label,
+          reason: `Risultato ${hg}-${ag} trovato, ma '${b.market} ${b.selection}' richiede conferma manuale`,
+        });
+        continue;
+      }
+
+      b.status = outcome;
+      b.profit = computeBetProfit(outcome, b.odds, b.stake);
+      b.settled_at = nowIso;
+      const tag = `[Esito auto: ${hg}-${ag} • ${src}]`;
+      if (!b.notes) b.notes = tag;
+      else if (!b.notes.includes('[Esito auto:')) b.notes = `${b.notes} ${tag}`.slice(0, 500);
+
+      settledBets.push({
+        bet_id: b.id,
+        match_label: b.match_label,
+        score: `${hg}-${ag}`,
+        market: b.market,
+        selection: b.selection,
+        status: outcome,
+        profit: b.profit,
+        source: src,
+      });
+    }
+
+    if (settledBets.length) saveDb(db);
+
+    const wonC = settledBets.filter((s) => s.status === 'WON').length;
+    const lostC = settledBets.filter((s) => s.status === 'LOST').length;
+    const voidC = settledBets.filter((s) => s.status === 'VOID').length;
+    const msg = settledBets.length
+      ? `Aggiornate automaticamente ${settledBets.length} giocate (${[
+          wonC ? `${wonC} ${wonC === 1 ? 'vinta' : 'vinte'}` : '',
+          lostC ? `${lostC} ${lostC === 1 ? 'persa' : 'perse'}` : '',
+          voidC ? `${voidC} ${voidC === 1 ? 'rimborsata' : 'rimborsate'}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ')})${sourcesUsed.length ? ` • Fonti: ${sourcesUsed.join(', ')}` : ''}.`
+      : `Verificate ${eligible.length} giocate: nessun nuovo risultato finale disponibile al momento.`;
+
+    return {
+      checked_count: eligible.length,
+      settled_count: settledBets.length,
+      pending_remaining: pendingBets.length - settledBets.length,
+      sources_used: sourcesUsed,
+      settled_bets: settledBets,
+      unmatched,
+      message: msg,
+    } as AutoSettleResponse as T;
   }
 
   if (path === '/api/bets' && method === 'POST') {
@@ -2303,7 +2913,7 @@ export async function handleLocalApi<T = any>(
   };
 
   if (path === '/api/ai/status' && method === 'GET') {
-    return getAiQuota(db) as T;
+    return getAiQuota(db, currentUser) as T;
   }
 
   if (path === '/api/ai/history' && method === 'GET') {
@@ -2799,8 +3409,16 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     let riskWarning =
       'Gioca responsabilmente (18+, bookmaker ADM): la varianza sul singolo evento resta alta; rispetta sempre il budget.';
     let provider = 'motore-statistico-locale';
+    const forcedProv = String(body.provider_override || '').trim().toLowerCase();
+    const availEntries = getOrderedBrowserProviderEntries(db, currentUser);
+    const hasConfigured = forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv)
+      ? availEntries.some((e) => e.provider === forcedProv)
+      : availEntries.length > 0;
+    if (forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv) && !hasConfigured) {
+      throw new ApiError(400, `Il provider '${BROWSER_PROVIDER_LABELS[forcedProv as AiProviderId]}' non è configurato nelle Impostazioni.`);
+    }
 
-    if (activeAiProvider(db.settings) && selected.length) {
+    if (hasConfigured && selected.length) {
       consumeAiQuota(db);
       try {
         const llmPrompt = `Profilo: ${profile}, Modalità: ${mode}, Bankroll: ${bankroll}€.
@@ -2821,9 +3439,11 @@ ${JSON.stringify(
 )}
 Rispondi SOLO con JSON valido:
 {"strategy_summary":"2 frasi","risk_warning":"1 frase","pick_rationales":[{"match_id":123,"rationale":"1-2 frasi"}]}`;
-        const raw = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, llmPrompt);
-        const cleaned = raw.replace(/^```(?:json)?|```$/gm, '').trim();
-        const parsed = JSON.parse(cleaned);
+        const { text: raw, providerLabel } = await callLlmFromBrowserWithMeta(db, ADVISORY_SYSTEM_PROMPT, llmPrompt, {
+          user: currentUser,
+          providerOverride: forcedProv || null,
+        });
+        const parsed = extractJsonObjectBrowser(raw);
         if (parsed.strategy_summary) strategySummary = String(parsed.strategy_summary);
         if (parsed.risk_warning) riskWarning = String(parsed.risk_warning);
         const rMap = new Map<number, string>();
@@ -2833,7 +3453,7 @@ Rispondi SOLO con JSON valido:
         for (const p of selected) {
           if (rMap.has(p.match_id)) p.rationale = rMap.get(p.match_id)!;
         }
-        provider = activeAiProvider(db.settings)!;
+        provider = providerLabel;
       } catch {
         provider = 'motore-statistico-locale-fallback';
       }
@@ -2873,8 +3493,537 @@ Rispondi SOLO con JSON valido:
       history_id: hist.id,
       created_at: hist.created_at,
       requested_by: hist.user,
-      quota: getAiQuota(db),
+      quota: getAiQuota(db, currentUser),
     } as AiRecommendationsResponse as T;
+  }
+
+  if (path === '/api/ai/compare/predictions' && method === 'POST') {
+    const body = readBody();
+    const profile = (['PRUDENTE', 'BILANCIATO', 'AGGRESSIVO'].includes(
+      String(body.risk_profile || '').toUpperCase()
+    )
+      ? String(body.risk_profile).toUpperCase()
+      : 'BILANCIATO') as 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
+    const maxPicks = Math.max(1, Math.min(6, Number(body.max_picks || 3)));
+    const bankroll = Math.max(5, Number(body.bankroll || 100));
+    const leagueFilter = body.league_name ? String(body.league_name).trim() : null;
+    const explicitIds: number[] = Array.isArray(body.match_ids)
+      ? body.match_ids.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n)).slice(0, 6)
+      : [];
+    const effectiveMax = explicitIds.length > 0 ? explicitIds.length : maxPicks;
+    const reqProviders: string[] = Array.isArray(body.providers)
+      ? body.providers.map((p: any) => String(p || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    const allUnique = getUniqueBrowserProviders(db, currentUser);
+    const targets = reqProviders.length
+      ? reqProviders
+          .map((p) => allUnique.find((u) => u.provider === p))
+          .filter((x): x is BrowserProviderEntry => Boolean(x))
+      : allUnique;
+
+    if (!targets.length) {
+      throw new ApiError(
+        400,
+        'Nessuna chiave AI configurata per il confronto. Inserisci almeno una chiave (Gemini, OpenRouter Free, DeepSeek o OpenAI) in Impostazioni.'
+      );
+    }
+
+    const qStatus = getAiQuota(db, currentUser);
+    if (qStatus.remaining_today < targets.length) {
+      throw new ApiError(
+        429,
+        `Quota giornaliera insufficiente: servono ${targets.length} chiamate per il confronto ma ne restano ${qStatus.remaining_today}.`
+      );
+    }
+    for (let i = 0; i < targets.length; i++) consumeAiQuota(db);
+
+    const nowMs = Date.now();
+    let poolMatches = db.matches.filter((m) => m.status !== 'FINISHED' && Date.parse(m.commence_time) > nowMs);
+    if (!poolMatches.length) poolMatches = db.matches.filter((m) => m.status !== 'FINISHED');
+    if (!poolMatches.length) poolMatches = [...db.matches];
+    const available_leagues = Array.from(new Set(poolMatches.map((m) => m.league_name))).sort();
+
+    if (explicitIds.length > 0) {
+      const wanted = new Set(explicitIds);
+      poolMatches = db.matches.filter((m) => wanted.has(m.id));
+    } else if (leagueFilter && leagueFilter.toUpperCase() !== 'ALL') {
+      poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
+    }
+    poolMatches = poolMatches.slice(0, 12);
+
+    const cfgMap = {
+      PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
+      BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
+      AGGRESSIVO: { mult: 1.35, minPct: 1.5, maxPct: 7.0 },
+    };
+    const cfg = cfgMap[profile];
+
+    const matchById = new Map<number, MatchAnalysis>();
+    const optionLookup = new Map<string, AiRecommendedPick>();
+    const dossier: any[] = [];
+    const poissonCands: (AiRecommendedPick & { _score: number; _inBand: boolean })[] = [];
+
+    for (const m of poolMatches) {
+      const a = buildMatchAnalysis(db, m);
+      matchById.set(a.id, a);
+      const matchLabel = `${a.home_team} - ${a.away_team}`;
+      const mvMap = new Map(a.movements.map((mv) => [`${mv.market}||${mv.selection}`, mv]));
+      const marketsDossier: Record<string, any[]> = {};
+
+      for (const mktCode of ['1X2', 'OU25', 'BTTS'] as const) {
+        const pSels = a.poisson.markets[mktCode] || {};
+        const consMap = a.markets[mktCode]?.consensus || {};
+        const rows: any[] = [];
+        for (const [sel, pInfo] of Object.entries(pSels)) {
+          const c = consMap[sel];
+          if (!c) continue;
+          const prob = pInfo.prob;
+          const probPct = round(prob * 100, 2);
+          const bestOdd = round(c.best_odds, 2);
+          const edgePct = round((prob * bestOdd - 1) * 100, 2);
+          const kf = ((bestOdd - 1) * prob - (1 - prob)) / Math.max(bestOdd - 1, 0.01);
+          const kellyQ = round(Math.max(0, kf * 0.25) * 100, 2);
+          const mv = mvMap.get(`${mktCode}||${sel}`);
+          const confScore = Math.min(95, Math.max(30, Math.round(probPct * 0.7 + Math.max(0, edgePct) * 3.5 + 15)));
+          const confLabel: 'Alto' | 'Medio' | 'Basso' =
+            edgePct >= 5 && probPct >= 45 ? 'Alto' : edgePct >= 1.5 ? 'Medio' : 'Basso';
+          const baseK = kellyQ > 0 ? kellyQ : cfg.minPct;
+          const stakePct = round(Math.max(cfg.minPct, Math.min(cfg.maxPct, baseK * cfg.mult)), 2);
+          const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
+          const stakeAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
+
+          const opt: AiRecommendedPick = {
+            match_id: a.id,
+            league_name: a.league_name,
+            match_label: matchLabel,
+            commence_time: a.commence_time,
+            market: mktCode,
+            selection: sel,
+            best_odds: bestOdd,
+            best_bookmaker: c.best_bookmaker,
+            model_prob_pct: probPct,
+            model_fair_odds: pInfo.fair_odds,
+            market_fair_prob_pct: c.fair_prob_pct,
+            edge_pct: edgePct,
+            confidence: confLabel,
+            confidence_score: confScore,
+            kelly_quarter_pct: kellyQ,
+            suggested_stake_pct: stakePct,
+            suggested_stake_units: stakeUnits,
+            suggested_stake_amount: stakeAmount,
+            movement: mv
+              ? {
+                  opening_avg_odds: mv.opening_avg_odds,
+                  current_avg_odds: mv.current_avg_odds,
+                  pct_change: mv.pct_change,
+                  direction: mv.direction,
+                }
+              : null,
+            rationale: `Poisson ${probPct}% (fair ${pInfo.fair_odds}) vs mercato ${c.fair_prob_pct}%; quota ${bestOdd.toFixed(2)} su ${c.best_bookmaker} (edge ${edgePct >= 0 ? '+' : ''}${edgePct}%).`,
+          };
+          optionLookup.set(`${a.id}||${mktCode}||${sel}`, opt);
+          rows.push({
+            esito: sel,
+            prob_poisson_pct: probPct,
+            prob_mercato_fair_pct: c.fair_prob_pct,
+            miglior_quota: bestOdd,
+            bookmaker: c.best_bookmaker,
+            edge_pct: edgePct,
+          });
+
+          let inBand = false;
+          let score = 0;
+          if (profile === 'PRUDENTE') {
+            inBand = bestOdd >= 1.25 && bestOdd <= 2.25 && probPct >= 44 && edgePct >= 0;
+            score = probPct * 1.15 + confScore * 0.85 + edgePct * 2.2 - Math.max(0, bestOdd - 2.2) * 18;
+          } else if (profile === 'AGGRESSIVO') {
+            inBand = bestOdd >= 1.95 && edgePct >= 3;
+            score = edgePct * 3.8 + bestOdd * 11 + confScore * 0.4;
+          } else {
+            inBand = bestOdd >= 1.45 && bestOdd <= 3.15 && edgePct >= 2;
+            score = edgePct * 2.8 + confScore * 0.85 + probPct * 0.55;
+          }
+          if (inBand) score += 25;
+          if (mv?.direction === 'CALO') score += 6;
+          poissonCands.push({ ...opt, _score: score, _inBand: inBand });
+        }
+        if (rows.length) marketsDossier[mktCode] = rows;
+      }
+
+      dossier.push({
+        match_id: a.id,
+        partita: matchLabel,
+        campionato: a.league_name,
+        orario: a.commence_time.slice(0, 16),
+        forma: { casa: a.home_form, trasferta: a.away_form },
+        gol_attesi_poisson: { casa: a.poisson.lambda_home, trasferta: a.poisson.lambda_away },
+        mercati: marketsDossier,
+        movimenti_quote: a.movements.slice(0, 3).map((mv) => ({
+          mercato: mv.market,
+          esito: mv.selection,
+          variazione_pct: mv.pct_change,
+          direzione: mv.direction,
+        })),
+      });
+    }
+
+    poissonCands.sort((a, b) => Number(b._inBand) - Number(a._inBand) || b._score - a._score);
+    const poissonBaseline: AiRecommendedPick[] = [];
+    const usedP = new Set<number>();
+    for (const c of poissonCands) {
+      if (usedP.has(c.match_id)) continue;
+      usedP.add(c.match_id);
+      const { _score, _inBand, ...clean } = c;
+      poissonBaseline.push(clean);
+      if (poissonBaseline.length >= effectiveMax) break;
+    }
+
+    const profileRules =
+      profile === 'PRUDENTE'
+        ? 'privilegia alta probabilità e stabilità (quote ~1.25–2.25)'
+        : profile === 'AGGRESSIVO'
+        ? 'punta su quote più alte (>= 1.90) ed edge interessanti'
+        : 'cerca equilibrio tra edge %, solidità statistica, forma e movimenti quote';
+
+    const selectionRule =
+      explicitIds.length > 0
+        ? `Formula ESATTAMENTE 1 pronostico indipendente per ciascuna delle ${dossier.length} partite fornite.`
+        : `Scegli autonomamente le ${effectiveMax} partite/giocate migliori dal dossier (max 1 per partita).`;
+
+    const comparePrompt = `Agisci come analista calcistico indipendente per Calcio Lab.
+Profilo: ${profile} (${profileRules}). Bankroll: ${bankroll}€.
+${selectionRule}
+Usa ESCLUSIVAMENTE match_id, mercati ("1X2", "OU25", "BTTS") ed esiti esatti presenti nel dossier JSON.
+DOSSIER PARTITE REALI (JSON):
+${JSON.stringify(dossier)}
+Rispondi SOLO con JSON valido:
+{"overall_view":"2-3 frasi in italiano","picks":[{"match_id":123,"market":"1X2","selection":"1","confidence":"Alto","stake_units":1.5,"rationale":"2 frasi"}]}`;
+
+    const results: AiComparePredictionProviderResult[] = await Promise.all(
+      targets.map(async (entry): Promise<AiComparePredictionProviderResult> => {
+        const t0 = performance.now();
+        try {
+          const raw = await callSingleBrowserEntry(entry, ADVISORY_SYSTEM_PROMPT, comparePrompt);
+          const latency_ms = Math.round(performance.now() - t0);
+          const parsed = extractJsonObjectBrowser(raw);
+          const overall_view = String(parsed.overall_view || '').trim();
+          const rawPicks = Array.isArray(parsed.picks) ? parsed.picks : [];
+          const validated: AiRecommendedPick[] = [];
+          const seenMids = new Set<number>();
+
+          for (const rp of rawPicks) {
+            if (!rp || typeof rp !== 'object') continue;
+            const mid = Number(rp.match_id);
+            if (!Number.isFinite(mid) || !matchById.has(mid) || seenMids.has(mid)) continue;
+            const [mktNorm, selNorm] = normalizeMarketSelectionBrowser(String(rp.market || ''), String(rp.selection || ''));
+            let opt = optionLookup.get(`${mid}||${mktNorm}||${selNorm}`);
+            if (!opt) {
+              for (const [k, v] of optionLookup.entries()) {
+                if (k.startsWith(`${mid}||`) && v.selection.toLowerCase() === selNorm.toLowerCase()) {
+                  opt = v;
+                  break;
+                }
+              }
+            }
+            if (!opt) continue;
+            seenMids.add(mid);
+            const confRaw = String(rp.confidence || '').trim();
+            const confCap = confRaw.charAt(0).toUpperCase() + confRaw.slice(1).toLowerCase();
+            const conf: 'Alto' | 'Medio' | 'Basso' =
+              confCap === 'Alto' || confCap === 'Medio' || confCap === 'Basso' ? confCap : opt.confidence;
+            const suRaw = Number(rp.stake_units);
+            const su = Number.isFinite(suRaw) ? round(Math.max(0.5, Math.min(5.0, suRaw)), 1) : opt.suggested_stake_units;
+            const stakePct = round(Math.max(0.5, Math.min(7.0, su)), 2);
+            const stakeAmt = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
+            validated.push({
+              ...opt,
+              confidence: conf,
+              suggested_stake_units: su,
+              suggested_stake_pct: stakePct,
+              suggested_stake_amount: stakeAmt,
+              rationale: String(rp.rationale || '').trim() || opt.rationale,
+            });
+            if (validated.length >= effectiveMax) break;
+          }
+
+          if (!validated.length) {
+            return {
+              provider: entry.provider,
+              label: entry.label,
+              model: entry.model,
+              scope: entry.scope,
+              status: 'error',
+              latency_ms,
+              overall_view,
+              picks: [],
+              error: 'Risposta ricevuta ma senza pronostici validi associabili al dossier.',
+            };
+          }
+          return {
+            provider: entry.provider,
+            label: entry.label,
+            model: entry.model,
+            scope: entry.scope,
+            status: 'ok',
+            latency_ms,
+            overall_view: overall_view || `Analisi generata da ${entry.label} (${entry.model}).`,
+            picks: validated,
+            error: null,
+          };
+        } catch (err: any) {
+          return {
+            provider: entry.provider,
+            label: entry.label,
+            model: entry.model,
+            scope: entry.scope,
+            status: 'error',
+            latency_ms: Math.round(performance.now() - t0),
+            overall_view: '',
+            picks: [],
+            error: String(err?.message || err).slice(0, 220),
+          };
+        }
+      })
+    );
+
+    const poissonByMid = new Map(poissonBaseline.map((p) => [p.match_id, p]));
+    const involvedMids: number[] = [];
+    const seenInv = new Set<number>();
+    for (const mid of explicitIds) {
+      if (matchById.has(mid) && !seenInv.has(mid)) {
+        seenInv.add(mid);
+        involvedMids.push(mid);
+      }
+    }
+    for (const r of results) {
+      for (const pk of r.picks) {
+        if (!seenInv.has(pk.match_id)) {
+          seenInv.add(pk.match_id);
+          involvedMids.push(pk.match_id);
+        }
+      }
+    }
+    for (const pk of poissonBaseline) {
+      if (!seenInv.has(pk.match_id)) {
+        seenInv.add(pk.match_id);
+        involvedMids.push(pk.match_id);
+      }
+    }
+
+    const okAiCount = results.filter((r) => r.status === 'ok').length;
+    const consensus_by_match: AiConsensusMatchRow[] = involvedMids.map((mid) => {
+      const m = matchById.get(mid)!;
+      const aiPicks: AiConsensusMatchRow['ai_picks'] = [];
+      const votes = new Map<string, { market: string; selection: string; count: number }>();
+      for (const r of results) {
+        if (r.status !== 'ok') continue;
+        const found = r.picks.find((p) => p.match_id === mid);
+        if (found) {
+          const k = `${found.market}||${found.selection}`;
+          const prev = votes.get(k);
+          votes.set(k, { market: found.market, selection: found.selection, count: (prev?.count || 0) + 1 });
+          aiPicks.push({
+            provider: r.provider,
+            label: r.label,
+            model: r.model,
+            market: found.market,
+            selection: found.selection,
+            best_odds: found.best_odds,
+            edge_pct: found.edge_pct,
+            confidence: found.confidence,
+          });
+        }
+      }
+
+      let top_choice: AiConsensusMatchRow['top_choice'] = null;
+      let agreement_level: AiConsensusMatchRow['agreement_level'] = 'SINGOLA';
+      if (votes.size > 0) {
+        const best = Array.from(votes.values()).sort((a, b) => b.count - a.count)[0];
+        top_choice = {
+          market: best.market,
+          selection: best.selection,
+          votes: best.count,
+          total_ais: aiPicks.length,
+        };
+        if (aiPicks.length >= 2) {
+          if (votes.size === 1) agreement_level = 'UNANIME';
+          else if (best.count >= 2) agreement_level = 'MAGGIORANZA';
+          else agreement_level = 'DIVERGENTE';
+        }
+      } else {
+        agreement_level = 'SOLO_POISSON';
+      }
+
+      const pb = poissonByMid.get(mid);
+      return {
+        match_id: mid,
+        match_label: `${m.home_team} - ${m.away_team}`,
+        league_name: m.league_name,
+        commence_time: m.commence_time,
+        poisson_pick: pb
+          ? {
+              market: pb.market,
+              selection: pb.selection,
+              best_odds: pb.best_odds,
+              edge_pct: pb.edge_pct,
+              model_prob_pct: pb.model_prob_pct,
+            }
+          : null,
+        ai_picks: aiPicks,
+        agreement_level,
+        top_choice,
+        responded_ais: okAiCount,
+      };
+    });
+
+    consensus_by_match.sort(
+      (a, b) => b.ai_picks.length - a.ai_picks.length || (b.top_choice?.votes || 0) - (a.top_choice?.votes || 0)
+    );
+
+    const payloadOut = {
+      risk_profile: profile,
+      bankroll,
+      league_filter: leagueFilter || 'ALL',
+      available_leagues,
+      matches_analyzed: poolMatches.length,
+      poisson_baseline: poissonBaseline,
+      results,
+      consensus_by_match,
+    };
+    const provSummary = results.map((r) => r.provider).join(', ');
+    const lgSuffix = leagueFilter && leagueFilter.toUpperCase() !== 'ALL' ? ` • ${leagueFilter}` : '';
+    const hist = recordAiHistory(
+      'COMPARE_PREDICTIONS',
+      `Confronto ${results.length} AI • ${profile} (${poolMatches.length} partite)${lgSuffix}`,
+      {
+        risk_profile: profile,
+        max_picks: effectiveMax,
+        bankroll,
+        league_name: leagueFilter || 'ALL',
+        match_ids: explicitIds,
+        providers: results.map((r) => r.provider),
+      },
+      payloadOut,
+      `multi-ai: ${provSummary}`
+    );
+
+    return {
+      ...payloadOut,
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
+      quota: getAiQuota(db, currentUser),
+    } as AiComparePredictionsResponse as T;
+  }
+
+  if (path === '/api/ai/compare/chat' && method === 'POST') {
+    const body = readBody();
+    const msg = String(body.message || '').trim();
+    if (!msg) throw new ApiError(400, 'Scrivi una domanda da inviare alle AI.');
+    const reqProviders: string[] = Array.isArray(body.providers)
+      ? body.providers.map((p: any) => String(p || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    const allUnique = getUniqueBrowserProviders(db, currentUser);
+    const targets = reqProviders.length
+      ? reqProviders
+          .map((p) => allUnique.find((u) => u.provider === p))
+          .filter((x): x is BrowserProviderEntry => Boolean(x))
+      : allUnique;
+
+    if (!targets.length) {
+      throw new ApiError(
+        400,
+        'Nessuna chiave AI configurata per il confronto. Inserisci almeno una chiave (Gemini, OpenRouter Free, DeepSeek o OpenAI) in Impostazioni.'
+      );
+    }
+
+    const qStatus = getAiQuota(db, currentUser);
+    if (qStatus.remaining_today < targets.length) {
+      throw new ApiError(
+        429,
+        `Quota giornaliera insufficiente: servono ${targets.length} chiamate ma ne restano ${qStatus.remaining_today}.`
+      );
+    }
+    for (let i = 0; i < targets.length; i++) consumeAiQuota(db);
+
+    const analyses = db.matches.slice(0, 15).map((m) => buildMatchAnalysis(db, m));
+    const userStats = computeUserStats(db.bets.filter((b) => b.user_id === currentUser.id));
+    const ctx = {
+      utente: {
+        nome: currentUser.username,
+        giocate: userStats.total_bets,
+        roi_pct: userStats.roi_pct,
+        profitto: userStats.total_profit,
+        win_rate_pct: userStats.win_rate_pct,
+        clv_medio_pct: userStats.clv.avg_clv_pct,
+      },
+      partite: analyses.map((a) => ({
+        partita: `${a.home_team} - ${a.away_team}`,
+        campionato: a.league_name,
+        poisson_1x2: {
+          '1': a.poisson.markets['1X2']['1'].prob_pct,
+          X: a.poisson.markets['1X2'].X.prob_pct,
+          '2': a.poisson.markets['1X2']['2'].prob_pct,
+        },
+        migliori_quote_1x2: a.markets['1X2'].best_odds,
+        value_bet: a.value_bets.slice(0, 3),
+      })),
+    };
+
+    const prompt = `DATI ATTUALI CALCIO LAB (JSON):
+${JSON.stringify(ctx)}
+DOMANDA (${currentUser.username}): ${msg}
+Rispondi in italiano in modo chiaro e conciso basandoti solo sui dati forniti.`;
+
+    const results: AiCompareChatProviderResult[] = await Promise.all(
+      targets.map(async (entry): Promise<AiCompareChatProviderResult> => {
+        const t0 = performance.now();
+        try {
+          const reply = await callSingleBrowserEntry(entry, ADVISORY_SYSTEM_PROMPT, prompt);
+          return {
+            provider: entry.provider,
+            label: entry.label,
+            model: entry.model,
+            scope: entry.scope,
+            status: 'ok',
+            latency_ms: Math.round(performance.now() - t0),
+            reply,
+            error: null,
+          };
+        } catch (err: any) {
+          return {
+            provider: entry.provider,
+            label: entry.label,
+            model: entry.model,
+            scope: entry.scope,
+            status: 'error',
+            latency_ms: Math.round(performance.now() - t0),
+            reply: '',
+            error: String(err?.message || err).slice(0, 220),
+          };
+        }
+      })
+    );
+
+    const payloadOut = { message: msg, results };
+    const provSummary = results.map((r) => r.provider).join(', ');
+    const hist = recordAiHistory(
+      'COMPARE_CHAT',
+      `Confronto ${results.length} AI: ${msg.slice(0, 110)}`,
+      { message: msg, providers: results.map((r) => r.provider) },
+      payloadOut,
+      `multi-ai: ${provSummary}`
+    );
+
+    return {
+      ...payloadOut,
+      history_id: hist.id,
+      created_at: hist.created_at,
+      requested_by: hist.user,
+      quota: getAiQuota(db, currentUser),
+    } as AiCompareChatResponse as T;
   }
 
   if (path === '/api/ai/chat' && method === 'POST') {
@@ -2906,7 +4055,16 @@ Rispondi SOLO con JSON valido:
       })),
     };
 
-    if (activeAiProvider(db.settings)) {
+    const forcedProv = String(body.provider_override || '').trim().toLowerCase();
+    const availEntries = getOrderedBrowserProviderEntries(db, currentUser);
+    const hasConfigured = forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv)
+      ? availEntries.some((e) => e.provider === forcedProv)
+      : availEntries.length > 0;
+    if (forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv) && !hasConfigured) {
+      throw new ApiError(400, `Il provider '${BROWSER_PROVIDER_LABELS[forcedProv as AiProviderId]}' non è configurato nelle Impostazioni.`);
+    }
+
+    if (hasConfigured) {
       consumeAiQuota(db);
       try {
         const histTxt = history
@@ -2918,8 +4076,10 @@ ${JSON.stringify(ctx)}
 ${histTxt ? `\nCRONOLOGIA:\n${histTxt}` : ''}
 DOMANDA (${currentUser.username}): ${msg}
 Rispondi in italiano basandoti solo sui dati forniti.`;
-        const reply = await callLlmFromBrowser(db, ADVISORY_SYSTEM_PROMPT, prompt);
-        const prov = activeAiProvider(db.settings)!;
+        const { text: reply, providerLabel: prov } = await callLlmFromBrowserWithMeta(db, ADVISORY_SYSTEM_PROMPT, prompt, {
+          user: currentUser,
+          providerOverride: forcedProv || null,
+        });
         const hist = recordAiHistory(
           'CHAT',
           msg.slice(0, 140),
@@ -2933,9 +4093,12 @@ Rispondi in italiano basandoti solo sui dati forniti.`;
           history_id: hist.id,
           created_at: hist.created_at,
           requested_by: hist.user,
-          quota: getAiQuota(db),
+          quota: getAiQuota(db, currentUser),
         } as T;
-      } catch {
+      } catch (err: any) {
+        if (forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv)) {
+          throw new ApiError(400, `Errore dal provider ${BROWSER_PROVIDER_LABELS[forcedProv as AiProviderId]}: ${String(err?.message || err).slice(0, 180)}`);
+        }
         // fallback locale sotto
       }
     }

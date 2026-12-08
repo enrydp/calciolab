@@ -12,6 +12,7 @@ from app.services.analytics import (
     compute_user_stats,
     lookup_market_closing_line,
 )
+from app.services.bet_settlement import auto_settle_pending_bets
 
 router = APIRouter(prefix="/api/bets", tags=["Registro Personale"])
 
@@ -223,3 +224,11 @@ def get_my_stats(
 ):
     bets = db.query(Bet).filter(Bet.user_id == user.id).all()
     return compute_user_stats(bets)
+
+
+@router.post("/auto-settle")
+async def trigger_auto_settle(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return await auto_settle_pending_bets(db, user=user, scope="user")

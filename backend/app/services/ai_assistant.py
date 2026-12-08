@@ -1,9 +1,11 @@
 from __future__ import annotations
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import httpx
@@ -134,6 +136,13 @@ REGOLE OPERATIVE:
 
 DEFAULT_OPENROUTER_FREE_MODEL = "openrouter/free"
 
+PROVIDER_DISPLAY_LABELS: dict[str, str] = {
+    "gemini": "Google Gemini",
+    "openrouter": "OpenRouter Free",
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI / ChatGPT",
+}
+
 
 def is_openrouter_free_model(model: str | None) -> bool:
     """Consente esclusivamente il router gratuito openrouter/free oppure modelli con suffisso :free."""
@@ -246,10 +255,34 @@ def _get_ordered_ai_providers(
     return chain
 
 
+def get_unique_configured_providers(
+    user: User | None = None,
+    require_vision: bool = False,
+) -> list[dict[str, str]]:
+    """
+    Restituisce un solo entry per ciascun provider configurato (priorità: personale > gruppo).
+    Utile per la UI (selettore rapido) e per il confronto parallelo Multi-AI.
+    """
+    chain = _get_ordered_ai_providers(user=user, require_vision=require_vision)
+    seen: set[str] = set()
+    unique: list[dict[str, str]] = []
+    for entry in chain:
+        prov = entry["provider"]
+        if prov in seen:
+            continue
+        seen.add(prov)
+        unique.append({
+            **entry,
+            "label": PROVIDER_DISPLAY_LABELS.get(prov, prov.title()),
+        })
+    return unique
+
+
 def get_ai_quota_status(db: Session, user: User | None = None) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     chain = _get_ordered_ai_providers(user=user)
+    unique_providers = get_unique_configured_providers(user=user)
     first = chain[0] if chain else None
     using_personal = bool(first and first["scope"] == "personale")
 
@@ -271,6 +304,15 @@ def get_ai_quota_status(db: Session, user: User | None = None) -> dict[str, Any]
         "provider": provider_label,
         "model": model_name,
         "scope": first["scope"] if first else "locale",
+        "available_providers": [
+            {
+                "provider": p["provider"],
+                "model": p["model"],
+                "scope": p["scope"],
+                "label": p["label"],
+            }
+            for p in unique_providers
+        ],
         "daily_limit": limit,
         "used_today": used_today,
         "remaining_today": max(0, limit - used_today),
@@ -405,14 +447,22 @@ async def _call_llm_with_fallback(
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
     user: User | None = None,
+    provider_override: str | None = None,
 ) -> tuple[str, str]:
     """
     Chiama prima le chiavi AI personali dell'utente (se configurate) e poi le chiavi AI del gruppo.
-    In caso di errore (es. 429 quota esaurita), passa automaticamente al provider successivo.
+    Se provider_override è impostato su un provider specifico (gemini/openrouter/deepseek/openai),
+    usa solo quel provider senza fallback verso altri.
     Ritorna (testo_risposta, provider_e_modello).
     """
     chain = _get_ordered_ai_providers(user=user, require_vision=bool(image_bytes))
-    if not chain:
+    forced = (provider_override or "").strip().lower()
+    if forced in ("gemini", "openrouter", "deepseek", "openai"):
+        chain = [entry for entry in chain if entry["provider"] == forced]
+        if not chain:
+            lbl = PROVIDER_DISPLAY_LABELS.get(forced, forced)
+            raise RuntimeError(f"Il provider '{lbl}' non è configurato nelle Impostazioni.")
+    elif not chain:
         raise RuntimeError("Nessuna chiave AI (Gemini, OpenRouter Free, DeepSeek o OpenAI) configurata nelle Impostazioni.")
 
     last_exc: Exception | None = None
@@ -430,7 +480,10 @@ async def _call_llm_with_fallback(
                 image_bytes=image_bytes,
                 image_mime=image_mime,
             )
-            tag = scope if idx == 0 else f"{scope} • fallback automatico"
+            if forced in ("gemini", "openrouter", "deepseek", "openai"):
+                tag = f"{scope} • scelto"
+            else:
+                tag = scope if idx == 0 else f"{scope} • fallback automatico"
             label = f"{prov} / {mname} ({tag})"
             return text, label
         except Exception as exc:
@@ -931,6 +984,7 @@ async def generate_bet_recommendations(
     bankroll: float = 100.0,
     league_name: str | None = None,
     match_ids: list[int] | None = None,
+    provider_override: str | None = None,
 ) -> dict[str, Any]:
     profile = risk_profile.strip().upper()
     if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
@@ -1122,7 +1176,15 @@ async def generate_bet_recommendations(
     )
 
     provider_used = "motore-statistico-locale"
+    forced_prov = (provider_override or "").strip().lower()
+    if forced_prov not in ("gemini", "openrouter", "deepseek", "openai"):
+        forced_prov = ""
     avail_providers = _get_ordered_ai_providers(user=user)
+    if forced_prov:
+        avail_providers = [p for p in avail_providers if p["provider"] == forced_prov]
+        if not avail_providers:
+            lbl = PROVIDER_DISPLAY_LABELS.get(forced_prov, forced_prov)
+            raise RuntimeError(f"Il provider '{lbl}' non è configurato nelle Impostazioni.")
     if avail_providers and selected:
         _check_and_log_ai_call(db, user, "RECOMMENDATIONS", avail_providers[0]["provider"])
         compact_picks = [
@@ -1164,7 +1226,12 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
   ]
 }}"""
         try:
-            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, llm_prompt, user=user)
+            raw, used_label = await _call_llm_with_fallback(
+                ADVISORY_SYSTEM_PROMPT,
+                llm_prompt,
+                user=user,
+                provider_override=forced_prov or None,
+            )
             cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             parsed = json.loads(cleaned)
             if isinstance(parsed, dict):
@@ -1240,6 +1307,7 @@ async def chat_with_assistant(
     user: User,
     message: str,
     history: list[dict[str, str]] | None = None,
+    provider_override: str | None = None,
 ) -> dict[str, Any]:
     # Raccogli dati strutturati reali dal DB
     analyzed, news_map, _ = _collect_upcoming_analyses(db, limit=30)
@@ -1307,7 +1375,15 @@ async def chat_with_assistant(
         ],
     }
 
+    forced_prov = (provider_override or "").strip().lower()
+    if forced_prov not in ("gemini", "openrouter", "deepseek", "openai"):
+        forced_prov = ""
     avail_providers = _get_ordered_ai_providers(user=user)
+    if forced_prov:
+        avail_providers = [p for p in avail_providers if p["provider"] == forced_prov]
+        if not avail_providers:
+            lbl = PROVIDER_DISPLAY_LABELS.get(forced_prov, forced_prov)
+            raise RuntimeError(f"Il provider '{lbl}' non è configurato nelle Impostazioni.")
     reply: str | None = None
     provider_used = "locale"
     if avail_providers:
@@ -1328,9 +1404,17 @@ DOMANDA DELL'UTENTE ({user.username}):
 Rispondi in italiano basandoti SOLO sui dati forniti sopra.
 Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll (es. basato su kelly_quarto_pct) e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
         try:
-            reply, provider_used = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
+            reply, provider_used = await _call_llm_with_fallback(
+                ADVISORY_SYSTEM_PROMPT,
+                prompt,
+                user=user,
+                provider_override=forced_prov or None,
+            )
         except Exception as exc:
             logger.warning("Errore LLM chat, uso risposta locale: %s", exc)
+            if forced_prov:
+                lbl = PROVIDER_DISPLAY_LABELS.get(forced_prov, forced_prov)
+                raise RuntimeError(f"Errore dal provider {lbl}: {str(exc)[:180]}")
 
     if reply is None:
         # Risposta locale intelligente basata sui dati strutturati del DB quando non c'è chiave API
@@ -1663,6 +1747,704 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         "parsed": parsed,
         "provider": used_label,
         "requires_confirmation": True,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
+        "quota": get_ai_quota_status(db, user=user),
+    }
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    """Estrae un oggetto JSON anche se l'LLM aggiunge testo o code-fence attorno."""
+    text = (raw or "").strip()
+    cleaned = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(cleaned[start : end + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("Risposta AI non in formato JSON valido.")
+
+
+def _normalize_market_selection(market_raw: str, selection_raw: str) -> tuple[str, str]:
+    mkt = (market_raw or "").strip().upper().replace(" ", "")
+    sel = (selection_raw or "").strip()
+    sel_low = sel.lower().replace(",", ".").strip()
+
+    if mkt in ("1X2", "ESITOFINALE", "H2H", "FINALE"):
+        mkt = "1X2"
+    elif mkt in ("OU25", "O/U2.5", "OU2.5", "OVER/UNDER2.5", "OVER/UNDER", "TOTALS", "U/O2.5"):
+        mkt = "OU25"
+    elif mkt in ("BTTS", "GOL/NOGOL", "GG/NG", "GOAL/NOGOAL", "BOTH_TEAMS_TO_SCORE"):
+        mkt = "BTTS"
+
+    if sel_low in ("1", "casa", "home"):
+        return "1X2", "1"
+    if sel_low in ("x", "pareggio", "draw"):
+        return "1X2", "X"
+    if sel_low in ("2", "trasferta", "away"):
+        return "1X2", "2"
+    if sel_low in ("over 2.5", "over2.5", "o2.5", "over"):
+        return "OU25", "Over 2.5"
+    if sel_low in ("under 2.5", "under2.5", "u2.5", "under"):
+        return "OU25", "Under 2.5"
+    if sel_low in ("gol", "goal", "gg", "si", "sì", "yes", "btts yes"):
+        return "BTTS", "Gol"
+    if sel_low in ("nogol", "no gol", "no goal", "nogoal", "ng", "no", "btts no"):
+        return "BTTS", "NoGol"
+
+    return mkt or "1X2", sel
+
+
+def _resolve_target_providers(
+    user: User,
+    requested_providers: list[str] | None = None,
+) -> list[dict[str, str]]:
+    configured = get_unique_configured_providers(user=user)
+    if not requested_providers:
+        return configured
+    wanted = [p.strip().lower() for p in requested_providers if p and p.strip()]
+    if not wanted:
+        return configured
+    by_name = {c["provider"]: c for c in configured}
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for p in wanted:
+        if p in by_name and p not in seen:
+            seen.add(p)
+            out.append(by_name[p])
+    return out
+
+
+async def compare_ai_predictions(
+    db: Session,
+    user: User,
+    risk_profile: str = "BILANCIATO",
+    max_picks: int = 3,
+    bankroll: float = 100.0,
+    league_name: str | None = None,
+    match_ids: list[int] | None = None,
+    providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Interroga IN PARALLELO tutti i provider AI configurati (o il sottoinsieme scelto)
+    lasciando a ciascuna AI la scelta autonoma di partite, mercati, esiti, fiducia e stake
+    a partire dallo stesso dossier reale (Poisson, quote ADM, movimenti, notizie).
+    Calcola anche la baseline matematica Poisson e la matrice Consenso/Divergenze.
+    """
+    profile = risk_profile.strip().upper()
+    if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
+        profile = "BILANCIATO"
+
+    explicit_ids = [int(mid) for mid in (match_ids or [])][:6]
+    effective_max = len(explicit_ids) if explicit_ids else max(1, min(6, max_picks))
+
+    analyzed, news_map, available_leagues = _collect_upcoming_analyses(
+        db, limit=12, league_name=league_name, match_ids=explicit_ids or None
+    )
+
+    if not analyzed:
+        return {
+            "risk_profile": profile,
+            "bankroll": bankroll,
+            "league_filter": league_name or "ALL",
+            "available_leagues": available_leagues,
+            "matches_analyzed": 0,
+            "poisson_baseline": [],
+            "results": [],
+            "consensus_by_match": [],
+            "quota": get_ai_quota_status(db, user=user),
+        }
+
+    # Costruisci lookup completo (match_id, market, selection) -> dati reali verificati
+    match_by_id: dict[int, dict[str, Any]] = {}
+    option_lookup: dict[tuple[int, str, str], dict[str, Any]] = {}
+    dossier: list[dict[str, Any]] = []
+    poisson_candidates: list[dict[str, Any]] = []
+
+    for a in analyzed:
+        mid = int(a["id"])
+        match_by_id[mid] = a
+        match_label = f"{a['home_team']} - {a['away_team']}"
+        movements_by_key = {(mv["market"], mv["selection"]): mv for mv in a.get("movements", [])}
+
+        markets_dossier: dict[str, list[dict[str, Any]]] = {}
+        for mkt_code in ("1X2", "OU25", "BTTS"):
+            p_sels = a["poisson"]["markets"].get(mkt_code, {})
+            cons_map = a["markets"].get(mkt_code, {}).get("consensus", {})
+            mkt_rows: list[dict[str, Any]] = []
+            for sel, p_info in p_sels.items():
+                if sel not in cons_map:
+                    continue
+                c = cons_map[sel]
+                prob = float(p_info["prob"])
+                prob_pct = round(prob * 100.0, 2)
+                best_odd = round(float(c["best_odds"]), 2)
+                edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
+                kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
+                kelly_q_pct = round(max(0.0, kelly_full * 0.25) * 100.0, 2)
+                mv = movements_by_key.get((mkt_code, sel))
+                conf_score = int(min(95, max(30, round(prob_pct * 0.7 + max(0.0, edge_pct) * 3.5 + 15))))
+                conf_label = "Alto" if (edge_pct >= 5.0 and prob_pct >= 45.0) else ("Medio" if edge_pct >= 1.5 else "Basso")
+                stake_pct, stake_units, stake_amount = _compute_stake_sizing(kelly_q_pct, profile, bankroll)
+
+                opt_info = {
+                    "match_id": mid,
+                    "league_name": a["league_name"],
+                    "match_label": match_label,
+                    "commence_time": a["commence_time"],
+                    "market": mkt_code,
+                    "selection": sel,
+                    "best_odds": best_odd,
+                    "best_bookmaker": c["best_bookmaker"],
+                    "model_prob_pct": prob_pct,
+                    "model_fair_odds": p_info["fair_odds"],
+                    "market_fair_prob_pct": c["fair_prob_pct"],
+                    "edge_pct": edge_pct,
+                    "confidence": conf_label,
+                    "confidence_score": conf_score,
+                    "kelly_quarter_pct": kelly_q_pct,
+                    "suggested_stake_pct": stake_pct,
+                    "suggested_stake_units": stake_units,
+                    "suggested_stake_amount": stake_amount,
+                    "movement": (
+                        {
+                            "opening_avg_odds": mv["opening_avg_odds"],
+                            "current_avg_odds": mv["current_avg_odds"],
+                            "pct_change": mv["pct_change"],
+                            "direction": mv["direction"],
+                        }
+                        if mv
+                        else None
+                    ),
+                }
+                option_lookup[(mid, mkt_code, sel)] = opt_info
+                mkt_rows.append({
+                    "esito": sel,
+                    "prob_poisson_pct": prob_pct,
+                    "prob_mercato_fair_pct": c["fair_prob_pct"],
+                    "miglior_quota": best_odd,
+                    "bookmaker": c["best_bookmaker"],
+                    "edge_pct": edge_pct,
+                })
+
+                # Ranking per baseline Poisson
+                if profile == "PRUDENTE":
+                    in_band = 1.25 <= best_odd <= 2.25 and prob_pct >= 44.0 and edge_pct >= 0.0
+                    score = (prob_pct * 1.15) + (conf_score * 0.85) + (edge_pct * 2.2) - max(0.0, best_odd - 2.2) * 18.0
+                elif profile == "AGGRESSIVO":
+                    in_band = best_odd >= 1.95 and edge_pct >= 3.0
+                    score = (edge_pct * 3.8) + (best_odd * 11.0) + (conf_score * 0.4)
+                else:
+                    in_band = 1.45 <= best_odd <= 3.15 and edge_pct >= 2.0
+                    score = (edge_pct * 2.8) + (conf_score * 0.85) + (prob_pct * 0.55)
+                if in_band:
+                    score += 25.0
+                if mv and mv.get("direction") == "CALO":
+                    score += 6.0
+                poisson_candidates.append({**opt_info, "_score": score, "_in_band": in_band})
+            if mkt_rows:
+                markets_dossier[mkt_code] = mkt_rows
+
+        dossier.append({
+            "match_id": mid,
+            "partita": match_label,
+            "campionato": a["league_name"],
+            "orario": a["commence_time"][:16],
+            "forma": {"casa": a.get("home_form", ""), "trasferta": a.get("away_form", "")},
+            "gol_attesi_poisson": {
+                "casa": a["poisson"]["lambda_home"],
+                "trasferta": a["poisson"]["lambda_away"],
+            },
+            "mercati": markets_dossier,
+            "movimenti_quote": [
+                {
+                    "mercato": mv["market"],
+                    "esito": mv["selection"],
+                    "variazione_pct": mv["pct_change"],
+                    "direzione": mv["direction"],
+                }
+                for mv in a.get("movements", [])[:3]
+            ],
+            "notizie_cache": (news_map[mid][:220] if mid in news_map else None),
+        })
+
+    # Calcola baseline deterministica Poisson (max 1 per partita)
+    poisson_candidates.sort(key=lambda c: (c["_in_band"], c["_score"]), reverse=True)
+    poisson_baseline: list[dict[str, Any]] = []
+    used_p_matches: set[int] = set()
+    for c in poisson_candidates:
+        if c["match_id"] in used_p_matches:
+            continue
+        used_p_matches.add(c["match_id"])
+        clean_p = {k: v for k, v in c.items() if not k.startswith("_")}
+        clean_p["rationale"] = _build_local_pick_rationale(clean_p)
+        poisson_baseline.append(clean_p)
+        if len(poisson_baseline) >= effective_max:
+            break
+
+    target_providers = _resolve_target_providers(user, providers)
+    if not target_providers:
+        raise RuntimeError(
+            "Nessuna chiave AI configurata per il confronto. Inserisci almeno una chiave (Gemini, OpenRouter Free, DeepSeek o OpenAI) in Impostazioni."
+        )
+
+    # Verifica quota prima di lanciare le chiamate parallele
+    quota_now = get_ai_quota_status(db, user=user)
+    if quota_now["remaining_today"] < len(target_providers):
+        raise RuntimeError(
+            f"Quota giornaliera insufficiente: servono {len(target_providers)} chiamate per il confronto ma ne restano {quota_now['remaining_today']}. Aumenta il limite nelle Impostazioni o seleziona meno provider."
+        )
+    for entry in target_providers:
+        db.add(AiUsageLog(user_id=user.id, feature="COMPARE_PREDICTIONS", provider=entry["provider"]))
+    db.commit()
+
+    profile_rules = {
+        "PRUDENTE": "privilegia alta probabilità e stabilità (quote ~1.25–2.25), evitando giocate troppo speculative",
+        "BILANCIATO": "cerca il miglior compromesso tra valore matematico (edge %), solidità statistica, forma e movimenti quote",
+        "AGGRESSIVO": "punta su quote più alte (>= 1.90) ed edge interessanti accettando maggiore varianza",
+    }[profile]
+
+    selection_rule = (
+        f"Devi formulare ESATTAMENTE 1 pronostico indipendente per ciascuna delle {len(dossier)} partite fornite."
+        if explicit_ids
+        else f"Scegli autonomamente le {effective_max} partite/giocate migliori dal dossier (massimo 1 giocata per partita)."
+    )
+
+    compare_prompt = f"""Agisci come analista calcistico indipendente per Calcio Lab.
+Profilo richiesto dall'utente ({user.username}): {profile} ({profile_rules}).
+Bankroll di riferimento: {bankroll}€.
+{selection_rule}
+
+IMPORTANTE:
+- Non limitarti a copiare ciecamente l'edge più alto: valuta nell'insieme forma recente, gol attesi Poisson, probabilità di mercato, movimenti delle quote e notizie.
+- Usa ESCLUSIVAMENTE match_id, mercati ("1X2", "OU25", "BTTS") ed esiti esatti presenti nel dossier JSON qui sotto.
+- NON inventare quote o partite.
+
+DOSSIER PARTITE REALI (JSON):
+{json.dumps(dossier, ensure_ascii=False)}
+
+Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) con questa struttura esatta:
+{{
+  "overall_view": "2-3 frasi in italiano che sintetizzano la tua lettura personale e il criterio seguito",
+  "picks": [
+    {{
+      "match_id": 123,
+      "market": "1X2 | OU25 | BTTS",
+      "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol",
+      "confidence": "Alto | Medio | Basso",
+      "stake_units": 1.5,
+      "rationale": "2 frasi concrete in italiano che spiegano perché hai scelto proprio questo esito rispetto alle alternative"
+    }}
+  ]
+}}"""
+
+    async def _run_one(entry: dict[str, str]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        prov = entry["provider"]
+        model_name = entry["model"]
+        scope = entry["scope"]
+        label = entry["label"]
+        try:
+            raw = await _call_single_provider(
+                prov,
+                entry["api_key"],
+                model_name,
+                ADVISORY_SYSTEM_PROMPT,
+                compare_prompt,
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            parsed = _extract_json_object(raw)
+            overall_view = str(parsed.get("overall_view") or "").strip()
+            raw_picks = parsed.get("picks") if isinstance(parsed.get("picks"), list) else []
+
+            validated_picks: list[dict[str, Any]] = []
+            seen_mids: set[int] = set()
+            for rp in raw_picks:
+                if not isinstance(rp, dict):
+                    continue
+                try:
+                    mid = int(rp.get("match_id"))
+                except Exception:
+                    continue
+                if mid not in match_by_id or mid in seen_mids:
+                    continue
+                mkt_norm, sel_norm = _normalize_market_selection(
+                    str(rp.get("market") or ""),
+                    str(rp.get("selection") or ""),
+                )
+                opt = option_lookup.get((mid, mkt_norm, sel_norm))
+                if not opt:
+                    # Prova a trovare corrispondenza case-insensitive sullo stesso match
+                    for (k_mid, k_mkt, k_sel), val in option_lookup.items():
+                        if k_mid == mid and k_sel.lower() == sel_norm.lower():
+                            opt = val
+                            break
+                if not opt:
+                    continue
+                seen_mids.add(mid)
+
+                conf_raw = str(rp.get("confidence") or "").strip().capitalize()
+                conf = conf_raw if conf_raw in ("Alto", "Medio", "Basso") else opt["confidence"]
+                try:
+                    su = float(rp.get("stake_units", opt["suggested_stake_units"]))
+                    su = round(max(0.5, min(5.0, su)), 1)
+                except Exception:
+                    su = opt["suggested_stake_units"]
+                stake_pct = round(max(0.5, min(7.0, su)), 2)
+                stake_amt = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * stake_pct / 100.0), 2)
+                rationale = str(rp.get("rationale") or "").strip() or _build_local_pick_rationale(opt)
+
+                validated_picks.append({
+                    **opt,
+                    "confidence": conf,
+                    "suggested_stake_units": su,
+                    "suggested_stake_pct": stake_pct,
+                    "suggested_stake_amount": stake_amt,
+                    "rationale": rationale,
+                })
+                if len(validated_picks) >= effective_max:
+                    break
+
+            if not validated_picks:
+                return {
+                    "provider": prov,
+                    "label": label,
+                    "model": model_name,
+                    "scope": scope,
+                    "status": "error",
+                    "latency_ms": latency_ms,
+                    "overall_view": overall_view,
+                    "picks": [],
+                    "error": "L'AI ha risposto ma non ha restituito pronostici validi associabili alle partite del dossier.",
+                }
+
+            return {
+                "provider": prov,
+                "label": label,
+                "model": model_name,
+                "scope": scope,
+                "status": "ok",
+                "latency_ms": latency_ms,
+                "overall_view": overall_view or f"Analisi generata da {label} ({model_name}).",
+                "picks": validated_picks,
+                "error": None,
+            }
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            logger.warning("Confronto Multi-AI errore su %s (%s): %s", prov, model_name, exc)
+            return {
+                "provider": prov,
+                "label": label,
+                "model": model_name,
+                "scope": scope,
+                "status": "error",
+                "latency_ms": latency_ms,
+                "overall_view": "",
+                "picks": [],
+                "error": str(exc)[:220],
+            }
+
+    results = list(await asyncio.gather(*(_run_one(e) for e in target_providers)))
+
+    # Costruisci matrice Consenso & Divergenze per partita
+    poisson_by_mid = {p["match_id"]: p for p in poisson_baseline}
+    involved_mids: list[int] = []
+    seen_involved: set[int] = set()
+    for mid in explicit_ids:
+        if mid in match_by_id and mid not in seen_involved:
+            seen_involved.add(mid)
+            involved_mids.append(mid)
+    for res in results:
+        for pk in res.get("picks", []):
+            mid = pk["match_id"]
+            if mid not in seen_involved:
+                seen_involved.add(mid)
+                involved_mids.append(mid)
+    for pk in poisson_baseline:
+        mid = pk["match_id"]
+        if mid not in seen_involved:
+            seen_involved.add(mid)
+            involved_mids.append(mid)
+
+    consensus_by_match: list[dict[str, Any]] = []
+    ok_ai_count = sum(1 for r in results if r["status"] == "ok")
+    for mid in involved_mids:
+        m = match_by_id[mid]
+        ai_picks_for_match: list[dict[str, Any]] = []
+        vote_counts: dict[tuple[str, str], int] = {}
+        for r in results:
+            if r["status"] != "ok":
+                continue
+            found = next((p for p in r["picks"] if p["match_id"] == mid), None)
+            if found:
+                key = (found["market"], found["selection"])
+                vote_counts[key] = vote_counts.get(key, 0) + 1
+                ai_picks_for_match.append({
+                    "provider": r["provider"],
+                    "label": r["label"],
+                    "model": r["model"],
+                    "market": found["market"],
+                    "selection": found["selection"],
+                    "best_odds": found["best_odds"],
+                    "edge_pct": found["edge_pct"],
+                    "confidence": found["confidence"],
+                })
+
+        top_choice = None
+        agreement_level = "SINGOLA"
+        if vote_counts:
+            best_key, best_votes = max(vote_counts.items(), key=lambda kv: kv[1])
+            top_choice = {
+                "market": best_key[0],
+                "selection": best_key[1],
+                "votes": best_votes,
+                "total_ais": len(ai_picks_for_match),
+            }
+            if len(ai_picks_for_match) >= 2:
+                if len(vote_counts) == 1:
+                    agreement_level = "UNANIME"
+                elif best_votes >= 2:
+                    agreement_level = "MAGGIORANZA"
+                else:
+                    agreement_level = "DIVERGENTE"
+        else:
+            agreement_level = "SOLO_POISSON"
+
+        p_base = poisson_by_mid.get(mid)
+        consensus_by_match.append({
+            "match_id": mid,
+            "match_label": f"{m['home_team']} - {m['away_team']}",
+            "league_name": m["league_name"],
+            "commence_time": m["commence_time"],
+            "poisson_pick": (
+                {
+                    "market": p_base["market"],
+                    "selection": p_base["selection"],
+                    "best_odds": p_base["best_odds"],
+                    "edge_pct": p_base["edge_pct"],
+                    "model_prob_pct": p_base["model_prob_pct"],
+                }
+                if p_base
+                else None
+            ),
+            "ai_picks": ai_picks_for_match,
+            "agreement_level": agreement_level,
+            "top_choice": top_choice,
+            "responded_ais": ok_ai_count,
+        })
+
+    # Ordina prima i match con più AI coinvolte (consenso unanime/maggioranza in cima)
+    consensus_by_match.sort(
+        key=lambda row: (len(row["ai_picks"]), (row["top_choice"]["votes"] if row["top_choice"] else 0)),
+        reverse=True,
+    )
+
+    prov_summary = ", ".join(r["provider"] for r in results)
+    lg_suffix = f" • {league_name}" if league_name and league_name.upper() != "ALL" else ""
+    payload_out = {
+        "risk_profile": profile,
+        "bankroll": bankroll,
+        "league_filter": league_name or "ALL",
+        "available_leagues": available_leagues,
+        "matches_analyzed": len(analyzed),
+        "poisson_baseline": poisson_baseline,
+        "results": results,
+        "consensus_by_match": consensus_by_match,
+    }
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="COMPARE_PREDICTIONS",
+        title=f"Confronto {len(results)} AI • {profile} ({len(analyzed)} partite){lg_suffix}",
+        request_data={
+            "risk_profile": profile,
+            "max_picks": effective_max,
+            "bankroll": bankroll,
+            "league_name": league_name or "ALL",
+            "match_ids": explicit_ids,
+            "providers": [r["provider"] for r in results],
+        },
+        response_data=payload_out,
+        provider=f"multi-ai: {prov_summary}",
+    )
+
+    return {
+        **payload_out,
+        "history_id": hist.id,
+        "created_at": _iso_utc(hist.created_at),
+        "requested_by": {
+            "id": user.id,
+            "username": user.username,
+            "avatar_color": user.avatar_color or "#10b981",
+        },
+        "quota": get_ai_quota_status(db, user=user),
+    }
+
+
+async def compare_ai_chat(
+    db: Session,
+    user: User,
+    message: str,
+    providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Invia la stessa domanda in parallelo a tutti i provider AI configurati e restituisce le risposte affiancate."""
+    target_providers = _resolve_target_providers(user, providers)
+    if not target_providers:
+        raise RuntimeError(
+            "Nessuna chiave AI configurata per il confronto. Inserisci almeno una chiave (Gemini, OpenRouter Free, DeepSeek o OpenAI) in Impostazioni."
+        )
+
+    quota_now = get_ai_quota_status(db, user=user)
+    if quota_now["remaining_today"] < len(target_providers):
+        raise RuntimeError(
+            f"Quota giornaliera insufficiente: servono {len(target_providers)} chiamate ma ne restano {quota_now['remaining_today']}."
+        )
+    for entry in target_providers:
+        db.add(AiUsageLog(user_id=user.id, feature="COMPARE_CHAT", provider=entry["provider"]))
+    db.commit()
+
+    analyzed, news_map, _ = _collect_upcoming_analyses(db, limit=25)
+    user_stats = compute_user_stats(user.bets)
+    leaderboard = compute_group_leaderboard(db)
+
+    context_obj = {
+        "utente_corrente": {
+            "nome": user.username,
+            "giocate_totali": user_stats["total_bets"],
+            "roi_pct": user_stats["roi_pct"],
+            "profitto": user_stats["total_profit"],
+            "win_rate_pct": user_stats["win_rate_pct"],
+            "clv_medio_pct": user_stats["clv"]["avg_clv_pct"],
+        },
+        "classifica_gruppo": [
+            {
+                "pos": r["rank"],
+                "nome": r["username"],
+                "roi_pct": r["roi_pct"],
+                "profitto": r["total_profit"],
+                "serie_vincite": r["current_win_streak"],
+                "clv_medio_pct": r["avg_clv_pct"],
+            }
+            for r in leaderboard
+        ],
+        "partite_in_programma": [
+            {
+                "partita": f"{a['home_team']} - {a['away_team']}",
+                "campionato": a["league_name"],
+                "orario": a["commence_time"][:16],
+                "gol_attesi": {"casa": a["poisson"]["lambda_home"], "trasferta": a["poisson"]["lambda_away"]},
+                "poisson_1x2": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["1X2"].items()},
+                "poisson_ou25": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["OU25"].items()},
+                "poisson_btts": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["BTTS"].items()},
+                "migliori_quote_1x2": a["markets"]["1X2"]["best_odds"],
+                "migliori_quote_ou25": a["markets"]["OU25"]["best_odds"],
+                "migliori_quote_btts": a["markets"]["BTTS"]["best_odds"],
+                "value_bet_modello": [
+                    {
+                        "mercato": vb["market"],
+                        "esito": vb["selection"],
+                        "prob_poisson_pct": vb["model_prob_pct"],
+                        "miglior_quota": vb["best_odds"],
+                        "bookmaker": vb["best_bookmaker"],
+                        "edge_pct": vb["edge_pct"],
+                        "fiducia": vb["confidence"],
+                        "kelly_quarto_pct": vb["kelly_quarter_pct"],
+                    }
+                    for vb in a["value_bets"][:4]
+                ],
+                "movimenti_principali": [
+                    {
+                        "mercato": mv["market"],
+                        "esito": mv["selection"],
+                        "variazione_pct": mv["pct_change"],
+                        "direzione": mv["direction"],
+                    }
+                    for mv in a["movements"][:2]
+                ],
+                "notizie_cache": (news_map[a["id"]][:220] if a["id"] in news_map else None),
+            }
+            for a in analyzed
+        ],
+    }
+
+    prompt = f"""DATI REALI ATTUALI DI CALCIO LAB (JSON):
+{json.dumps(context_obj, ensure_ascii=False)}
+
+DOMANDA DELL'UTENTE ({user.username}):
+{message}
+
+Rispondi in italiano in modo chiaro, strutturato e conciso basandoti SOLO sui dati forniti sopra.
+Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake), proponi le tue selezioni motivate dai dati (probabilità Poisson, edge %, miglior quota bookmaker, movimenti quote e notizie), indicando uno stake prudente in unità/% bankroll e un breve promemoria di gestione del rischio. Non inventare mai partite o quote assenti nel JSON."""
+
+    async def _run_chat_one(entry: dict[str, str]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        prov = entry["provider"]
+        model_name = entry["model"]
+        scope = entry["scope"]
+        label = entry["label"]
+        try:
+            reply = await _call_single_provider(
+                prov,
+                entry["api_key"],
+                model_name,
+                ADVISORY_SYSTEM_PROMPT,
+                prompt,
+            )
+            return {
+                "provider": prov,
+                "label": label,
+                "model": model_name,
+                "scope": scope,
+                "status": "ok",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "reply": reply,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.warning("Confronto Chat Multi-AI errore su %s (%s): %s", prov, model_name, exc)
+            return {
+                "provider": prov,
+                "label": label,
+                "model": model_name,
+                "scope": scope,
+                "status": "error",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "reply": "",
+                "error": str(exc)[:220],
+            }
+
+    results = list(await asyncio.gather(*(_run_chat_one(e) for e in target_providers)))
+    clean_msg = message.strip()
+    prov_summary = ", ".join(r["provider"] for r in results)
+
+    payload_out = {
+        "message": clean_msg,
+        "results": results,
+    }
+    hist = save_ai_history(
+        db=db,
+        user=user,
+        kind="COMPARE_CHAT",
+        title=f"Confronto {len(results)} AI: {clean_msg[:110]}",
+        request_data={"message": clean_msg, "providers": [r["provider"] for r in results]},
+        response_data=payload_out,
+        provider=f"multi-ai: {prov_summary}",
+    )
+
+    return {
+        **payload_out,
         "history_id": hist.id,
         "created_at": _iso_utc(hist.created_at),
         "requested_by": {

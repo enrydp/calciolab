@@ -7,6 +7,8 @@ from app.database import get_db
 from app.models import Match, User
 from app.schemas import (
     AiChatRequest,
+    AiCompareChatRequest,
+    AiComparePredictionsRequest,
     AiRecommendationsRequest,
     AiSlipParseTextRequest,
     PersonalAiKeysUpdateRequest,
@@ -15,6 +17,8 @@ from app.services.ai_assistant import (
     DEFAULT_OPENROUTER_FREE_MODEL,
     _get_ordered_ai_providers,
     chat_with_assistant,
+    compare_ai_chat,
+    compare_ai_predictions,
     delete_ai_history_item,
     generate_bet_recommendations,
     get_ai_quota_status,
@@ -211,7 +215,13 @@ async def ai_chat(
     user: User = Depends(get_current_user),
 ):
     try:
-        return await chat_with_assistant(db, user, payload.message, payload.history)
+        return await chat_with_assistant(
+            db,
+            user,
+            payload.message,
+            payload.history,
+            provider_override=payload.provider_override,
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
 
@@ -232,9 +242,48 @@ async def ai_recommendations(
             bankroll=payload.bankroll,
             league_name=payload.league_name,
             match_ids=payload.match_ids,
+            provider_override=payload.provider_override,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
+
+
+@router.post("/compare/predictions")
+async def ai_compare_predictions(
+    payload: AiComparePredictionsRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    try:
+        return await compare_ai_predictions(
+            db=db,
+            user=user,
+            risk_profile=payload.risk_profile,
+            max_picks=payload.max_picks,
+            bankroll=payload.bankroll,
+            league_name=payload.league_name,
+            match_ids=payload.match_ids,
+            providers=payload.providers,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/compare/chat")
+async def ai_compare_chat(
+    payload: AiCompareChatRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    try:
+        return await compare_ai_chat(
+            db=db,
+            user=user,
+            message=payload.message,
+            providers=payload.providers,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/parse-slip/text")

@@ -156,6 +156,29 @@ export interface Bet {
   settled_at: string | null;
 }
 
+export interface AutoSettleResponse {
+  checked_count: number;
+  settled_count: number;
+  pending_remaining: number;
+  sources_used: string[];
+  settled_bets: {
+    bet_id: number;
+    match_label: string;
+    score: string;
+    market: string;
+    selection: string;
+    status: 'WON' | 'LOST' | 'VOID';
+    profit: number;
+    source: string;
+  }[];
+  unmatched: {
+    bet_id: number;
+    match_label: string;
+    reason: string;
+  }[];
+  message: string;
+}
+
 export interface BreakdownRow {
   name: string;
   bets: number;
@@ -263,11 +286,21 @@ export interface NotificationItem {
   created_at: string;
 }
 
+export type AiProviderId = 'gemini' | 'openrouter' | 'deepseek' | 'openai';
+
+export interface AiConfiguredProvider {
+  provider: AiProviderId;
+  model: string;
+  scope: 'personale' | 'gruppo';
+  label: string;
+}
+
 export interface AiQuotaStatus {
   ai_enabled: boolean;
   provider: string;
   model: string;
   scope?: 'personale' | 'gruppo' | 'locale';
+  available_providers?: AiConfiguredProvider[];
   daily_limit: number;
   used_today: number;
   remaining_today: number;
@@ -318,7 +351,13 @@ export interface AiRequestAuthor {
   avatar_color: string;
 }
 
-export type AiHistoryKind = 'RECOMMENDATIONS' | 'CHAT' | 'NEWS_SUMMARY' | 'PARSE_SLIP';
+export type AiHistoryKind =
+  | 'RECOMMENDATIONS'
+  | 'CHAT'
+  | 'NEWS_SUMMARY'
+  | 'PARSE_SLIP'
+  | 'COMPARE_PREDICTIONS'
+  | 'COMPARE_CHAT';
 
 export interface AiHistoryItem {
   id: number;
@@ -381,6 +420,85 @@ export interface AiRecommendationsResponse {
   accumulator: AiAccumulatorSummary | null;
   available_leagues: string[];
   provider: string;
+  history_id?: number;
+  created_at?: string;
+  requested_by?: AiRequestAuthor;
+  quota?: AiQuotaStatus;
+}
+
+export interface AiComparePredictionProviderResult {
+  provider: AiProviderId;
+  label: string;
+  model: string;
+  scope: 'personale' | 'gruppo';
+  status: 'ok' | 'error';
+  latency_ms: number;
+  overall_view: string;
+  picks: AiRecommendedPick[];
+  error: string | null;
+}
+
+export interface AiConsensusMatchRow {
+  match_id: number;
+  match_label: string;
+  league_name: string;
+  commence_time: string;
+  poisson_pick: {
+    market: string;
+    selection: string;
+    best_odds: number;
+    edge_pct: number;
+    model_prob_pct: number;
+  } | null;
+  ai_picks: {
+    provider: AiProviderId;
+    label: string;
+    model: string;
+    market: string;
+    selection: string;
+    best_odds: number;
+    edge_pct: number;
+    confidence: 'Alto' | 'Medio' | 'Basso';
+  }[];
+  agreement_level: 'UNANIME' | 'MAGGIORANZA' | 'DIVERGENTE' | 'SINGOLA' | 'SOLO_POISSON';
+  top_choice: {
+    market: string;
+    selection: string;
+    votes: number;
+    total_ais: number;
+  } | null;
+  responded_ais: number;
+}
+
+export interface AiComparePredictionsResponse {
+  risk_profile: 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
+  bankroll: number;
+  league_filter: string;
+  available_leagues: string[];
+  matches_analyzed: number;
+  poisson_baseline: AiRecommendedPick[];
+  results: AiComparePredictionProviderResult[];
+  consensus_by_match: AiConsensusMatchRow[];
+  history_id?: number;
+  created_at?: string;
+  requested_by?: AiRequestAuthor;
+  quota?: AiQuotaStatus;
+}
+
+export interface AiCompareChatProviderResult {
+  provider: AiProviderId;
+  label: string;
+  model: string;
+  scope: 'personale' | 'gruppo';
+  status: 'ok' | 'error';
+  latency_ms: number;
+  reply: string;
+  error: string | null;
+}
+
+export interface AiCompareChatResponse {
+  message: string;
+  results: AiCompareChatProviderResult[];
   history_id?: number;
   created_at?: string;
   requested_by?: AiRequestAuthor;

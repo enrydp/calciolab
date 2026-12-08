@@ -29,11 +29,15 @@ import {
   ExternalLink,
   Users,
   User as UserIcon,
+  GitCompareArrows,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
+  AiCompareChatResponse,
+  AiComparePredictionsResponse,
   AiHistoryItem,
   AiHistoryKind,
+  AiProviderId,
   AiQuotaStatus,
   AiRecommendationsResponse,
   AiRecommendedPick,
@@ -41,6 +45,7 @@ import {
   MatchAnalysis,
   User,
 } from '../types';
+import { AiCompareView } from './AiCompareView';
 import { QuickBetPrefill } from './RegisterView';
 
 interface ChatMessage {
@@ -58,7 +63,7 @@ interface Props {
   onQuickRegister?: (prefill: QuickBetPrefill) => void;
 }
 
-type SubTab = 'advisor' | 'chat' | 'history';
+type SubTab = 'advisor' | 'compare' | 'chat' | 'history';
 type RiskProfile = 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
 type BetMode = 'SINGOLE' | 'MULTIPLA';
 
@@ -216,6 +221,16 @@ const KIND_META: Record<
     badgeClass: 'bg-purple-500/15 border-purple-500/40 text-purple-300',
     icon: FileText,
   },
+  COMPARE_PREDICTIONS: {
+    label: 'Confronto Pronostici',
+    badgeClass: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300',
+    icon: GitCompareArrows,
+  },
+  COMPARE_CHAT: {
+    label: 'Confronto Chat',
+    badgeClass: 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300',
+    icon: GitCompareArrows,
+  },
 };
 
 export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister }) => {
@@ -253,6 +268,14 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
   const [input, setInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+
+  // Selettore rapido del provider AI (per testare al volo una singola AI senza andare in Impostazioni)
+  const [providerOverride, setProviderOverride] = useState<'auto' | AiProviderId>('auto');
+
+  // Risultato Confronto Multi-AI riaperto dallo storico
+  const [reopenedComparePred, setReopenedComparePred] = useState<AiComparePredictionsResponse | null>(null);
+  const [reopenedCompareChat, setReopenedCompareChat] = useState<AiCompareChatResponse | null>(null);
+  const [compareInitialMode, setCompareInitialMode] = useState<'predictions' | 'chat'>('predictions');
 
   const loadMatchesForPicker = () => {
     setMatchesLoading(true);
@@ -359,6 +382,28 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
     setSubTab('advisor');
   };
 
+  const handleOpenSavedCompare = (item: AiHistoryItem) => {
+    if (item.kind === 'COMPARE_PREDICTIONS') {
+      setReopenedComparePred({
+        ...(item.response as AiComparePredictionsResponse),
+        history_id: item.id,
+        created_at: item.created_at,
+        requested_by: item.user,
+      });
+      setCompareInitialMode('predictions');
+      setSubTab('compare');
+    } else if (item.kind === 'COMPARE_CHAT') {
+      setReopenedCompareChat({
+        ...(item.response as AiCompareChatResponse),
+        history_id: item.id,
+        created_at: item.created_at,
+        requested_by: item.user,
+      });
+      setCompareInitialMode('chat');
+      setSubTab('compare');
+    }
+  };
+
   const handleDeleteHistory = async (item: AiHistoryItem) => {
     if (!window.confirm(`Eliminare "${item.title}" dallo storico AI?`)) return;
     setDeletingHistoryId(item.id);
@@ -423,6 +468,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
           bankroll: parsedBankroll,
           league_name: leagueFilter === 'ALL' ? null : leagueFilter,
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
+          provider_override: providerOverride === 'auto' ? null : providerOverride,
         }),
       });
       setRecResult(res);
@@ -490,6 +536,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
         body: JSON.stringify({
           message: content,
           history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+          provider_override: providerOverride === 'auto' ? null : providerOverride,
         }),
       });
       const ts = res.created_at || new Date().toISOString();
@@ -573,44 +620,81 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
         )}
       </div>
 
-      {/* Selettore Modalità: Consigli AI vs Chat vs Storico */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          onClick={() => setSubTab('advisor')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
-            subTab === 'advisor'
-              ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
-              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
-          }`}
-        >
-          <Wand2 className="w-4 h-4" />
-          Consigli Giocate AI
-        </button>
-        <button
-          onClick={() => setSubTab('chat')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
-            subTab === 'chat'
-              ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
-              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" />
-          Chat Assistente
-        </button>
-        <button
-          onClick={() => setSubTab('history')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
-            subTab === 'history'
-              ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
-              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
-          }`}
-        >
-          <History className="w-4 h-4" />
-          Storico AI
-          <span className="px-1.5 py-0.5 rounded-md bg-slate-950/70 border border-slate-700/80 text-[10px] font-mono-num">
-            {historyItems.length}
-          </span>
-        </button>
+      {/* Selettore Modalità: Consigli AI vs Confronta AI vs Chat vs Storico */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setSubTab('advisor')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+              subTab === 'advisor'
+                ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+            }`}
+          >
+            <Wand2 className="w-4 h-4" />
+            Consigli Giocate AI
+          </button>
+          <button
+            onClick={() => setSubTab('compare')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+              subTab === 'compare'
+                ? 'bg-cyan-600/25 border-cyan-500/50 text-cyan-200 shadow-sm'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+            }`}
+          >
+            <GitCompareArrows className="w-4 h-4" />
+            Confronta AI
+            {(quota?.available_providers?.length ?? 0) > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-slate-950/70 border border-slate-700/80 text-[10px] font-mono-num">
+                {quota?.available_providers?.length}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setSubTab('chat')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+              subTab === 'chat'
+                ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+            Chat Assistente
+          </button>
+          <button
+            onClick={() => setSubTab('history')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+              subTab === 'history'
+                ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200 shadow-sm'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            Storico AI
+            <span className="px-1.5 py-0.5 rounded-md bg-slate-950/70 border border-slate-700/80 text-[10px] font-mono-num">
+              {historyItems.length}
+            </span>
+          </button>
+        </div>
+
+        {/* Selettore rapido del provider per Consigli AI e Chat */}
+        {(subTab === 'advisor' || subTab === 'chat') && (quota?.available_providers?.length ?? 0) > 0 && (
+          <div className="flex items-center gap-2 text-xs">
+            <label className="text-[11px] text-slate-400 font-semibold shrink-0">AI da usare:</label>
+            <select
+              value={providerOverride}
+              onChange={(e) => setProviderOverride(e.target.value as 'auto' | AiProviderId)}
+              className="px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
+            >
+              <option value="auto">Automatico (fallback)</option>
+              {quota?.available_providers?.map((p) => (
+                <option key={p.provider} value={p.provider}>
+                  Solo {p.label} ({p.model})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
 
       {/* Banner gioco responsabile */}
@@ -1173,6 +1257,22 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
         </div>
       )}
 
+      {/* ==================== TAB 1B: CONFRONTA AI (ARENA MULTI-AI) ==================== */}
+      {subTab === 'compare' && (
+        <AiCompareView
+          availableProviders={quota?.available_providers || []}
+          allMatches={allMatches}
+          availableLeagues={availableLeagues}
+          matchesLoading={matchesLoading}
+          onQuotaUpdate={setQuota}
+          onHistoryRefresh={() => loadAiHistory(false)}
+          onQuickRegister={onQuickRegister}
+          initialPredResult={reopenedComparePred}
+          initialChatResult={reopenedCompareChat}
+          initialMode={compareInitialMode}
+        />
+      )}
+
       {/* ==================== TAB 2: CHAT ASSISTENTE ==================== */}
       {subTab === 'chat' && (
         <div className="bg-slate-900/80 border border-slate-800 rounded-2xl flex flex-col h-[580px] overflow-hidden">
@@ -1347,6 +1447,8 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                   [
                     ['ALL', 'Tutti'],
                     ['RECOMMENDATIONS', 'Consigli AI'],
+                    ['COMPARE_PREDICTIONS', 'Confronto Pronostici'],
+                    ['COMPARE_CHAT', 'Confronto Chat'],
                     ['CHAT', 'Chat'],
                     ['NEWS_SUMMARY', 'Notizie'],
                     ['PARSE_SLIP', 'Schedine'],
@@ -1481,6 +1583,16 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                             Apri in Consigli
                           </button>
                         )}
+                        {(item.kind === 'COMPARE_PREDICTIONS' || item.kind === 'COMPARE_CHAT') && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSavedCompare(item)}
+                            className="px-2.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold inline-flex items-center gap-1 transition"
+                          >
+                            <GitCompareArrows className="w-3 h-3" />
+                            Apri in Confronta AI
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => toggleExpandHistory(item.id)}
@@ -1570,6 +1682,69 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                             </div>
                           );
                         })()}
+
+                        {item.kind === 'COMPARE_PREDICTIONS' && Array.isArray(item.response?.results) && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {item.response.results.map((r: any, rIdx: number) => (
+                              <div
+                                key={`${item.id}-cmp-${rIdx}`}
+                                className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-white">{r.label || r.provider}</span>
+                                  <span className="text-[10px] font-mono-num text-slate-400">{r.model}</span>
+                                </div>
+                                {r.status === 'error' ? (
+                                  <div className="text-[11px] text-rose-300">Errore: {r.error}</div>
+                                ) : (
+                                  <>
+                                    {r.overall_view && (
+                                      <p className="text-[11px] text-slate-300">{r.overall_view}</p>
+                                    )}
+                                    <div className="space-y-1">
+                                      {(r.picks || []).map((pk: any, pIdx: number) => (
+                                        <div
+                                          key={pIdx}
+                                          className="text-[11px] font-mono-num text-emerald-300 bg-slate-950/70 px-2 py-1 rounded-lg border border-slate-800"
+                                        >
+                                          {pk.match_label}: <strong>{pk.market} {pk.selection}</strong> @{' '}
+                                          {Number(pk.best_odds).toFixed(2)} ({pk.confidence})
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {item.kind === 'COMPARE_CHAT' && Array.isArray(item.response?.results) && (
+                          <div className="space-y-2.5">
+                            <div className="p-2.5 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-slate-200">
+                              <span className="text-[10px] font-bold uppercase text-emerald-300 block mb-0.5">
+                                Domanda
+                              </span>
+                              {item.response?.message || item.request?.message || item.title}
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                              {item.response.results.map((r: any, rIdx: number) => (
+                                <div
+                                  key={`${item.id}-cmpc-${rIdx}`}
+                                  className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-cyan-300">{r.label || r.provider}</span>
+                                    <span className="text-[10px] font-mono-num text-slate-400">{r.model}</span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-200 whitespace-pre-line leading-relaxed">
+                                    {r.status === 'error' ? `Errore: ${r.error}` : r.reply}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
 
                         {item.kind === 'CHAT' && (
                           <div className="space-y-2.5">

@@ -128,6 +128,7 @@ class PersonalAiKeysUpdateRequest(BaseModel):
 class AiChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     history: list[dict[str, str]] = Field(default_factory=list)
+    provider_override: str | None = Field(default=None, max_length=30)
 
 
 class AiRecommendationsRequest(BaseModel):
@@ -137,6 +138,21 @@ class AiRecommendationsRequest(BaseModel):
     bankroll: float = Field(default=100.0, gt=0.0, le=1000000.0)
     league_name: str | None = Field(default=None, max_length=80)
     match_ids: list[int] | None = Field(default=None, max_length=10)
+    provider_override: str | None = Field(default=None, max_length=30)
+
+
+class AiComparePredictionsRequest(BaseModel):
+    risk_profile: str = Field(default="BILANCIATO")  # PRUDENTE, BILANCIATO, AGGRESSIVO
+    max_picks: int = Field(default=3, ge=1, le=6)
+    bankroll: float = Field(default=100.0, gt=0.0, le=1000000.0)
+    league_name: str | None = Field(default=None, max_length=80)
+    match_ids: list[int] | None = Field(default=None, max_length=6)
+    providers: list[str] | None = Field(default=None, max_length=6)
+
+
+class AiCompareChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    providers: list[str] | None = Field(default=None, max_length=6)
 
 
 class AiSlipParseTextRequest(BaseModel):
