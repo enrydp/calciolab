@@ -1160,29 +1160,47 @@ async function callSingleBrowserEntry(
           { type: 'image_url', image_url: { url: `data:${imageMime};base64,${imageBase64}` } },
         ]
       : userPrompt;
-    const maxAttempts = safeModel.toLowerCase() === DEFAULT_OPENROUTER_FREE_MODEL ? 2 : 1;
+    const modelsToTry = [safeModel];
+    if (safeModel.toLowerCase() === DEFAULT_OPENROUTER_FREE_MODEL) {
+      modelsToTry.push(
+        'google/gemma-4-31b-it:free',
+        'google/gemma-4-26b-a4b-it:free',
+        'nvidia/nemotron-3.5-super-vl:free'
+      );
+    }
     let lastErr: any = null;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let idx = 0; idx < modelsToTry.length; idx++) {
+      const candModel = modelsToTry[idx];
       try {
-        const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        const basePayload: Record<string, any> = {
+          model: candModel,
+          temperature: 0.25,
+          max_tokens: 6000,
+          reasoning: { enabled: false },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+        };
+        const reqHeaders = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
+          'X-Title': 'Calcio Lab',
+        };
+        let resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-            'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://enrydp.github.io',
-            'X-Title': 'Calcio Lab',
-          },
-          body: JSON.stringify({
-            model: safeModel,
-            temperature: 0.25,
-            max_tokens: 3000,
-            reasoning: { effort: 'low' },
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userContent },
-            ],
-          }),
+          headers: reqHeaders,
+          body: JSON.stringify(basePayload),
         });
+        if (resp.status === 400) {
+          const { reasoning: _r, ...noReasonPayload } = basePayload;
+          resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST',
+            headers: reqHeaders,
+            body: JSON.stringify(noReasonPayload),
+          });
+        }
         if (!resp.ok) {
           const txt = await resp.text();
           throw new Error(`OpenRouter HTTP ${resp.status}: ${txt.slice(0, 160)}`);
@@ -1202,11 +1220,11 @@ async function callSingleBrowserEntry(
           return reasoning;
         }
         throw new Error(
-          `Il modello '${data?.model || safeModel}' ha restituito contenuto vuoto (token esauriti nel ragionamento). Riprova o seleziona un altro modello :free.`
+          `Il modello '${data?.model || candModel}' ha restituito contenuto vuoto (token esauriti nel ragionamento).`
         );
       } catch (err) {
         lastErr = err;
-        if (attempt + 1 < maxAttempts) continue;
+        if (idx + 1 < modelsToTry.length) continue;
         throw err;
       }
     }

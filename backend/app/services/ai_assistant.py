@@ -136,6 +136,61 @@ REGOLE OPERATIVE:
 
 DEFAULT_OPENROUTER_FREE_MODEL = "openrouter/free"
 
+_OPENROUTER_FREE_CACHE: dict[str, Any] = {"fetched_at": 0.0, "models": []}
+_OPENROUTER_PREFERRED_FREE_HINTS = (
+    "gemma-4-31b",
+    "gemma-4-26b",
+    "llama-3.3",
+    "mistral",
+    "qwen",
+    "nemotron-3.5-super",
+    "nemotron-3-ultra",
+)
+
+
+async def _get_openrouter_fallback_free_models(client: httpx.AsyncClient) -> list[str]:
+    """Recupera (con cache 30 min) l'elenco aggiornato di modelli :free affidabili da OpenRouter."""
+    now_ts = time.time()
+    if _OPENROUTER_FREE_CACHE["models"] and (now_ts - float(_OPENROUTER_FREE_CACHE["fetched_at"])) < 1800:
+        return list(_OPENROUTER_FREE_CACHE["models"])
+
+    fallback_static = [
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+    ]
+    try:
+        resp = await client.get("https://openrouter.ai/api/v1/models", timeout=10.0)
+        if resp.status_code != 200:
+            return fallback_static
+        data = resp.json().get("data") or []
+        candidates: list[tuple[int, str]] = []
+        for m in data:
+            mid = str(m.get("id") or "").strip()
+            if not mid.endswith(":free") or mid.startswith("~"):
+                continue
+            low = mid.lower()
+            if "toolcall" in low or "1.7b" in low or "nano" in low:
+                continue
+            sp = m.get("supported_parameters") or []
+            is_reasoning = "reasoning" in sp or "include_reasoning" in sp
+            # Priorità: prima non-reasoning, poi modelli noti grandi (Gemma 4, Llama, ecc.)
+            score = 0 if not is_reasoning else 10
+            for idx, hint in enumerate(_OPENROUTER_PREFERRED_FREE_HINTS):
+                if hint in low:
+                    score = min(score, idx + 1)
+                    break
+            candidates.append((score, mid))
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        chosen = [mid for _, mid in candidates[:4]]
+        if chosen:
+            _OPENROUTER_FREE_CACHE["models"] = chosen
+            _OPENROUTER_FREE_CACHE["fetched_at"] = now_ts
+            return chosen
+    except Exception:
+        pass
+    return fallback_static
+
 PROVIDER_DISPLAY_LABELS: dict[str, str] = {
     "gemini": "Google Gemini",
     "openrouter": "OpenRouter Free",
@@ -451,31 +506,47 @@ async def _call_single_provider(
             ]
         else:
             user_content = user_prompt
-        payload = {
-            "model": safe_model,
-            "temperature": 0.2,
-            "max_tokens": 3000,
-            "reasoning": {"effort": "low"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        # Su openrouter/free alcuni modelli di ragionamento possono restituire content=null:
-        # ritenta 1 volta per ottenere un modello/risposta valida.
-        max_attempts = 2 if safe_model.lower() == DEFAULT_OPENROUTER_FREE_MODEL else 1
+
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=35.0) as client:
-            for attempt in range(max_attempts):
+        async with httpx.AsyncClient(timeout=40.0) as client:
+            models_to_try = [safe_model]
+            if safe_model.lower() == DEFAULT_OPENROUTER_FREE_MODEL:
+                extra_free = await _get_openrouter_fallback_free_models(client)
+                for m_alt in extra_free:
+                    if m_alt not in models_to_try:
+                        models_to_try.append(m_alt)
+
+            for idx_m, candidate_model in enumerate(models_to_try[:4]):
+                # Disattiva il ragionamento verboso (reasoning.enabled=False) così i modelli free
+                # come Nemotron/Gemma 4 non bruciano tutti i token pensando senza emettere content.
+                payload = {
+                    "model": candidate_model,
+                    "temperature": 0.2,
+                    "max_tokens": 6000,
+                    "reasoning": {"enabled": False},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                }
                 try:
                     resp = await client.post(url, headers=headers, json=payload)
+                    # Alcuni provider rigettano reasoning.enabled=False con 400: ritenta senza quel campo
+                    if resp.status_code == 400:
+                        payload_no_r = {k: v for k, v in payload.items() if k != "reasoning"}
+                        resp = await client.post(url, headers=headers, json=payload_no_r)
                     resp.raise_for_status()
                     data = resp.json()
                     return _extract_chat_completion_text(data, "OpenRouter")
                 except Exception as exc:
                     last_err = exc
-                    if attempt + 1 < max_attempts:
-                        logger.warning("OpenRouter tentativo %d fallito (%s), nuovo tentativo...", attempt + 1, exc)
+                    if idx_m + 1 < min(len(models_to_try), 4):
+                        logger.warning(
+                            "OpenRouter modello '%s' fallito (%s), provo fallback free '%s'...",
+                            candidate_model,
+                            exc,
+                            models_to_try[idx_m + 1],
+                        )
                         continue
                     raise
         raise last_err or RuntimeError("OpenRouter non ha restituito una risposta valida.")
