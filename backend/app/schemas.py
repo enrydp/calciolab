@@ -104,6 +104,9 @@ class GroupSettingsUpdateRequest(BaseModel):
     deepseek_model: str | None = Field(default=None, max_length=80)
     ai_provider_preference: str | None = Field(default=None, max_length=30)
     the_odds_api_key: str | None = None
+    the_odds_api_key_2: str | None = None
+    the_odds_api_key_3: str | None = None
+    the_odds_api_key_4: str | None = None
     football_data_api_key: str | None = None
     api_football_key: str | None = None
     ai_daily_limit: int | None = Field(default=None, ge=1, le=5000)

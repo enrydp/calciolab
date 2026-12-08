@@ -17,9 +17,12 @@ from app.services.ai_assistant import (
 from app.services.analytics import compute_group_leaderboard
 from app.services.notifications import (
     apply_group_settings_to_runtime,
+    get_group_odds_slots_from_model,
     get_or_create_group_settings,
     mask_secret,
+    normalize_group_odds_active_slot,
     send_telegram_message,
+    set_active_group_odds_slot,
 )
 
 router = APIRouter(prefix="/api/group", tags=["Gruppo, Classifica e Bacheca"])
@@ -215,6 +218,9 @@ def mark_all_notifications_read(
 
 
 def _serialize_group_settings(gs: GroupSettings) -> dict:
+    odds_slots = get_group_odds_slots_from_model(gs)
+    configured_odds_slots = [slot for slot, key in odds_slots if key]
+    active_odds_slot = normalize_group_odds_active_slot(gs) if configured_odds_slots else None
     return {
         "group_name": gs.group_name,
         "value_bet_min_edge_pct": gs.value_bet_min_edge_pct,
@@ -236,8 +242,17 @@ def _serialize_group_settings(gs: GroupSettings) -> dict:
         "deepseek_api_key_masked": mask_secret(gs.deepseek_api_key),
         "deepseek_model": gs.deepseek_model or "deepseek-chat",
         "ai_provider_preference": (gs.ai_provider_preference or "auto").strip().lower(),
-        "the_odds_api_configured": bool((gs.the_odds_api_key or "").strip()),
+        "the_odds_api_configured": bool(configured_odds_slots),
+        "the_odds_api_key_1_configured": bool((gs.the_odds_api_key or "").strip()),
         "the_odds_api_key_masked": mask_secret(gs.the_odds_api_key),
+        "the_odds_api_key_2_configured": bool((gs.the_odds_api_key_2 or "").strip()),
+        "the_odds_api_key_2_masked": mask_secret(gs.the_odds_api_key_2),
+        "the_odds_api_key_3_configured": bool((gs.the_odds_api_key_3 or "").strip()),
+        "the_odds_api_key_3_masked": mask_secret(gs.the_odds_api_key_3),
+        "the_odds_api_key_4_configured": bool((gs.the_odds_api_key_4 or "").strip()),
+        "the_odds_api_key_4_masked": mask_secret(gs.the_odds_api_key_4),
+        "the_odds_api_active_slot": active_odds_slot,
+        "the_odds_api_configured_count": len(configured_odds_slots),
         "football_data_configured": bool((gs.football_data_api_key or "").strip()),
         "football_data_api_key_masked": mask_secret(gs.football_data_api_key),
         "api_football_configured": bool((gs.api_football_key or "").strip()),
@@ -276,6 +291,9 @@ def export_keybackup_endpoint(
             "deepseek_model": gs.deepseek_model or "deepseek-chat",
             "ai_provider_preference": (gs.ai_provider_preference or "auto").strip().lower(),
             "the_odds_api_key": gs.the_odds_api_key or "",
+            "the_odds_api_key_2": gs.the_odds_api_key_2 or "",
+            "the_odds_api_key_3": gs.the_odds_api_key_3 or "",
+            "the_odds_api_key_4": gs.the_odds_api_key_4 or "",
             "football_data_api_key": gs.football_data_api_key or "",
             "api_football_key": gs.api_football_key or "",
             "ai_daily_limit": gs.ai_daily_limit or 50,
@@ -443,11 +461,18 @@ async def test_api_keys_endpoint(
             except Exception as exc:
                 results["deepseek"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
 
-        # 3. The Odds API (/v4/sports: 0 crediti consumati)
-        odds_key = (gs.the_odds_api_key or "").strip()
-        if not odds_key:
-            results["the_odds_api"] = {"status": "missing", "ok": False, "message": "Non configurata"}
-        else:
+        # 3. The Odds API (/v4/sports: 0 crediti consumati) — fino a 4 chiavi del gruppo con failover
+        odds_slot_defs = [
+            (1, "the_odds_api", (gs.the_odds_api_key or "").strip()),
+            (2, "the_odds_api_2", (gs.the_odds_api_key_2 or "").strip()),
+            (3, "the_odds_api_3", (gs.the_odds_api_key_3 or "").strip()),
+            (4, "the_odds_api_4", (gs.the_odds_api_key_4 or "").strip()),
+        ]
+        valid_odds_slots_with_credits: list[int] = []
+        for slot_num, res_key, odds_key in odds_slot_defs:
+            if not odds_key:
+                results[res_key] = {"status": "missing", "ok": False, "message": "Non configurata"}
+                continue
             try:
                 resp = await client.get(
                     "https://api.the-odds-api.com/v4/sports/",
@@ -455,16 +480,47 @@ async def test_api_keys_endpoint(
                 )
                 if resp.status_code == 200:
                     rem = resp.headers.get("x-requests-remaining")
-                    msg = f"Valida ({rem} crediti residui)" if rem else "Valida"
-                    results["the_odds_api"] = {"status": "ok", "ok": True, "message": msg}
+                    rem_int: int | None = None
+                    try:
+                        if rem is not None:
+                            rem_int = int(float(rem))
+                    except Exception:
+                        rem_int = None
+                    if rem_int is not None and rem_int <= 0:
+                        results[res_key] = {
+                            "status": "warning",
+                            "ok": False,
+                            "message": "Crediti esauriti (0 residui) — verrà usata un'altra chiave",
+                        }
+                    else:
+                        msg = f"Valida ({rem_int} crediti residui)" if rem_int is not None else "Valida"
+                        results[res_key] = {"status": "ok", "ok": True, "message": msg}
+                        valid_odds_slots_with_credits.append(slot_num)
                 else:
-                    results["the_odds_api"] = {
-                        "status": "error",
-                        "ok": False,
-                        "message": f"Chiave non valida (HTTP {resp.status_code})",
-                    }
+                    err_code = ""
+                    try:
+                        err_code = str(resp.json().get("error_code", "")).upper()
+                    except Exception:
+                        pass
+                    if err_code == "OUT_OF_USAGE_CREDITS" or resp.status_code in (402, 429):
+                        results[res_key] = {
+                            "status": "warning",
+                            "ok": False,
+                            "message": f"Crediti esauriti (HTTP {resp.status_code}) — passerà alla chiave successiva",
+                        }
+                    else:
+                        results[res_key] = {
+                            "status": "error",
+                            "ok": False,
+                            "message": f"Chiave non valida (HTTP {resp.status_code})",
+                        }
             except Exception as exc:
-                results["the_odds_api"] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+                results[res_key] = {"status": "error", "ok": False, "message": f"Errore rete: {str(exc)[:80]}"}
+
+        if valid_odds_slots_with_credits:
+            cur_slot = normalize_group_odds_active_slot(gs)
+            if cur_slot not in valid_odds_slots_with_credits:
+                set_active_group_odds_slot(db, valid_odds_slots_with_credits[0])
 
         # 4. Football-Data.org
         fd_key = (gs.football_data_api_key or "").strip()
@@ -568,6 +624,13 @@ def update_settings_endpoint(
             gs.ai_provider_preference = pref
     if payload.the_odds_api_key is not None:
         gs.the_odds_api_key = payload.the_odds_api_key.strip()
+    if payload.the_odds_api_key_2 is not None:
+        gs.the_odds_api_key_2 = payload.the_odds_api_key_2.strip()
+    if payload.the_odds_api_key_3 is not None:
+        gs.the_odds_api_key_3 = payload.the_odds_api_key_3.strip()
+    if payload.the_odds_api_key_4 is not None:
+        gs.the_odds_api_key_4 = payload.the_odds_api_key_4.strip()
+    gs.the_odds_api_active_slot = normalize_group_odds_active_slot(gs)
     if payload.football_data_api_key is not None:
         gs.football_data_api_key = payload.football_data_api_key.strip()
     if payload.api_football_key is not None:

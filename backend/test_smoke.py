@@ -532,6 +532,155 @@ def run_tests():
             found_old = [m for m in d_inc["matches"] if m["id"] == old_id]
             assert len(found_old) == 1
             assert found_old[0]["status"] == "FINISHED"
+
+            # 11. Pool 4 chiavi The Odds API solo sul gruppo condiviso (solo Admin) + failover automatico
+            r_u2_odds_forbid = client.patch(
+                "/api/group/settings",
+                headers=headers_u2,
+                json={"the_odds_api_key_2": "odds_hack_key"},
+            )
+            assert r_u2_odds_forbid.status_code == 403, r_u2_odds_forbid.text
+
+            r_odds_pool = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={
+                    "the_odds_api_key": "odds_key_slot_1_secret",
+                    "the_odds_api_key_2": "odds_key_slot_2_secret",
+                    "the_odds_api_key_3": "odds_key_slot_3_secret",
+                    "the_odds_api_key_4": "odds_key_slot_4_secret",
+                },
+            )
+            assert r_odds_pool.status_code == 200, r_odds_pool.text
+            op = r_odds_pool.json()
+            assert op["the_odds_api_configured"] is True
+            assert op["the_odds_api_configured_count"] == 4
+            assert op["the_odds_api_active_slot"] == 1
+            for raw_k in (
+                "odds_key_slot_1_secret",
+                "odds_key_slot_2_secret",
+                "odds_key_slot_3_secret",
+                "odds_key_slot_4_secret",
+            ):
+                assert raw_k not in str(op)
+
+            r_kb_odds = client.get("/api/group/settings/keybackup", headers=headers)
+            assert r_kb_odds.status_code == 200
+            kb_keys = r_kb_odds.json()["keys"]
+            assert kb_keys["the_odds_api_key"] == "odds_key_slot_1_secret"
+            assert kb_keys["the_odds_api_key_2"] == "odds_key_slot_2_secret"
+            assert kb_keys["the_odds_api_key_3"] == "odds_key_slot_3_secret"
+            assert kb_keys["the_odds_api_key_4"] == "odds_key_slot_4_secret"
+
+            # Simula failover automatico:
+            # Slot 1 -> HTTP 401 (OUT_OF_USAGE_CREDITS)
+            # Slot 2 -> HTTP 200 ma x-requests-remaining=0 (esaurita dopo 1 richiesta -> passa a Slot 3!)
+            # Slot 3 -> HTTP 200 con x-requests-remaining=480 -> resta attiva su Slot 3
+            import asyncio
+            import httpx
+            from app.services.data_sync import (
+                request_the_odds_api_with_failover,
+                resolve_odds_api_candidates,
+            )
+            from app.services.notifications import set_active_group_odds_slot
+
+            called_keys: list[str] = []
+
+            def _mock_handler(request: httpx.Request) -> httpx.Response:
+                k = request.url.params.get("apiKey", "")
+                called_keys.append(k)
+                if k == "odds_key_slot_1_secret":
+                    return httpx.Response(
+                        401,
+                        json={"error_code": "OUT_OF_USAGE_CREDITS", "message": "Usage quota has been reached."},
+                        headers={"x-requests-remaining": "0", "x-requests-used": "500"},
+                    )
+                if k == "odds_key_slot_2_secret":
+                    return httpx.Response(
+                        200,
+                        json=[],
+                        headers={"x-requests-remaining": "0", "x-requests-used": "500"},
+                    )
+                if k == "odds_key_slot_3_secret":
+                    return httpx.Response(
+                        200,
+                        json=[],
+                        headers={"x-requests-remaining": "480", "x-requests-used": "20"},
+                    )
+                return httpx.Response(200, json=[], headers={"x-requests-remaining": "500", "x-requests-used": "0"})
+
+            async def _run_failover_test():
+                cands, is_pers = resolve_odds_api_candidates(None)
+                assert is_pers is False
+                assert [s for s, _ in cands] == [1, 2, 3, 4]
+                exhausted: set[int] = set()
+                transport = httpx.MockTransport(_mock_handler)
+                async with httpx.AsyncClient(transport=transport) as mock_client:
+                    # 1a chiamata: slot 1 fallisce (401) -> failover immediato a slot 2 (200, rem=0) -> raccomanda slot 3
+                    r1, slot1, rem1, _, rec1 = await request_the_odds_api_with_failover(
+                        mock_client,
+                        "https://api.the-odds-api.com/v4/sports/soccer_italy_serie_a/odds/",
+                        {"regions": "eu"},
+                        cands,
+                        exhausted,
+                        is_personal=False,
+                    )
+                    assert r1 is not None and r1.status_code == 200
+                    assert slot1 == 2 and rem1 == 0 and rec1 == 3
+                    assert exhausted == {1, 2}
+
+                    # 2a chiamata: salta 1 e 2, usa subito slot 3 (200, rem=480) -> raccomanda slot 3
+                    r2, slot2, rem2, _, rec2 = await request_the_odds_api_with_failover(
+                        mock_client,
+                        "https://api.the-odds-api.com/v4/sports/soccer_epl/odds/",
+                        {"regions": "eu"},
+                        cands,
+                        exhausted,
+                        is_personal=False,
+                    )
+                    assert r2 is not None and r2.status_code == 200
+                    assert slot2 == 3 and rem2 == 480 and rec2 == 3
+                    return rec2
+
+            final_slot = asyncio.run(_run_failover_test())
+            assert called_keys == [
+                "odds_key_slot_1_secret",
+                "odds_key_slot_2_secret",
+                "odds_key_slot_3_secret",
+            ]
+
+            db_slot = SessionLocal()
+            try:
+                set_active_group_odds_slot(db_slot, final_slot)
+            finally:
+                db_slot.close()
+
+            r_sync_st = client.get("/api/matches/sync/status", headers=headers)
+            assert r_sync_st.status_code == 200
+            sst = r_sync_st.json()
+            assert sst["odds_api_configured"] is True
+            assert sst["odds_api_keys_count"] == 4
+            assert sst["odds_api_active_slot"] == 3
+            assert sst["odds_api_scope"] == "gruppo"
+
+            # Rimozione slot 1: il pool rimane attivo con 3 chiavi su slot 3
+            r_rm1 = client.patch("/api/group/settings", headers=headers, json={"the_odds_api_key": ""})
+            assert r_rm1.status_code == 200
+            assert r_rm1.json()["the_odds_api_configured"] is True
+            assert r_rm1.json()["the_odds_api_configured_count"] == 3
+            assert r_rm1.json()["the_odds_api_active_slot"] == 3
+
+            # Pulizia finale chiavi fittizie
+            client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={
+                    "the_odds_api_key": "",
+                    "the_odds_api_key_2": "",
+                    "the_odds_api_key_3": "",
+                    "the_odds_api_key_4": "",
+                },
+            )
             print("ALL BACKEND TESTS PASSED!")
     finally:
         from app.database import engine

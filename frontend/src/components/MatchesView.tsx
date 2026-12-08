@@ -384,6 +384,13 @@ export const MatchesView: React.FC<Props> = ({ onQuickRegister }) => {
               <span className="inline-flex items-center gap-1">
                 <Database className="w-3.5 h-3.5 text-sky-400" />
                 Chiamate The Odds API residue: <strong>{syncStatus.odds_requests_remaining}</strong>
+                {syncStatus.odds_api_scope === 'gruppo' &&
+                  (syncStatus.odds_api_keys_count ?? 0) > 1 &&
+                  syncStatus.odds_api_active_slot != null && (
+                    <span className="text-sky-300 font-semibold">
+                      (Chiave #{syncStatus.odds_api_active_slot}/{syncStatus.odds_api_keys_count})
+                    </span>
+                  )}
               </span>
             )}
           </div>

@@ -35,6 +35,10 @@ class Settings:
 
     # API Dati Reali
     THE_ODDS_API_KEY: str = os.getenv("THE_ODDS_API_KEY", "").strip()
+    THE_ODDS_API_KEY_2: str = os.getenv("THE_ODDS_API_KEY_2", "").strip()
+    THE_ODDS_API_KEY_3: str = os.getenv("THE_ODDS_API_KEY_3", "").strip()
+    THE_ODDS_API_KEY_4: str = os.getenv("THE_ODDS_API_KEY_4", "").strip()
+    THE_ODDS_API_ACTIVE_SLOT: int = 1
     FOOTBALL_DATA_API_KEY: str = os.getenv("FOOTBALL_DATA_API_KEY", "").strip()
     API_FOOTBALL_KEY: str = os.getenv("API_FOOTBALL_KEY", "").strip()
     SYNC_INTERVAL_MINUTES: int = int(os.getenv("SYNC_INTERVAL_MINUTES", "15"))
@@ -56,9 +60,26 @@ class Settings:
     AI_DAILY_LIMIT: int = int(os.getenv("AI_DAILY_LIMIT", "50"))
     AI_SUMMARY_CACHE_HOURS: int = int(os.getenv("AI_SUMMARY_CACHE_HOURS", "6"))
 
+    def get_group_odds_api_slots(self) -> list[tuple[int, str]]:
+        """Restituisce le chiavi The Odds API del gruppo configurate [(slot, key)] ordinate a partire dallo slot attivo."""
+        raw = [
+            (1, (self.THE_ODDS_API_KEY or "").strip()),
+            (2, (self.THE_ODDS_API_KEY_2 or "").strip()),
+            (3, (self.THE_ODDS_API_KEY_3 or "").strip()),
+            (4, (self.THE_ODDS_API_KEY_4 or "").strip()),
+        ]
+        configured = [(slot, key) for slot, key in raw if key]
+        if not configured:
+            return []
+        active = int(self.THE_ODDS_API_ACTIVE_SLOT or 1)
+        if active not in (1, 2, 3, 4):
+            active = 1
+        # Ordina partendo dallo slot attivo e proseguendo circolarmente (es. 2 -> 3 -> 4 -> 1)
+        return sorted(configured, key=lambda item: (item[0] - active) % 4)
+
     @property
     def has_odds_api(self) -> bool:
-        return bool(self.THE_ODDS_API_KEY)
+        return bool(self.get_group_odds_api_slots())
 
     @property
     def has_stats_api(self) -> bool:

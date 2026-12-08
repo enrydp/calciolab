@@ -40,6 +40,10 @@ def get_or_create_group_settings(db: Session) -> GroupSettings:
             deepseek_model=settings.DEEPSEEK_MODEL,
             ai_provider_preference=settings.AI_PROVIDER_PREFERENCE or "auto",
             the_odds_api_key=settings.THE_ODDS_API_KEY,
+            the_odds_api_key_2=settings.THE_ODDS_API_KEY_2,
+            the_odds_api_key_3=settings.THE_ODDS_API_KEY_3,
+            the_odds_api_key_4=settings.THE_ODDS_API_KEY_4,
+            the_odds_api_active_slot=1,
             football_data_api_key=settings.FOOTBALL_DATA_API_KEY,
             api_football_key=settings.API_FOOTBALL_KEY,
             ai_daily_limit=settings.AI_DAILY_LIMIT,
@@ -48,6 +52,37 @@ def get_or_create_group_settings(db: Session) -> GroupSettings:
         db.commit()
         db.refresh(gs)
     return gs
+
+
+def get_group_odds_slots_from_model(gs: GroupSettings) -> list[tuple[int, str]]:
+    return [
+        (1, (gs.the_odds_api_key or "").strip()),
+        (2, (gs.the_odds_api_key_2 or "").strip()),
+        (3, (gs.the_odds_api_key_3 or "").strip()),
+        (4, (gs.the_odds_api_key_4 or "").strip()),
+    ]
+
+
+def normalize_group_odds_active_slot(gs: GroupSettings) -> int:
+    slots = get_group_odds_slots_from_model(gs)
+    configured = [slot for slot, key in slots if key]
+    current = int(getattr(gs, "the_odds_api_active_slot", 1) or 1)
+    if not configured:
+        return 1
+    if current in configured:
+        return current
+    return configured[0]
+
+
+def set_active_group_odds_slot(db: Session, slot: int) -> None:
+    """Aggiorna lo slot attivo (1..4) di The Odds API del gruppo sia in runtime che su DB."""
+    if slot not in (1, 2, 3, 4):
+        return
+    settings.THE_ODDS_API_ACTIVE_SLOT = slot
+    gs = get_or_create_group_settings(db)
+    if gs.the_odds_api_active_slot != slot:
+        gs.the_odds_api_active_slot = slot
+        db.commit()
 
 
 def apply_group_settings_to_runtime(db: Session) -> GroupSettings:
@@ -66,6 +101,14 @@ def apply_group_settings_to_runtime(db: Session) -> GroupSettings:
     settings.DEEPSEEK_MODEL = (gs.deepseek_model or "deepseek-chat").strip()
     settings.AI_PROVIDER_PREFERENCE = (gs.ai_provider_preference or "auto").strip().lower()
     settings.THE_ODDS_API_KEY = (gs.the_odds_api_key or "").strip()
+    settings.THE_ODDS_API_KEY_2 = (gs.the_odds_api_key_2 or "").strip()
+    settings.THE_ODDS_API_KEY_3 = (gs.the_odds_api_key_3 or "").strip()
+    settings.THE_ODDS_API_KEY_4 = (gs.the_odds_api_key_4 or "").strip()
+    active_slot = normalize_group_odds_active_slot(gs)
+    if gs.the_odds_api_active_slot != active_slot:
+        gs.the_odds_api_active_slot = active_slot
+        db.commit()
+    settings.THE_ODDS_API_ACTIVE_SLOT = active_slot
     settings.FOOTBALL_DATA_API_KEY = (gs.football_data_api_key or "").strip()
     settings.API_FOOTBALL_KEY = (gs.api_football_key or "").strip()
     settings.AI_DAILY_LIMIT = int(gs.ai_daily_limit or 50)

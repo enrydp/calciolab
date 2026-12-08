@@ -20,6 +20,9 @@ export interface InviteCode {
 export interface SyncStatus {
   sync_interval_minutes: number;
   odds_api_configured: boolean;
+  odds_api_keys_count?: number;
+  odds_api_active_slot?: number | null;
+  odds_api_scope?: 'personale' | 'gruppo' | null;
   stats_api_configured: boolean;
   ai_provider: string | null;
   is_demo_mode: boolean;
@@ -575,7 +578,16 @@ export interface GroupSettings {
   deepseek_model: string;
   ai_provider_preference: 'auto' | 'gemini' | 'openrouter' | 'deepseek' | 'openai';
   the_odds_api_configured: boolean;
+  the_odds_api_key_1_configured?: boolean;
   the_odds_api_key_masked: string;
+  the_odds_api_key_2_configured?: boolean;
+  the_odds_api_key_2_masked?: string;
+  the_odds_api_key_3_configured?: boolean;
+  the_odds_api_key_3_masked?: string;
+  the_odds_api_key_4_configured?: boolean;
+  the_odds_api_key_4_masked?: string;
+  the_odds_api_active_slot?: number | null;
+  the_odds_api_configured_count?: number;
   football_data_configured: boolean;
   football_data_api_key_masked: string;
   api_football_configured: boolean;

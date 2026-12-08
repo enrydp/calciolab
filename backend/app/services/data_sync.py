@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import ApiCache, Match, OddsSnapshot, TeamStats, User
+from app.services.notifications import set_active_group_odds_slot
 from app.services.poisson import (
     compute_expected_goals,
     compute_market_consensus,
@@ -102,11 +103,23 @@ def _set_cache(
     return row
 
 
+def resolve_odds_api_candidates(user: User | None = None) -> tuple[list[tuple[int | None, str]], bool]:
+    """
+    Restituisce (candidates, is_personal) per The Odds API:
+    - se l'utente ha una chiave personale, usa SOLO quella [(None, key)], True
+    - altrimenti usa le chiavi configurate del gruppo [(slot, key), ...] ordinate dallo slot attivo, False
+    """
+    personal_key = (getattr(user, "the_odds_api_key", "") or "").strip() if user is not None else ""
+    if personal_key:
+        return [(None, personal_key)], True
+    group_slots = settings.get_group_odds_api_slots()
+    return [(slot, key) for slot, key in group_slots], False
+
+
 def _resolve_live_keys(user: User | None = None) -> tuple[str, str, str]:
     """Restituisce (the_odds_api_key, football_data_api_key, api_football_key) dando priorità alle chiavi personali dell'utente."""
-    odds_key = ((getattr(user, "the_odds_api_key", "") or "").strip() if user is not None else "") or (
-        settings.THE_ODDS_API_KEY or ""
-    ).strip()
+    candidates, _ = resolve_odds_api_candidates(user)
+    odds_key = candidates[0][1] if candidates else ""
     fd_key = ((getattr(user, "football_data_api_key", "") or "").strip() if user is not None else "") or (
         settings.FOOTBALL_DATA_API_KEY or ""
     ).strip()
@@ -114,6 +127,96 @@ def _resolve_live_keys(user: User | None = None) -> tuple[str, str, str]:
         settings.API_FOOTBALL_KEY or ""
     ).strip()
     return odds_key, fd_key, apif_key
+
+
+def _parse_odds_quota_headers(resp: httpx.Response) -> tuple[int | None, int | None]:
+    rem: int | None = None
+    used: int | None = None
+    try:
+        if "x-requests-remaining" in resp.headers:
+            rem = int(float(resp.headers["x-requests-remaining"]))
+    except Exception:
+        rem = None
+    try:
+        if "x-requests-used" in resp.headers:
+            used = int(float(resp.headers["x-requests-used"]))
+    except Exception:
+        used = None
+    return rem, used
+
+
+def is_odds_quota_or_auth_error(resp: httpx.Response) -> bool:
+    """Riconosce errori di crediti esauriti / quota / chiave non valida su The Odds API."""
+    if resp.status_code in (401, 402, 429):
+        return True
+    if resp.status_code == 403:
+        try:
+            body = resp.json()
+            code = str(body.get("error_code", "")).upper()
+            msg = str(body.get("message", "")).lower()
+            if code in ("OUT_OF_USAGE_CREDITS", "INVALID_KEY", "EXCEEDED_FREQ_LIMIT"):
+                return True
+            if any(tok in msg for tok in ("credit", "quota", "usage", "limit")):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def request_the_odds_api_with_failover(
+    client: httpx.AsyncClient,
+    url: str,
+    params_without_key: dict[str, Any],
+    candidates: list[tuple[int | None, str]],
+    exhausted_slots: set[int],
+    is_personal: bool = False,
+) -> tuple[httpx.Response | None, int | None, int | None, int | None, int | None]:
+    """
+    Esegue una GET su The Odds API con failover automatico tra le chiavi del gruppo (1..4).
+    Restituisce (response, used_slot, req_remaining, req_used, recommended_active_slot).
+    """
+    last_resp: httpx.Response | None = None
+    last_slot: int | None = None
+    last_rem: int | None = None
+    last_used: int | None = None
+
+    for idx, (slot, key) in enumerate(candidates):
+        if not is_personal and slot is not None and slot in exhausted_slots:
+            continue
+        params = {**params_without_key, "apiKey": key}
+        resp = await client.get(url, params=params)
+        rem, used = _parse_odds_quota_headers(resp)
+        last_resp, last_slot, last_rem, last_used = resp, slot, rem, used
+
+        if not is_personal and slot is not None and is_odds_quota_or_auth_error(resp):
+            exhausted_slots.add(slot)
+            logger.warning(
+                "The Odds API chiave gruppo #%s esaurita o non valida (HTTP %s): passo alla chiave successiva.",
+                slot,
+                resp.status_code,
+            )
+            continue
+
+        recommended_slot: int | None = None
+        if not is_personal and slot is not None:
+            if resp.status_code == 200 and rem is not None and rem <= 0:
+                exhausted_slots.add(slot)
+                # Pre-seleziona la prossima chiave disponibile per le chiamate successive
+                next_avail = [
+                    s for s, _ in candidates[idx + 1 :] if s is not None and s not in exhausted_slots
+                ]
+                recommended_slot = next_avail[0] if next_avail else slot
+                logger.info(
+                    "The Odds API chiave gruppo #%s arrivata a 0 crediti residui; prossimo slot attivo: #%s.",
+                    slot,
+                    recommended_slot,
+                )
+            elif resp.status_code == 200:
+                recommended_slot = slot
+
+        return resp, slot, rem, used, recommended_slot
+
+    return last_resp, last_slot, last_rem, last_used, None
 
 
 async def verify_live_data_keys(
@@ -204,10 +307,11 @@ async def sync_odds_from_the_odds_api(
     """
     Scarica le quote in tempo reale da The Odds API (regione EU, mercati h2h e totals)
     con caching a 15 minuti per non esaurire le chiamate del piano gratuito.
-    Usa prima la chiave personale dell'utente (se configurata) e in fallback quella del gruppo.
+    Usa prima la chiave personale dell'utente (se configurata) e in fallback il pool
+    di chiavi del gruppo (fino a 4, con failover automatico a esaurimento crediti).
     """
-    odds_api_key, _, _ = _resolve_live_keys(user)
-    if not odds_api_key:
+    candidates, is_personal = resolve_odds_api_candidates(user)
+    if not candidates:
         return {
             "source": "demo",
             "status": "no_api_key",
@@ -226,6 +330,7 @@ async def sync_odds_from_the_odds_api(
                 "expires_at": cached.expires_at.isoformat(),
                 "requests_remaining": cached.requests_remaining,
                 "requests_used": cached.requests_used,
+                "active_key_slot": None if is_personal else settings.THE_ODDS_API_ACTIVE_SLOT,
                 "message": "Quote servite dalla cache (aggiornamento ogni 15 minuti).",
             }
 
@@ -235,22 +340,41 @@ async def sync_odds_from_the_odds_api(
     req_remaining = None
     req_used = None
     errors: list[str] = []
+    exhausted_slots: set[int] = set()
+    active_slot_used: int | None = None
+    recommended_active_slot: int | None = None
 
     async with httpx.AsyncClient(timeout=18.0) as client:
         for lg in LEAGUES:
+            if not is_personal and all(s in exhausted_slots for s, _ in candidates if s is not None):
+                errors.append(f"{lg['name']}: tutte le chiavi The Odds API del gruppo hanno esaurito i crediti")
+                continue
             url = f"https://api.the-odds-api.com/v4/sports/{lg['odds_sport']}/odds/"
             params = {
-                "apiKey": odds_api_key,
                 "regions": "eu",
                 "markets": "h2h,totals",
                 "oddsFormat": "decimal",
             }
             try:
-                resp = await client.get(url, params=params)
-                if "x-requests-remaining" in resp.headers:
-                    req_remaining = int(float(resp.headers["x-requests-remaining"]))
-                if "x-requests-used" in resp.headers:
-                    req_used = int(float(resp.headers["x-requests-used"]))
+                resp, used_slot, rem, used, rec_slot = await request_the_odds_api_with_failover(
+                    client,
+                    url,
+                    params,
+                    candidates,
+                    exhausted_slots,
+                    is_personal=is_personal,
+                )
+                if rem is not None:
+                    req_remaining = rem
+                if used is not None:
+                    req_used = used
+                if used_slot is not None:
+                    active_slot_used = used_slot
+                if rec_slot is not None:
+                    recommended_active_slot = rec_slot
+                if resp is None:
+                    errors.append(f"{lg['name']}: nessuna chiave The Odds API disponibile")
+                    continue
                 if resp.status_code != 200:
                     errors.append(f"{lg['name']}: HTTP {resp.status_code}")
                     continue
@@ -368,6 +492,9 @@ async def sync_odds_from_the_odds_api(
             db.delete(dm)
         db.commit()
 
+    if not is_personal and recommended_active_slot is not None:
+        set_active_group_odds_slot(db, recommended_active_slot)
+
     summary = {
         "source": "the_odds_api",
         "status": "synced",
@@ -375,6 +502,7 @@ async def sync_odds_from_the_odds_api(
         "snapshots_added": snapshots_added,
         "requests_remaining": req_remaining,
         "requests_used": req_used,
+        "active_key_slot": None if is_personal else (recommended_active_slot or active_slot_used or settings.THE_ODDS_API_ACTIVE_SLOT),
         "errors": errors,
         "fetched_at": now.isoformat(),
     }
@@ -400,9 +528,10 @@ async def sync_btts_odds_for_matches(
     Scarica on-demand le quote reali Gol/NoGol (BTTS) da The Odds API tramite endpoint
     per singolo evento (/v4/sports/{sport}/events/{eventId}/odds?markets=btts) con cache
     per partita (default 2 ore) per consumare al massimo 1 credito per partita richiesta.
+    Supporta failover automatico tra le chiavi del gruppo (fino a 4).
     """
-    odds_api_key, _, _ = _resolve_live_keys(user)
-    if not odds_api_key:
+    candidates, is_personal = resolve_odds_api_candidates(user)
+    if not candidates:
         return {
             "status": "no_api_key",
             "fetched_matches": 0,
@@ -466,28 +595,46 @@ async def sync_btts_odds_for_matches(
 
     sem = asyncio.Semaphore(4)
     errors: list[str] = []
+    exhausted_slots: set[int] = set()
 
     async def _fetch_one(client: httpx.AsyncClient, m: Match, sport: str, event_id: str) -> dict[str, Any]:
         url = f"https://api.the-odds-api.com/v4/sports/{sport}/events/{event_id}/odds"
         params = {
-            "apiKey": odds_api_key,
             "regions": "eu",
             "markets": "btts",
             "oddsFormat": "decimal",
         }
         async with sem:
             try:
-                resp = await client.get(url, params=params)
-                rem = int(float(resp.headers["x-requests-remaining"])) if "x-requests-remaining" in resp.headers else None
-                used = int(float(resp.headers["x-requests-used"])) if "x-requests-used" in resp.headers else None
-                if resp.status_code != 200:
+                if not is_personal and all(s in exhausted_slots for s, _ in candidates if s is not None):
                     return {
                         "match": m,
                         "ok": False,
-                        "status_code": resp.status_code,
-                        "error": f"{m.home_team} - {m.away_team}: HTTP {resp.status_code}",
+                        "status_code": 401,
+                        "error": f"{m.home_team} - {m.away_team}: crediti esauriti su tutte le chiavi del gruppo",
+                        "remaining": None,
+                        "used": None,
+                        "recommended_slot": None,
+                        "bookmakers": [],
+                    }
+                resp, _used_slot, rem, used, rec_slot = await request_the_odds_api_with_failover(
+                    client,
+                    url,
+                    params,
+                    candidates,
+                    exhausted_slots,
+                    is_personal=is_personal,
+                )
+                if resp is None or resp.status_code != 200:
+                    code = resp.status_code if resp is not None else 0
+                    return {
+                        "match": m,
+                        "ok": False,
+                        "status_code": code,
+                        "error": f"{m.home_team} - {m.away_team}: HTTP {code}",
                         "remaining": rem,
                         "used": used,
+                        "recommended_slot": rec_slot,
                         "bookmakers": [],
                     }
                 data = resp.json()
@@ -498,6 +645,7 @@ async def sync_btts_odds_for_matches(
                     "error": None,
                     "remaining": rem,
                     "used": used,
+                    "recommended_slot": rec_slot,
                     "bookmakers": data.get("bookmakers") or [],
                 }
             except Exception as exc:
@@ -508,6 +656,7 @@ async def sync_btts_odds_for_matches(
                     "error": f"{m.home_team} - {m.away_team}: {exc}",
                     "remaining": None,
                     "used": None,
+                    "recommended_slot": None,
                     "bookmakers": [],
                 }
 
@@ -518,6 +667,7 @@ async def sync_btts_odds_for_matches(
     snapshots_added = 0
     last_remaining: int | None = None
     last_used: int | None = None
+    last_recommended_slot: int | None = None
 
     for row in fetched_rows:
         m: Match = row["match"]
@@ -525,6 +675,8 @@ async def sync_btts_odds_for_matches(
             last_remaining = row["remaining"]
         if row["used"] is not None:
             last_used = row["used"]
+        if row.get("recommended_slot") is not None:
+            last_recommended_slot = row["recommended_slot"]
 
         cache_key = f"btts_event_{m.id}"
         if not row["ok"]:
@@ -588,6 +740,9 @@ async def sync_btts_odds_for_matches(
 
     if snapshots_added > 0:
         db.commit()
+
+    if not is_personal and last_recommended_slot is not None:
+        set_active_group_odds_slot(db, last_recommended_slot)
 
     # Aggiorna il contatore crediti residui globale in ApiCache
     if last_remaining is not None or last_used is not None:
@@ -964,12 +1119,16 @@ def build_match_analysis(
 def get_sync_status(db: Session, user: User | None = None) -> dict[str, Any]:
     odds_cache = db.query(ApiCache).filter(ApiCache.cache_key == "the_odds_api_all_leagues").first()
     stats_cache = db.query(ApiCache).filter(ApiCache.cache_key == "football_stats_sync").first()
-    odds_key, fd_key, apif_key = _resolve_live_keys(user)
-    has_odds = bool(odds_key)
+    odds_candidates, odds_is_personal = resolve_odds_api_candidates(user)
+    _, fd_key, apif_key = _resolve_live_keys(user)
+    has_odds = bool(odds_candidates)
     has_stats = bool(fd_key or apif_key)
     return {
         "sync_interval_minutes": settings.SYNC_INTERVAL_MINUTES,
         "odds_api_configured": has_odds,
+        "odds_api_keys_count": len(odds_candidates),
+        "odds_api_active_slot": None if (not has_odds or odds_is_personal) else settings.THE_ODDS_API_ACTIVE_SLOT,
+        "odds_api_scope": ("personale" if odds_is_personal else "gruppo") if has_odds else None,
         "stats_api_configured": has_stats,
         "ai_provider": settings.ai_provider,
         "is_demo_mode": not has_odds,

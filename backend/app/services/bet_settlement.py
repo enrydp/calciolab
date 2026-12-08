@@ -11,7 +11,14 @@ from sqlalchemy.orm import Session
 
 from app.models import Bet, Match, Notification, User
 from app.services.analytics import compute_bet_profit, compute_clv_pct, lookup_market_closing_line
-from app.services.data_sync import LEAGUES, _resolve_live_keys, _to_utc
+from app.services.data_sync import (
+    LEAGUES,
+    _resolve_live_keys,
+    _to_utc,
+    request_the_odds_api_with_failover,
+    resolve_odds_api_candidates,
+)
+from app.services.notifications import set_active_group_odds_slot
 
 logger = logging.getLogger("calciolab.settlement")
 
@@ -415,19 +422,34 @@ async def _fetch_scores_api_football(
 
 async def _fetch_scores_the_odds_api(
     client: httpx.AsyncClient,
-    odds_key: str,
+    candidates: list[tuple[int | None, str]],
     league_codes: set[str],
-) -> list[dict[str, Any]]:
+    is_personal: bool = False,
+) -> tuple[list[dict[str, Any]], int | None]:
     out: list[dict[str, Any]] = []
     odds_map = {lg["code"]: lg["odds_sport"] for lg in LEAGUES}
+    exhausted_slots: set[int] = set()
+    recommended_slot: int | None = None
+
     for code in sorted(league_codes):
         sport = odds_map.get(code)
         if not sport:
             continue
+        if not is_personal and all(s in exhausted_slots for s, _ in candidates if s is not None):
+            break
         url = f"https://api.the-odds-api.com/v4/sports/{sport}/scores/"
         try:
-            resp = await client.get(url, params={"apiKey": odds_key, "daysFrom": 3})
-            if resp.status_code != 200:
+            resp, _used_slot, _rem, _used, rec_slot = await request_the_odds_api_with_failover(
+                client,
+                url,
+                {"daysFrom": 3},
+                candidates,
+                exhausted_slots,
+                is_personal=is_personal,
+            )
+            if rec_slot is not None:
+                recommended_slot = rec_slot
+            if resp is None or resp.status_code != 200:
                 continue
             for ev in resp.json():
                 if not ev.get("completed"):
@@ -471,7 +493,7 @@ async def _fetch_scores_the_odds_api(
                 })
         except Exception as exc:
             logger.debug("the-odds-api scores %s errore: %s", code, exc)
-    return out
+    return out, recommended_slot
 
 
 async def _fetch_scores_espn_public(
@@ -668,7 +690,8 @@ async def auto_settle_pending_bets(
     sources_used: list[str] = []
 
     if needs_remote:
-        odds_key, fd_key, apif_key = _resolve_live_keys(user)
+        odds_candidates, odds_is_personal = resolve_odds_api_candidates(user)
+        _, fd_key, apif_key = _resolve_live_keys(user)
         date_from = earliest_dt.strftime("%Y-%m-%d")
         date_to = (now + timedelta(days=1)).strftime("%Y-%m-%d")
         async with httpx.AsyncClient(timeout=14.0) as client:
@@ -688,7 +711,7 @@ async def auto_settle_pending_bets(
                 remote_results.extend(espn_res)
                 sources_used.append("ESPN")
             # Interroga The Odds API scores solo se restano giocate ancora senza risultato (risparmia crediti)
-            if odds_key:
+            if odds_candidates:
                 still_missing = False
                 for b in eligible_bets:
                     m = linked_matches.get(b.match_id) if b.match_id else None
@@ -703,7 +726,11 @@ async def auto_settle_pending_bets(
                         still_missing = True
                         break
                 if still_missing:
-                    od_res = await _fetch_scores_the_odds_api(client, odds_key, leagues_needed)
+                    od_res, rec_slot = await _fetch_scores_the_odds_api(
+                        client, odds_candidates, leagues_needed, is_personal=odds_is_personal
+                    )
+                    if not odds_is_personal and rec_slot is not None:
+                        set_active_group_odds_slot(db, rec_slot)
                     if od_res:
                         remote_results.extend(od_res)
                         sources_used.append("The Odds API")

@@ -182,6 +182,10 @@ interface StoredSettings {
   deepseek_model: string;
   ai_provider_preference: string;
   the_odds_api_key: string;
+  the_odds_api_key_2?: string;
+  the_odds_api_key_3?: string;
+  the_odds_api_key_4?: string;
+  the_odds_api_active_slot?: number;
   football_data_api_key: string;
   api_football_key: string;
   ai_daily_limit: number;
@@ -541,6 +545,10 @@ function loadDb(): BrowserDb {
       deepseek_model: 'deepseek-chat',
       ai_provider_preference: 'auto',
       the_odds_api_key: '',
+      the_odds_api_key_2: '',
+      the_odds_api_key_3: '',
+      the_odds_api_key_4: '',
+      the_odds_api_active_slot: 1,
       football_data_api_key: '',
       api_football_key: '',
       ai_daily_limit: 50,
@@ -787,8 +795,110 @@ function consumeAiQuota(db: BrowserDb): void {
   saveDb(db);
 }
 
+function getGroupOddsSlots(s: StoredSettings): { slot: number; key: string }[] {
+  return [
+    { slot: 1, key: (s.the_odds_api_key || '').trim() },
+    { slot: 2, key: (s.the_odds_api_key_2 || '').trim() },
+    { slot: 3, key: (s.the_odds_api_key_3 || '').trim() },
+    { slot: 4, key: (s.the_odds_api_key_4 || '').trim() },
+  ];
+}
+
+function normalizeGroupOddsActiveSlot(s: StoredSettings): number {
+  const configured = getGroupOddsSlots(s).filter((x) => x.key).map((x) => x.slot);
+  if (!configured.length) return 1;
+  const cur = Number(s.the_odds_api_active_slot || 1);
+  return configured.includes(cur) ? cur : configured[0];
+}
+
+function resolveOddsCandidatesBrowser(
+  db: BrowserDb,
+  user?: StoredUser | null
+): { candidates: { slot: number | null; key: string }[]; isPersonal: boolean } {
+  const personal = (user?.the_odds_api_key || '').trim();
+  if (personal) {
+    return { candidates: [{ slot: null, key: personal }], isPersonal: true };
+  }
+  const active = normalizeGroupOddsActiveSlot(db.settings);
+  const configured = getGroupOddsSlots(db.settings).filter((x) => x.key);
+  configured.sort((a, b) => ((a.slot - active + 4) % 4) - ((b.slot - active + 4) % 4));
+  return { candidates: configured, isPersonal: false };
+}
+
+async function isOddsQuotaOrAuthErrorBrowser(resp: Response): Promise<boolean> {
+  if (resp.status === 401 || resp.status === 402 || resp.status === 429) return true;
+  if (resp.status === 403) {
+    try {
+      const cloned = resp.clone();
+      const body = await cloned.json();
+      const code = String(body?.error_code || '').toUpperCase();
+      const msg = String(body?.message || '').toLowerCase();
+      if (['OUT_OF_USAGE_CREDITS', 'INVALID_KEY', 'EXCEEDED_FREQ_LIMIT'].includes(code)) return true;
+      if (['credit', 'quota', 'usage', 'limit'].some((t) => msg.includes(t))) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function fetchOddsApiWithFailoverBrowser(
+  db: BrowserDb,
+  buildUrl: (apiKey: string) => string,
+  candidates: { slot: number | null; key: string }[],
+  exhaustedSlots: Set<number>,
+  isPersonal: boolean
+): Promise<{
+  resp: Response | null;
+  usedSlot: number | null;
+  reqRemaining: number | null;
+  reqUsed: number | null;
+}> {
+  let lastResp: Response | null = null;
+  let lastSlot: number | null = null;
+  let lastRem: number | null = null;
+  let lastUsed: number | null = null;
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const { slot, key } = candidates[idx];
+    if (!isPersonal && slot !== null && exhaustedSlots.has(slot)) continue;
+    const resp = await fetch(buildUrl(key));
+    const remRaw = resp.headers.get('x-requests-remaining');
+    const usedRaw = resp.headers.get('x-requests-used');
+    const rem = remRaw !== null && Number.isFinite(Number(remRaw)) ? Math.floor(Number(remRaw)) : null;
+    const used = usedRaw !== null && Number.isFinite(Number(usedRaw)) ? Math.floor(Number(usedRaw)) : null;
+    lastResp = resp;
+    lastSlot = slot;
+    lastRem = rem;
+    lastUsed = used;
+
+    if (!isPersonal && slot !== null && (await isOddsQuotaOrAuthErrorBrowser(resp))) {
+      exhaustedSlots.add(slot);
+      continue;
+    }
+
+    if (!isPersonal && slot !== null && resp.ok) {
+      if (rem !== null && rem <= 0) {
+        exhaustedSlots.add(slot);
+        const nextAvail = candidates
+          .slice(idx + 1)
+          .find((c) => c.slot !== null && !exhaustedSlots.has(c.slot));
+        db.settings.the_odds_api_active_slot = nextAvail?.slot ?? slot;
+      } else {
+        db.settings.the_odds_api_active_slot = slot;
+      }
+    }
+    return { resp, usedSlot: slot, reqRemaining: rem, reqUsed: used };
+  }
+
+  return { resp: lastResp, usedSlot: lastSlot, reqRemaining: lastRem, reqUsed: lastUsed };
+}
+
 function serializeSettings(db: BrowserDb): GroupSettings {
   const s = db.settings;
+  const oddsSlots = getGroupOddsSlots(s);
+  const configuredOdds = oddsSlots.filter((x) => x.key);
+  const activeSlot = configuredOdds.length ? normalizeGroupOddsActiveSlot(s) : null;
   return {
     group_name: s.group_name,
     value_bet_min_edge_pct: s.value_bet_min_edge_pct,
@@ -810,8 +920,17 @@ function serializeSettings(db: BrowserDb): GroupSettings {
     deepseek_api_key_masked: maskSecret(s.deepseek_api_key || ''),
     deepseek_model: s.deepseek_model || 'deepseek-chat',
     ai_provider_preference: ((s.ai_provider_preference || 'auto') as GroupSettings['ai_provider_preference']),
-    the_odds_api_configured: Boolean(s.the_odds_api_key.trim()),
-    the_odds_api_key_masked: maskSecret(s.the_odds_api_key),
+    the_odds_api_configured: configuredOdds.length > 0,
+    the_odds_api_key_1_configured: Boolean((s.the_odds_api_key || '').trim()),
+    the_odds_api_key_masked: maskSecret(s.the_odds_api_key || ''),
+    the_odds_api_key_2_configured: Boolean((s.the_odds_api_key_2 || '').trim()),
+    the_odds_api_key_2_masked: maskSecret(s.the_odds_api_key_2 || ''),
+    the_odds_api_key_3_configured: Boolean((s.the_odds_api_key_3 || '').trim()),
+    the_odds_api_key_3_masked: maskSecret(s.the_odds_api_key_3 || ''),
+    the_odds_api_key_4_configured: Boolean((s.the_odds_api_key_4 || '').trim()),
+    the_odds_api_key_4_masked: maskSecret(s.the_odds_api_key_4 || ''),
+    the_odds_api_active_slot: activeSlot,
+    the_odds_api_configured_count: configuredOdds.length,
     football_data_configured: Boolean(s.football_data_api_key.trim()),
     football_data_api_key_masked: maskSecret(s.football_data_api_key),
     api_football_configured: Boolean(s.api_football_key.trim()),
@@ -820,12 +939,21 @@ function serializeSettings(db: BrowserDb): GroupSettings {
   };
 }
 
-function getSyncStatus(db: BrowserDb): SyncStatus {
-  const hasOdds = Boolean(db.settings.the_odds_api_key.trim());
-  const hasStats = Boolean(db.settings.football_data_api_key.trim() || db.settings.api_football_key.trim());
+function getSyncStatus(db: BrowserDb, user?: StoredUser | null): SyncStatus {
+  const { candidates, isPersonal } = resolveOddsCandidatesBrowser(db, user);
+  const hasOdds = candidates.length > 0;
+  const hasStats = Boolean(
+    (user?.football_data_api_key || '').trim() ||
+      (user?.api_football_key || '').trim() ||
+      db.settings.football_data_api_key.trim() ||
+      db.settings.api_football_key.trim()
+  );
   return {
     sync_interval_minutes: 15,
     odds_api_configured: hasOdds,
+    odds_api_keys_count: candidates.length,
+    odds_api_active_slot: !hasOdds || isPersonal ? null : normalizeGroupOddsActiveSlot(db.settings),
+    odds_api_scope: hasOdds ? (isPersonal ? 'personale' : 'gruppo') : null,
     stats_api_configured: hasStats,
     ai_provider: activeAiProvider(db.settings),
     is_demo_mode: !hasOdds,
@@ -1412,8 +1540,8 @@ async function syncBttsForMatchesBrowser(
   force = false,
   cacheMinutes = 120
 ): Promise<any> {
-  const apiKey = ((user?.the_odds_api_key || '').trim() || (db.settings.the_odds_api_key || '').trim());
-  if (!apiKey) {
+  const { candidates, isPersonal } = resolveOddsCandidatesBrowser(db, user);
+  if (!candidates.length) {
     return { status: 'no_api_key', fetched_matches: 0, cached_matches: 0, snapshots_added: 0 };
   }
   if (!db.bttsCache) db.bttsCache = {};
@@ -1425,6 +1553,7 @@ async function syncBttsForMatchesBrowser(
   let snapshotsAdded = 0;
   let reqRemaining: number | null = null;
   let reqUsed: number | null = null;
+  const exhaustedSlots = new Set<number>();
 
   for (const m of matches) {
     if (m.is_demo || !m.external_id.startsWith('oddsapi_')) continue;
@@ -1440,17 +1569,25 @@ async function syncBttsForMatchesBrowser(
       continue;
     }
 
+    if (!isPersonal && candidates.every((c) => c.slot !== null && exhaustedSlots.has(c.slot))) {
+      break;
+    }
+
     try {
-      const url = `https://api.the-odds-api.com/v4/sports/${sport}/events/${encodeURIComponent(
-        eventId
-      )}/odds?apiKey=${encodeURIComponent(apiKey)}&regions=eu&markets=btts&oddsFormat=decimal`;
-      const resp = await fetch(url);
-      const rem = resp.headers.get('x-requests-remaining');
-      const used = resp.headers.get('x-requests-used');
-      if (rem) reqRemaining = Math.floor(Number(rem));
-      if (used) reqUsed = Math.floor(Number(used));
-      if (!resp.ok) {
-        if (resp.status === 404 || resp.status === 422) {
+      const { resp, reqRemaining: rem, reqUsed: used } = await fetchOddsApiWithFailoverBrowser(
+        db,
+        (key) =>
+          `https://api.the-odds-api.com/v4/sports/${sport}/events/${encodeURIComponent(
+            eventId
+          )}/odds?apiKey=${encodeURIComponent(key)}&regions=eu&markets=btts&oddsFormat=decimal`,
+        candidates,
+        exhaustedSlots,
+        isPersonal
+      );
+      if (rem !== null) reqRemaining = rem;
+      if (used !== null) reqUsed = used;
+      if (!resp || !resp.ok) {
+        if (resp && (resp.status === 404 || resp.status === 422)) {
           db.bttsCache[m.id] = now + 60 * 60_000;
         }
         continue;
@@ -1495,7 +1632,7 @@ async function syncBttsForMatchesBrowser(
 
   if (reqRemaining !== null) db.syncMeta.odds_requests_remaining = reqRemaining;
   if (reqUsed !== null) db.syncMeta.odds_requests_used = reqUsed;
-  if (snapshotsAdded > 0 || fetchedMatches > 0) saveDb(db);
+  if (snapshotsAdded > 0 || fetchedMatches > 0 || exhaustedSlots.size > 0) saveDb(db);
 
   return {
     status: fetchedMatches > 0 ? 'synced' : cachedMatches > 0 ? 'cached' : 'empty',
@@ -1507,9 +1644,9 @@ async function syncBttsForMatchesBrowser(
   };
 }
 
-async function syncOddsFromBrowser(db: BrowserDb): Promise<any> {
-  const apiKey = db.settings.the_odds_api_key.trim();
-  if (!apiKey) {
+async function syncOddsFromBrowser(db: BrowserDb, user?: StoredUser | null): Promise<any> {
+  const { candidates, isPersonal } = resolveOddsCandidatesBrowser(db, user);
+  if (!candidates.length) {
     return {
       source: 'demo',
       status: 'no_api_key',
@@ -1524,19 +1661,28 @@ async function syncOddsFromBrowser(db: BrowserDb): Promise<any> {
   let reqRemaining: number | null = null;
   let reqUsed: number | null = null;
   const errors: string[] = [];
+  const exhaustedSlots = new Set<number>();
 
   for (const lg of LEAGUES) {
-    const url = `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/odds/?apiKey=${encodeURIComponent(
-      apiKey
-    )}&regions=eu&markets=h2h,totals&oddsFormat=decimal`;
+    if (!isPersonal && candidates.every((c) => c.slot !== null && exhaustedSlots.has(c.slot))) {
+      errors.push(`${lg.name}: tutte le chiavi The Odds API del gruppo hanno esaurito i crediti`);
+      continue;
+    }
     try {
-      const resp = await fetch(url);
-      const rem = resp.headers.get('x-requests-remaining');
-      const used = resp.headers.get('x-requests-used');
-      if (rem) reqRemaining = Math.floor(Number(rem));
-      if (used) reqUsed = Math.floor(Number(used));
-      if (!resp.ok) {
-        errors.push(`${lg.name}: HTTP ${resp.status}`);
+      const { resp, reqRemaining: rem, reqUsed: used } = await fetchOddsApiWithFailoverBrowser(
+        db,
+        (key) =>
+          `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/odds/?apiKey=${encodeURIComponent(
+            key
+          )}&regions=eu&markets=h2h,totals&oddsFormat=decimal`,
+        candidates,
+        exhaustedSlots,
+        isPersonal
+      );
+      if (rem !== null) reqRemaining = rem;
+      if (used !== null) reqUsed = used;
+      if (!resp || !resp.ok) {
+        errors.push(`${lg.name}: HTTP ${resp ? resp.status : 'N/A'}`);
         continue;
       }
       const events: any[] = await resp.json();
@@ -2014,14 +2160,14 @@ export async function handleLocalApi<T = any>(
       matches: results,
       played_count: played.length,
       upcoming_count: upcoming.length,
-      sync_status: getSyncStatus(db),
+      sync_status: getSyncStatus(db, currentUser),
     } as T;
   }
 
   if (path === '/api/matches/sync' && method === 'POST') {
-    const odds = await syncOddsFromBrowser(db);
+    const odds = await syncOddsFromBrowser(db, currentUser);
     const stats = await syncStatsFromBrowser(db);
-    return { odds, stats, new_value_bet_alerts: 0, sync_status: getSyncStatus(db) } as T;
+    return { odds, stats, new_value_bet_alerts: 0, sync_status: getSyncStatus(db, currentUser) } as T;
   }
 
   if (path === '/api/matches/movements/all' && method === 'GET') {
@@ -2083,7 +2229,7 @@ export async function handleLocalApi<T = any>(
     return {
       btts_sync: bttsSync,
       match: buildMatchAnalysis(db, match, 1.0),
-      sync_status: getSyncStatus(db),
+      sync_status: getSyncStatus(db, currentUser),
     } as T;
   }
 
@@ -2341,16 +2487,25 @@ export async function handleLocalApi<T = any>(
     if (espnFoundAny) sourcesUsed.push('ESPN');
 
     // 2. The Odds API /scores se configurata e utile
-    const oddsKey = (currentUser.the_odds_api_key || '').trim() || (db.settings.the_odds_api_key || '').trim();
-    if (oddsKey && !remoteResults.length) {
+    const { candidates: oddsCandidates, isPersonal: oddsIsPersonal } = resolveOddsCandidatesBrowser(db, currentUser);
+    if (oddsCandidates.length && !remoteResults.length) {
       let odFoundAny = false;
+      const exhaustedSlots = new Set<number>();
       for (const lg of LEAGUES) {
         if (!leaguesNeeded.has(lg.code)) continue;
+        if (!oddsIsPersonal && oddsCandidates.every((c) => c.slot !== null && exhaustedSlots.has(c.slot))) break;
         try {
-          const resp = await fetch(
-            `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/scores/?apiKey=${encodeURIComponent(oddsKey)}&daysFrom=3`
+          const { resp } = await fetchOddsApiWithFailoverBrowser(
+            db,
+            (key) =>
+              `https://api.the-odds-api.com/v4/sports/${lg.odds_sport}/scores/?apiKey=${encodeURIComponent(
+                key
+              )}&daysFrom=3`,
+            oddsCandidates,
+            exhaustedSlots,
+            oddsIsPersonal
           );
-          if (!resp.ok) continue;
+          if (!resp || !resp.ok) continue;
           const events: any[] = await resp.json();
           for (const ev of events) {
             if (!ev.completed || !Array.isArray(ev.scores)) continue;
@@ -2380,6 +2535,7 @@ export async function handleLocalApi<T = any>(
           // ignore
         }
       }
+      if (exhaustedSlots.size > 0) saveDb(db);
       if (odFoundAny) sourcesUsed.push('The Odds API');
     }
 
@@ -2787,6 +2943,9 @@ export async function handleLocalApi<T = any>(
         deepseek_model: s.deepseek_model || 'deepseek-chat',
         ai_provider_preference: s.ai_provider_preference || 'auto',
         the_odds_api_key: s.the_odds_api_key || '',
+        the_odds_api_key_2: s.the_odds_api_key_2 || '',
+        the_odds_api_key_3: s.the_odds_api_key_3 || '',
+        the_odds_api_key_4: s.the_odds_api_key_4 || '',
         football_data_api_key: s.football_data_api_key || '',
         api_football_key: s.api_football_key || '',
         ai_daily_limit: s.ai_daily_limit || 50,
@@ -2915,25 +3074,65 @@ export async function handleLocalApi<T = any>(
       }
     }
 
-    // 3. The Odds API (/v4/sports: 0 crediti)
-    const oddsKey = s.the_odds_api_key.trim();
-    if (!oddsKey) {
-      results.the_odds_api = { status: 'missing', ok: false, message: 'Non configurata' };
-    } else {
+    // 3. The Odds API (/v4/sports: 0 crediti) — fino a 4 chiavi del gruppo
+    const oddsSlotDefs: { slot: number; resKey: string; key: string }[] = [
+      { slot: 1, resKey: 'the_odds_api', key: (s.the_odds_api_key || '').trim() },
+      { slot: 2, resKey: 'the_odds_api_2', key: (s.the_odds_api_key_2 || '').trim() },
+      { slot: 3, resKey: 'the_odds_api_3', key: (s.the_odds_api_key_3 || '').trim() },
+      { slot: 4, resKey: 'the_odds_api_4', key: (s.the_odds_api_key_4 || '').trim() },
+    ];
+    const validOddsSlots: number[] = [];
+    for (const def of oddsSlotDefs) {
+      if (!def.key) {
+        results[def.resKey] = { status: 'missing', ok: false, message: 'Non configurata' };
+        continue;
+      }
       try {
-        const r = await fetch(`https://api.the-odds-api.com/v4/sports/?apiKey=${encodeURIComponent(oddsKey)}`);
+        const r = await fetch(`https://api.the-odds-api.com/v4/sports/?apiKey=${encodeURIComponent(def.key)}`);
         if (r.ok) {
-          const rem = r.headers.get('x-requests-remaining');
-          results.the_odds_api = {
-            status: 'ok',
-            ok: true,
-            message: rem ? `Valida (${rem} crediti residui)` : 'Valida',
-          };
+          const remRaw = r.headers.get('x-requests-remaining');
+          const remInt = remRaw !== null && Number.isFinite(Number(remRaw)) ? Math.floor(Number(remRaw)) : null;
+          if (remInt !== null && remInt <= 0) {
+            results[def.resKey] = {
+              status: 'warning',
+              ok: false,
+              message: "Crediti esauriti (0 residui) — verrà usata un'altra chiave",
+            };
+          } else {
+            results[def.resKey] = {
+              status: 'ok',
+              ok: true,
+              message: remInt !== null ? `Valida (${remInt} crediti residui)` : 'Valida',
+            };
+            validOddsSlots.push(def.slot);
+          }
         } else {
-          results.the_odds_api = { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+          let errCode = '';
+          try {
+            const j = await r.json();
+            errCode = String(j?.error_code || '').toUpperCase();
+          } catch {
+            // ignore
+          }
+          if (errCode === 'OUT_OF_USAGE_CREDITS' || r.status === 402 || r.status === 429) {
+            results[def.resKey] = {
+              status: 'warning',
+              ok: false,
+              message: `Crediti esauriti (HTTP ${r.status}) — passerà alla chiave successiva`,
+            };
+          } else {
+            results[def.resKey] = { status: 'error', ok: false, message: `Chiave non valida (HTTP ${r.status})` };
+          }
         }
       } catch (e: any) {
-        results.the_odds_api = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+        results[def.resKey] = { status: 'error', ok: false, message: `Errore rete: ${e?.message || 'impossibile verificare'}` };
+      }
+    }
+    if (validOddsSlots.length) {
+      const curSlot = normalizeGroupOddsActiveSlot(s);
+      if (!validOddsSlots.includes(curSlot)) {
+        s.the_odds_api_active_slot = validOddsSlots[0];
+        saveDb(db);
       }
     }
 
@@ -3027,6 +3226,10 @@ export async function handleLocalApi<T = any>(
       s.ai_provider_preference = String(body.ai_provider_preference).trim().toLowerCase() || 'auto';
     }
     if (body.the_odds_api_key !== undefined) s.the_odds_api_key = String(body.the_odds_api_key).trim();
+    if (body.the_odds_api_key_2 !== undefined) s.the_odds_api_key_2 = String(body.the_odds_api_key_2).trim();
+    if (body.the_odds_api_key_3 !== undefined) s.the_odds_api_key_3 = String(body.the_odds_api_key_3).trim();
+    if (body.the_odds_api_key_4 !== undefined) s.the_odds_api_key_4 = String(body.the_odds_api_key_4).trim();
+    s.the_odds_api_active_slot = normalizeGroupOddsActiveSlot(s);
     if (body.football_data_api_key !== undefined) s.football_data_api_key = String(body.football_data_api_key).trim();
     if (body.api_football_key !== undefined) s.api_football_key = String(body.api_football_key).trim();
     if (body.ai_daily_limit !== undefined) s.ai_daily_limit = Math.max(1, Number(body.ai_daily_limit));

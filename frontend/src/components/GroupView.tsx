@@ -78,6 +78,9 @@ export const GroupView: React.FC<Props> = ({
   const [aiProviderPref, setAiProviderPref] = useState<'auto' | 'gemini' | 'openrouter' | 'deepseek' | 'openai'>('auto');
   const [aiDailyLimit, setAiDailyLimit] = useState(50);
   const [oddsKey, setOddsKey] = useState('');
+  const [oddsKey2, setOddsKey2] = useState('');
+  const [oddsKey3, setOddsKey3] = useState('');
+  const [oddsKey4, setOddsKey4] = useState('');
   const [fdKey, setFdKey] = useState('');
   const [apifKey, setApifKey] = useState('');
   const [apiKeysMsg, setApiKeysMsg] = useState<string | null>(null);
@@ -218,6 +221,9 @@ export const GroupView: React.FC<Props> = ({
     if (openaiKey.trim()) body.openai_api_key = openaiKey.trim();
     if (deepseekKey.trim()) body.deepseek_api_key = deepseekKey.trim();
     if (oddsKey.trim()) body.the_odds_api_key = oddsKey.trim();
+    if (oddsKey2.trim()) body.the_odds_api_key_2 = oddsKey2.trim();
+    if (oddsKey3.trim()) body.the_odds_api_key_3 = oddsKey3.trim();
+    if (oddsKey4.trim()) body.the_odds_api_key_4 = oddsKey4.trim();
     if (fdKey.trim()) body.football_data_api_key = fdKey.trim();
     if (apifKey.trim()) body.api_football_key = apifKey.trim();
 
@@ -230,6 +236,9 @@ export const GroupView: React.FC<Props> = ({
     setOpenaiKey('');
     setDeepseekKey('');
     setOddsKey('');
+    setOddsKey2('');
+    setOddsKey3('');
+    setOddsKey4('');
     setFdKey('');
     setApifKey('');
   };
@@ -244,8 +253,11 @@ export const GroupView: React.FC<Props> = ({
       setKeyChecks(res.results || {});
       const configured = Object.values(res.results || {}).filter((r) => r.status !== 'missing');
       const okCount = configured.filter((r) => r.ok).length;
+      const anyOddsOk = ['the_odds_api', 'the_odds_api_2', 'the_odds_api_3', 'the_odds_api_4'].some(
+        (k) => res.results?.[k]?.ok
+      );
       let syncNote = '';
-      if (res.results?.the_odds_api?.ok) {
+      if (anyOddsOk) {
         try {
           const syncRes = await apiFetch<any>('/api/matches/sync?force=true', { method: 'POST' });
           const upd = syncRes?.odds?.matches_updated ?? 0;
@@ -256,6 +268,7 @@ export const GroupView: React.FC<Props> = ({
           // ignora eventuali errori di sync secondari
         }
       }
+      await loadInvitesAndSettings();
       if (!configured.length) {
         setApiKeysMsg('Nessuna chiave API inserita da verificare.');
       } else if (okCount === configured.length) {
@@ -274,7 +287,18 @@ export const GroupView: React.FC<Props> = ({
 
   const handleTestApiKeysClick = async () => {
     setApiKeysMsg(null);
-    if (geminiKey.trim() || openrouterKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+    if (
+      geminiKey.trim() ||
+      openrouterKey.trim() ||
+      openaiKey.trim() ||
+      deepseekKey.trim() ||
+      oddsKey.trim() ||
+      oddsKey2.trim() ||
+      oddsKey3.trim() ||
+      oddsKey4.trim() ||
+      fdKey.trim() ||
+      apifKey.trim()
+    ) {
       setSavingApiKeys(true);
       try {
         await savePendingApiKeys();
@@ -312,7 +336,18 @@ export const GroupView: React.FC<Props> = ({
     setSavingApiKeys(true);
     try {
       // Se ci sono chiavi appena digitate nel form, le salva prima di esportare
-      if (geminiKey.trim() || openrouterKey.trim() || openaiKey.trim() || deepseekKey.trim() || oddsKey.trim() || fdKey.trim() || apifKey.trim()) {
+      if (
+        geminiKey.trim() ||
+        openrouterKey.trim() ||
+        openaiKey.trim() ||
+        deepseekKey.trim() ||
+        oddsKey.trim() ||
+        oddsKey2.trim() ||
+        oddsKey3.trim() ||
+        oddsKey4.trim() ||
+        fdKey.trim() ||
+        apifKey.trim()
+      ) {
         await savePendingApiKeys();
         await loadInvitesAndSettings();
       }
@@ -355,6 +390,9 @@ export const GroupView: React.FC<Props> = ({
         'deepseek_model',
         'ai_provider_preference',
         'the_odds_api_key',
+        'the_odds_api_key_2',
+        'the_odds_api_key_3',
+        'the_odds_api_key_4',
         'football_data_api_key',
         'api_football_key',
         'ai_daily_limit',
@@ -391,6 +429,9 @@ export const GroupView: React.FC<Props> = ({
       | 'openai_api_key'
       | 'deepseek_api_key'
       | 'the_odds_api_key'
+      | 'the_odds_api_key_2'
+      | 'the_odds_api_key_3'
+      | 'the_odds_api_key_4'
       | 'football_data_api_key'
       | 'api_football_key',
     label: string
@@ -1149,11 +1190,14 @@ export const GroupView: React.FC<Props> = ({
                   Dati Live Partite &amp; Quote (opzionali)
                 </div>
 
-                <div className="grid md:grid-cols-3 gap-3">
-                  <div>
-                    <div className="flex items-start justify-between mb-1 gap-2">
-                      <div>
-                        <label className="text-slate-300 font-medium block">The Odds API Key</label>
+                {/* The Odds API — fino a 4 chiavi con failover automatico (solo gruppo condiviso / admin) */}
+                <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/90 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <label className="text-slate-200 font-semibold block">
+                        The Odds API Key — Pool Gruppo (fino a 4 chiavi)
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2 mt-0.5">
                         <a
                           href="https://the-odds-api.com/#get-access"
                           target="_blank"
@@ -1163,34 +1207,116 @@ export const GroupView: React.FC<Props> = ({
                           Ottieni chiave gratuita
                           <ExternalLink className="w-2.5 h-2.5" />
                         </a>
+                        <span className="text-[10px] text-slate-400">
+                          • Failover automatico 1 → 2 → 3 → 4 quando i crediti di una chiave si esauriscono (gestito solo dall&apos;admin).
+                        </span>
                       </div>
-                      {settings?.the_odds_api_configured && (
-                        <div className="flex items-center gap-1">
-                          <span className="text-[10px] font-mono-num text-emerald-400">
-                            {settings.the_odds_api_key_masked}
-                          </span>
-                          {currentUser.is_admin && (
-                            <button
-                              type="button"
-                              onClick={() => handleClearApiKey('the_odds_api_key', 'The Odds API Key')}
-                              className="text-slate-400 hover:text-rose-300"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 border border-slate-700 text-slate-300">
+                        {settings?.the_odds_api_configured_count ?? (settings?.the_odds_api_configured ? 1 : 0)}/4 configurate
+                      </span>
+                      {settings?.the_odds_api_active_slot != null && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                          Attiva: Chiave #{settings.the_odds_api_active_slot}
+                        </span>
                       )}
                     </div>
-                    <input
-                      type="password"
-                      value={oddsKey}
-                      onChange={(e) => setOddsKey(e.target.value)}
-                      disabled={!currentUser.is_admin}
-                      placeholder={settings?.the_odds_api_configured ? '•••••••• (attiva)' : 'Chiave quote live'}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num"
-                    />
-                    {renderKeyCheckBadge('the_odds_api')}
                   </div>
+
+                  <div className="grid md:grid-cols-2 gap-3">
+                    {(
+                      [
+                        {
+                          slot: 1,
+                          label: 'Chiave #1 (Principale)',
+                          field: 'the_odds_api_key' as const,
+                          checkKey: 'the_odds_api',
+                          value: oddsKey,
+                          setter: setOddsKey,
+                          configured: settings?.the_odds_api_key_1_configured ?? Boolean(settings?.the_odds_api_key_masked),
+                          masked: settings?.the_odds_api_key_masked || '',
+                        },
+                        {
+                          slot: 2,
+                          label: 'Chiave #2 (Backup)',
+                          field: 'the_odds_api_key_2' as const,
+                          checkKey: 'the_odds_api_2',
+                          value: oddsKey2,
+                          setter: setOddsKey2,
+                          configured: Boolean(settings?.the_odds_api_key_2_configured),
+                          masked: settings?.the_odds_api_key_2_masked || '',
+                        },
+                        {
+                          slot: 3,
+                          label: 'Chiave #3 (Backup)',
+                          field: 'the_odds_api_key_3' as const,
+                          checkKey: 'the_odds_api_3',
+                          value: oddsKey3,
+                          setter: setOddsKey3,
+                          configured: Boolean(settings?.the_odds_api_key_3_configured),
+                          masked: settings?.the_odds_api_key_3_masked || '',
+                        },
+                        {
+                          slot: 4,
+                          label: 'Chiave #4 (Backup)',
+                          field: 'the_odds_api_key_4' as const,
+                          checkKey: 'the_odds_api_4',
+                          value: oddsKey4,
+                          setter: setOddsKey4,
+                          configured: Boolean(settings?.the_odds_api_key_4_configured),
+                          masked: settings?.the_odds_api_key_4_masked || '',
+                        },
+                      ] as const
+                    ).map((item) => {
+                      const isActive = item.configured && settings?.the_odds_api_active_slot === item.slot;
+                      return (
+                        <div key={item.slot} className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
+                          <div className="flex items-center justify-between mb-1.5 gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <label className="text-slate-300 font-medium text-[11px]">{item.label}</label>
+                              {isActive && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-[9px] font-bold uppercase tracking-wide text-emerald-300">
+                                  In uso
+                                </span>
+                              )}
+                            </div>
+                            {item.configured && (
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10px] font-mono-num text-emerald-400">{item.masked}</span>
+                                {currentUser.is_admin && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleClearApiKey(item.field, `The Odds API ${item.label}`)
+                                    }
+                                    className="text-slate-400 hover:text-rose-300"
+                                    title={`Rimuovi ${item.label}`}
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          <input
+                            type="password"
+                            value={item.value}
+                            onChange={(e) => item.setter(e.target.value)}
+                            disabled={!currentUser.is_admin}
+                            placeholder={
+                              item.configured ? '•••••••• (salvata)' : `Inserisci The Odds API Key #${item.slot}`
+                            }
+                            className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white font-mono-num"
+                          />
+                          {renderKeyCheckBadge(item.checkKey)}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-3">
 
                   <div>
                     <div className="flex items-start justify-between mb-1 gap-2">
