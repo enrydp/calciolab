@@ -752,11 +752,105 @@ def run_tests():
                 app_settings.SYNC_INTERVAL_MINUTES = orig_sync_interval
                 db_opt.close()
 
+            # 13. Verifica scelta attiva AI in Consigli AI + dossier arricchito + ragionamento strutturato + NO BET (PASSA)
+            from app.services import ai_assistant as ai_mod
+            import json as _json
+
+            assert "derived_markets" in m0["poisson"]
+            assert "DC" in m0["poisson"]["derived_markets"]
+            assert "1X" in m0["poisson"]["derived_markets"]["DC"]
+            assert "OU15" in m0["poisson"]["derived_markets"]
+
+            r_set_mock = client.patch(
+                "/api/group/settings",
+                headers=headers,
+                json={"gemini_api_key": "AIzaMockActiveSelectionKey123", "gemini_model": "gemini-2.5-flash"},
+            )
+            assert r_set_mock.status_code == 200
+
+            captured_prompts: list[str] = []
+            m_pick = matches[0]
+            m_pass = matches[1]
+
+            # Verifica resilienza parser JSON con caratteri di controllo non escapati (tipico output Gemini)
+            raw_dirty_json = '{\n  "overall_view": "Prima riga\nseconda riga\tcon tab",\n  "picks": [],\n}'
+            parsed_dirty = ai_mod._extract_json_object(raw_dirty_json)
+            assert "Prima riga" in parsed_dirty["overall_view"] and "seconda riga" in parsed_dirty["overall_view"]
+
+            async def _fake_call_llm(system_prompt, user_prompt, image_bytes=None, image_mime="image/jpeg", user=None, provider_override=None, expect_json=False):
+                captured_prompts.append(user_prompt)
+                return (
+                    _json.dumps({
+                        "strategy_summary": "Strategia prudente con scelta attiva: confermato un esito solido e scartata la seconda partita per rischio trappola.",
+                        "risk_warning": "Gestisci sempre il bankroll con stake contenuti.",
+                        "picks": [
+                            {
+                                "match_id": m_pick["id"],
+                                "market": "1X2",
+                                "selection": "1",
+                                "ai_prob_pct": 61.5,
+                                "delta_vs_poisson": "+3% per motivazioni classifica e buon rendimento casalingo",
+                                "trap_risk": "Basso",
+                                "key_factors_pro": ["Fattore campo solido", "Classifica favorevole"],
+                                "key_factors_contra": ["Leggero turnover possibile"],
+                                "confidence": "Alto",
+                                "stake_units": 2.0,
+                                "rationale": "Scelta attiva confermata dai dati di casa, classifica e copertura 1X elevata.",
+                            }
+                        ],
+                        "passed_matches": [
+                            {
+                                "match_id": m_pass["id"],
+                                "trap_risk": "Alto",
+                                "reason": "Partita troppo equilibrata con quota trappola per profilo Prudente.",
+                            }
+                        ],
+                    }, ensure_ascii=False),
+                    "gemini / gemini-2.5-flash (gruppo)",
+                )
+
+            async def _fake_enrich(db_s, an, nm, user=None):
+                return nm, {}, {"rss_matches": 1, "injuries_api_used": False}
+
+            orig_call_llm = ai_mod._call_llm_with_fallback
+            orig_enrich = ai_mod._enrich_news_and_injuries_for_matches
+            ai_mod._call_llm_with_fallback = _fake_call_llm
+            ai_mod._enrich_news_and_injuries_for_matches = _fake_enrich
+            try:
+                r_active = client.post(
+                    "/api/ai/recommendations",
+                    headers=headers,
+                    json={
+                        "risk_profile": "PRUDENTE",
+                        "bet_mode": "SINGOLE",
+                        "bankroll": 100.0,
+                        "match_ids": [m_pick["id"], m_pass["id"]],
+                        "include_btts": False,
+                    },
+                )
+                assert r_active.status_code == 200, r_active.text
+                act = r_active.json()
+                assert act["selection_mode"] == "ai_active", act
+                assert len(act["picks"]) == 1 and act["picks"][0]["match_id"] == m_pick["id"]
+                assert act["picks"][0]["ai_prob_pct"] == 61.5
+                assert act["picks"][0]["ai_edge_pct"] is not None
+                assert act["picks"][0]["trap_risk"] == "Basso"
+                assert len(act["picks"][0]["key_factors_pro"]) == 2
+                assert len(act["passed_matches"]) == 1 and act["passed_matches"][0]["match_id"] == m_pass["id"]
+                assert act["context_signals"]["standings_used"] is True
+                assert captured_prompts and "top_risultati_esatti" in captured_prompts[0]
+                assert "mercati_copertura_poisson" in captured_prompts[0]
+                assert "classifica" in captured_prompts[0]
+            finally:
+                ai_mod._call_llm_with_fallback = orig_call_llm
+                ai_mod._enrich_news_and_injuries_for_matches = orig_enrich
+
             # Pulizia finale chiavi fittizie
             client.patch(
                 "/api/group/settings",
                 headers=headers,
                 json={
+                    "gemini_api_key": "",
                     "the_odds_api_key": "",
                     "the_odds_api_key_2": "",
                     "the_odds_api_key_3": "",

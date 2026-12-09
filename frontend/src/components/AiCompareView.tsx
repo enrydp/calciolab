@@ -5,10 +5,13 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Flame,
   GitCompareArrows,
+  Layers,
   MessageSquare,
+  Pencil,
   RefreshCw,
   Scale,
   Search,
@@ -43,6 +46,7 @@ interface Props {
   onQuotaUpdate: (q: AiQuotaStatus) => void;
   onHistoryRefresh: () => void;
   onQuickRegister?: (prefill: QuickBetPrefill) => void;
+  onOpenRegister?: () => void;
   initialPredResult?: AiComparePredictionsResponse | null;
   initialChatResult?: AiCompareChatResponse | null;
   initialMode?: CompareMode;
@@ -145,6 +149,7 @@ export const AiCompareView: React.FC<Props> = ({
   onQuotaUpdate,
   onHistoryRefresh,
   onQuickRegister,
+  onOpenRegister,
   initialPredResult = null,
   initialChatResult = null,
   initialMode = 'predictions',
@@ -165,6 +170,14 @@ export const AiCompareView: React.FC<Props> = ({
   const [predLoading, setPredLoading] = useState(false);
   const [predError, setPredError] = useState<string | null>(null);
   const [predResult, setPredResult] = useState<AiComparePredictionsResponse | null>(initialPredResult);
+
+  // Selezione multipla e registrazione diretta dal Confronto AI
+  const [selectedCmpKeys, setSelectedCmpKeys] = useState<string[]>([]);
+  const [savedCmpKeys, setSavedCmpKeys] = useState<string[]>([]);
+  const [savingCmpKey, setSavingCmpKey] = useState<string | null>(null);
+  const [bulkCmpSaving, setBulkCmpSaving] = useState(false);
+  const [bulkCmpShare, setBulkCmpShare] = useState(false);
+  const [bulkCmpFeedback, setBulkCmpFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Stato confronto chat
   const [chatPrompt, setChatPrompt] = useState('');
@@ -286,6 +299,162 @@ export const AiCompareView: React.FC<Props> = ({
     }
   };
 
+  const cmpPickKey = (provider: string, pick: AiRecommendedPick) =>
+    `${provider}||${pick.match_id}||${pick.market}||${pick.selection}`;
+
+  useEffect(() => {
+    setSelectedCmpKeys([]);
+    setSavedCmpKeys([]);
+    setBulkCmpFeedback(null);
+  }, [predResult?.history_id, predResult?.created_at]);
+
+  const toggleCmpKey = (key: string) => {
+    setSelectedCmpKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleAllForProvider = (provider: string, picks: AiRecommendedPick[]) => {
+    const keys = picks.map((p) => cmpPickKey(provider, p));
+    const allIn = keys.length > 0 && keys.every((k) => selectedCmpKeys.includes(k));
+    if (allIn) {
+      setSelectedCmpKeys((prev) => prev.filter((k) => !keys.includes(k)));
+    } else {
+      setSelectedCmpKeys((prev) => Array.from(new Set([...prev, ...keys])));
+    }
+  };
+
+  const buildCmpBetPayload = (pick: AiRecommendedPick, aiLabel: string) => ({
+    match_id: pick.match_id ?? null,
+    league_name: (pick.league_name || 'Serie A').slice(0, 80),
+    match_label: pick.match_label.slice(0, 200),
+    commence_time: pick.commence_time || null,
+    market: (pick.market || '1X2').slice(0, 40),
+    selection: pick.selection.slice(0, 60),
+    odds: Math.max(1.01, Math.min(1000, Number(pick.best_odds) || 1.5)),
+    stake: Math.max(0.5, Number(pick.suggested_stake_amount) || 5),
+    bookmaker: (pick.best_bookmaker || 'Snai').slice(0, 60),
+    status: 'PENDING',
+    notes: `Confronto Multi-AI (${aiLabel}) • Edge ${pick.edge_pct >= 0 ? '+' : ''}${pick.edge_pct}% • Poisson ${pick.model_prob_pct}%${pick.ai_prob_pct != null ? ` • AI ${pick.ai_prob_pct}%` : ''}`.slice(0, 500),
+    is_shared: bulkCmpShare,
+  });
+
+  const handleDirectSaveCmpPick = async (provider: string, aiLabel: string, pick: AiRecommendedPick) => {
+    const key = cmpPickKey(provider, pick);
+    if (savingCmpKey || bulkCmpSaving) return;
+    setSavingCmpKey(key);
+    setBulkCmpFeedback(null);
+    try {
+      await apiFetch('/api/bets', {
+        method: 'POST',
+        body: JSON.stringify(buildCmpBetPayload(pick, aiLabel)),
+      });
+      setSavedCmpKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+      setSelectedCmpKeys((prev) => prev.filter((k) => k !== key));
+      setBulkCmpFeedback({
+        text: `Giocata "${pick.match_label} (${pick.market} ${pick.selection})" salvata nel Registro!`,
+      });
+    } catch (err: any) {
+      setBulkCmpFeedback({
+        text: err.message || 'Impossibile salvare la giocata nel Registro.',
+        isError: true,
+      });
+    } finally {
+      setSavingCmpKey(null);
+    }
+  };
+
+  const selectedCmpItems = useMemo(() => {
+    if (!predResult) return [];
+    const out: { key: string; provider: string; aiLabel: string; pick: AiRecommendedPick }[] = [];
+    for (const r of predResult.results) {
+      if (r.status !== 'ok') continue;
+      for (const pk of r.picks) {
+        const key = cmpPickKey(r.provider, pk);
+        if (selectedCmpKeys.includes(key)) {
+          out.push({ key, provider: r.provider, aiLabel: r.label, pick: pk });
+        }
+      }
+    }
+    return out;
+  }, [predResult, selectedCmpKeys]);
+
+  const handleBulkSaveCmp = async (asMultiple = false) => {
+    if (!selectedCmpItems.length || bulkCmpSaving) return;
+    setBulkCmpSaving(true);
+    setBulkCmpFeedback(null);
+    try {
+      if (asMultiple && selectedCmpItems.length >= 2) {
+        const combOdds = Math.min(
+          1000,
+          Math.max(
+            1.01,
+            Number(selectedCmpItems.reduce((acc, it) => acc * (Number(it.pick.best_odds) || 1), 1).toFixed(2))
+          )
+        );
+        const multStake = Math.max(1, Number((Math.max(5, Number(bankroll) || 100) * 0.015).toFixed(2)));
+        const matchLabel = `Multipla (${selectedCmpItems.length}): ${selectedCmpItems
+          .map((it) => it.pick.match_label)
+          .join(' + ')}`.slice(0, 200);
+        const selSummary = selectedCmpItems
+          .map((it) => `${it.pick.match_label.split(' - ')[0].slice(0, 10)}:${it.pick.selection}`)
+          .join(' | ')
+          .slice(0, 60);
+        const fullLegs = selectedCmpItems
+          .map((it) => `${it.pick.match_label} (${it.pick.market} ${it.pick.selection} @ ${it.pick.best_odds.toFixed(2)} - ${it.aiLabel})`)
+          .join(' ; ');
+        const leagues = Array.from(new Set(selectedCmpItems.map((it) => it.pick.league_name)));
+        await apiFetch('/api/bets', {
+          method: 'POST',
+          body: JSON.stringify({
+            match_id: null,
+            league_name: (leagues.length === 1 ? leagues[0] : 'Multipla').slice(0, 80),
+            match_label: matchLabel,
+            commence_time: selectedCmpItems[0].pick.commence_time || null,
+            market: 'Altro',
+            selection: selSummary || `Multipla ${selectedCmpItems.length} eventi`,
+            odds: combOdds,
+            stake: multStake,
+            bookmaker: (selectedCmpItems[0].pick.best_bookmaker || 'Snai').slice(0, 60),
+            status: 'PENDING',
+            notes: `Multipla Multi-AI • ${fullLegs}`.slice(0, 500),
+            is_shared: bulkCmpShare,
+          }),
+        });
+        const keys = selectedCmpItems.map((it) => it.key);
+        setSavedCmpKeys((prev) => Array.from(new Set([...prev, ...keys])));
+        setSelectedCmpKeys([]);
+        setBulkCmpFeedback({
+          text: `Multipla da ${selectedCmpItems.length} selezioni (@ ${combOdds.toFixed(2)}, stake ${multStake.toFixed(2)}€) salvata nel Registro!`,
+        });
+      } else {
+        const newlySaved: string[] = [];
+        for (const it of selectedCmpItems) {
+          await apiFetch('/api/bets', {
+            method: 'POST',
+            body: JSON.stringify(buildCmpBetPayload(it.pick, it.aiLabel)),
+          });
+          newlySaved.push(it.key);
+        }
+        setSavedCmpKeys((prev) => Array.from(new Set([...prev, ...newlySaved])));
+        setSelectedCmpKeys((prev) => prev.filter((k) => !newlySaved.includes(k)));
+        setBulkCmpFeedback({
+          text:
+            newlySaved.length === 1
+              ? '1 giocata salvata nel Registro!'
+              : `${newlySaved.length} giocate salvate tutte insieme nel Registro!`,
+        });
+      }
+    } catch (err: any) {
+      setBulkCmpFeedback({
+        text: err.message || 'Errore durante il salvataggio delle giocate.',
+        isError: true,
+      });
+    } finally {
+      setBulkCmpSaving(false);
+    }
+  };
+
   const handleRegisterAiPick = (pick: AiRecommendedPick, aiLabel: string) => {
     if (!onQuickRegister) return;
     onQuickRegister({
@@ -327,6 +496,12 @@ export const AiCompareView: React.FC<Props> = ({
     if (conf === 'Alto') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (conf === 'Medio') return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
     return 'bg-slate-800 text-slate-300 border-slate-700';
+  };
+
+  const trapStyle = (trap?: string | null) => {
+    if (trap === 'Alto') return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+    if (trap === 'Medio') return 'bg-amber-500/15 text-amber-200 border-amber-500/35';
+    return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35';
   };
 
   return (
@@ -744,7 +919,12 @@ export const AiCompareView: React.FC<Props> = ({
                                       </div>
                                     </div>
                                   ) : (
-                                    <span className="text-slate-600 text-[11px]">Passa</span>
+                                    <span
+                                      className="text-amber-300/80 text-[11px]"
+                                      title={row.passed_by_provider?.[r.provider] || 'Nessuna giocata proposta'}
+                                    >
+                                      {row.passed_by_provider?.[r.provider] ? 'NO BET' : 'Passa'}
+                                    </span>
                                   )}
                                 </td>
                               );
@@ -754,6 +934,104 @@ export const AiCompareView: React.FC<Props> = ({
                       </tbody>
                     </table>
                   </div>
+                </div>
+              )}
+
+              {/* Barra salvataggio multiplo dal Confronto AI */}
+              {(selectedCmpItems.length > 0 || bulkCmpFeedback) && (
+                <div className="bg-slate-900/95 border border-emerald-500/35 rounded-2xl p-3.5 space-y-2.5">
+                  {selectedCmpItems.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                        <span className="text-slate-200">
+                          <strong className="text-emerald-300 font-mono-num">{selectedCmpItems.length}</strong>{' '}
+                          {selectedCmpItems.length === 1 ? 'giocata spuntata' : 'giocate spuntate'}
+                          <span className="text-slate-400 font-mono-num ml-1.5">
+                            (stake tot:{' '}
+                            {selectedCmpItems
+                              .reduce((s, it) => s + it.pick.suggested_stake_amount, 0)
+                              .toFixed(2)}
+                            €)
+                          </span>
+                        </span>
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={bulkCmpShare}
+                            onChange={(e) => setBulkCmpShare(e.target.checked)}
+                            className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                          />
+                          Condividi in Bacheca
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCmpKeys([])}
+                          className="text-[11px] text-slate-400 hover:text-rose-300 transition"
+                        >
+                          Deseleziona
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {selectedCmpItems.length >= 2 && (
+                          <button
+                            type="button"
+                            disabled={bulkCmpSaving}
+                            onClick={() => handleBulkSaveCmp(true)}
+                            className="px-3 py-1.5 rounded-xl bg-sky-600/90 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            Salva Multipla (@{' '}
+                            {selectedCmpItems
+                              .reduce((acc, it) => acc * it.pick.best_odds, 1)
+                              .toFixed(2)}
+                            )
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={bulkCmpSaving}
+                          onClick={() => handleBulkSaveCmp(false)}
+                          className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow"
+                        >
+                          {bulkCmpSaving ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              Salvataggio...
+                            </>
+                          ) : (
+                            <>
+                              <BookmarkPlus className="w-3.5 h-3.5" />
+                              Salva {selectedCmpItems.length} nel Registro
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {bulkCmpFeedback && (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
+                        bulkCmpFeedback.isError
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                          : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        {bulkCmpFeedback.text}
+                      </span>
+                      {!bulkCmpFeedback.isError && onOpenRegister && (
+                        <button
+                          type="button"
+                          onClick={onOpenRegister}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 transition shrink-0"
+                        >
+                          <ClipboardList className="w-3.5 h-3.5" />
+                          Apri Registro &amp; CLV →
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -795,9 +1073,22 @@ export const AiCompareView: React.FC<Props> = ({
                             )}
                           </div>
                         </div>
-                        <div className="text-[10px] font-mono-num text-slate-400 flex items-center justify-between">
+                        <div className="text-[10px] font-mono-num text-slate-400 flex items-center justify-between gap-2">
                           <span className="truncate">{res.model}</span>
-                          <span className="uppercase">{res.scope}</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {res.status === 'ok' && res.picks.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleAllForProvider(res.provider, res.picks)}
+                                className="px-2 py-0.5 rounded bg-slate-950/70 hover:bg-slate-800 border border-slate-700 text-[10px] font-sans font-semibold text-slate-200 transition"
+                              >
+                                {res.picks.every((pk) => selectedCmpKeys.includes(cmpPickKey(res.provider, pk)))
+                                  ? 'Deseleziona'
+                                  : 'Spunta tutte'}
+                              </button>
+                            )}
+                            <span className="uppercase">{res.scope}</span>
+                          </div>
                         </div>
                       </div>
 
@@ -816,25 +1107,66 @@ export const AiCompareView: React.FC<Props> = ({
                             )}
 
                             <div className="space-y-2.5">
-                              {res.picks.map((pick, pIdx) => (
+                              {res.picks.map((pick, pIdx) => {
+                                const cKey = cmpPickKey(res.provider, pick);
+                                const isChecked = selectedCmpKeys.includes(cKey);
+                                const isSaved = savedCmpKeys.includes(cKey);
+                                return (
                                 <div
-                                  key={`${res.provider}-${pick.match_id}-${pIdx}`}
-                                  className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2"
+                                  key={`${cKey}-${pIdx}`}
+                                  className={`p-3 rounded-xl bg-slate-950/80 border space-y-2 transition ${
+                                    isSaved
+                                      ? 'border-emerald-500/50 bg-emerald-950/15'
+                                      : isChecked
+                                      ? 'border-sky-400/70 ring-1 ring-sky-400/30'
+                                      : 'border-slate-800'
+                                  }`}
                                 >
                                   <div className="flex items-start justify-between gap-2">
-                                    <div className="min-w-0">
-                                      <div className="text-[10px] text-slate-400 truncate">
-                                        {pick.league_name} • {formatKickoff(pick.commence_time)}
+                                    <div className="flex items-start gap-2 min-w-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleCmpKey(cKey)}
+                                        title={isChecked ? 'Deseleziona giocata' : 'Spunta per salvare in blocco'}
+                                        className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition ${
+                                          isChecked
+                                            ? 'bg-sky-500 border-sky-400 text-white'
+                                            : isSaved
+                                            ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                                            : 'bg-slate-900 border-slate-600 hover:border-sky-400'
+                                        }`}
+                                      >
+                                        {(isChecked || isSaved) && <Check className="w-3 h-3" />}
+                                      </button>
+                                      <div className="min-w-0">
+                                        <div className="text-[10px] text-slate-400 truncate">
+                                          {pick.league_name} • {formatKickoff(pick.commence_time)}
+                                          {isSaved && (
+                                            <span className="ml-1.5 text-emerald-300 font-bold">• Salvata ✓</span>
+                                          )}
+                                        </div>
+                                        <div className="text-xs font-bold text-white">{pick.match_label}</div>
                                       </div>
-                                      <div className="text-xs font-bold text-white">{pick.match_label}</div>
                                     </div>
-                                    <span
-                                      className={`px-2 py-0.5 rounded-md border text-[10px] font-bold shrink-0 ${confidenceStyle(
-                                        pick.confidence
-                                      )}`}
-                                    >
-                                      {pick.confidence}
-                                    </span>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <span
+                                        className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${confidenceStyle(
+                                          pick.confidence
+                                        )}`}
+                                      >
+                                        {pick.confidence}
+                                      </span>
+                                      {pick.trap_risk && (
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded-md border text-[9px] font-semibold ${trapStyle(
+                                            pick.trap_risk
+                                          )}`}
+                                          title={`Rischio trappola: ${pick.trap_risk}`}
+                                        >
+                                          T:{pick.trap_risk[0]}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
 
                                   <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800">
@@ -855,15 +1187,29 @@ export const AiCompareView: React.FC<Props> = ({
                                   </div>
 
                                   <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-num text-slate-400">
-                                    <span>Poisson {pick.model_prob_pct}%</span>
-                                    <span className={pick.edge_pct >= 0 ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
-                                      Edge {pick.edge_pct >= 0 ? '+' : ''}
-                                      {pick.edge_pct}%
+                                    <span>
+                                      {pick.ai_prob_pct != null ? (
+                                        <>
+                                          AI <strong className="text-sky-300">{pick.ai_prob_pct}%</strong> (Poiss {pick.model_prob_pct}%)
+                                        </>
+                                      ) : (
+                                        `Poisson ${pick.model_prob_pct}%`
+                                      )}
+                                    </span>
+                                    <span className={(pick.ai_edge_pct ?? pick.edge_pct) >= 0 ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
+                                      Edge {(pick.ai_edge_pct ?? pick.edge_pct) >= 0 ? '+' : ''}
+                                      {pick.ai_edge_pct ?? pick.edge_pct}%
                                     </span>
                                     <span className="text-sky-300 font-semibold">
                                       Stake {pick.suggested_stake_amount.toFixed(0)}€ ({pick.suggested_stake_units}u)
                                     </span>
                                   </div>
+
+                                  {pick.delta_vs_poisson && (
+                                    <div className="text-[10px] text-sky-200/90 bg-sky-500/10 border border-sky-500/20 rounded-md px-2 py-1">
+                                      {pick.delta_vs_poisson}
+                                    </div>
+                                  )}
 
                                   {pick.movement && Math.abs(pick.movement.pct_change) >= 1.5 && (
                                     <div className="inline-flex items-center gap-1 text-[10px] text-slate-400">
@@ -877,20 +1223,78 @@ export const AiCompareView: React.FC<Props> = ({
                                     </div>
                                   )}
 
+                                  {((pick.key_factors_pro && pick.key_factors_pro.length > 0) ||
+                                    (pick.key_factors_contra && pick.key_factors_contra.length > 0)) && (
+                                    <div className="space-y-1 text-[10px] pt-0.5">
+                                      {pick.key_factors_pro && pick.key_factors_pro.length > 0 && (
+                                        <div className="text-emerald-300/90">
+                                          <strong>Pro:</strong> {pick.key_factors_pro.join(' • ')}
+                                        </div>
+                                      )}
+                                      {pick.key_factors_contra && pick.key_factors_contra.length > 0 && (
+                                        <div className="text-amber-300/90">
+                                          <strong>Rischi:</strong> {pick.key_factors_contra.join(' • ')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+
                                   <p className="text-[11px] text-slate-300 leading-relaxed">{pick.rationale}</p>
 
-                                  {onQuickRegister && (
+                                  <div className="flex items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => handleRegisterAiPick(pick, res.label)}
-                                      className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition"
+                                      disabled={savingCmpKey === cKey || bulkCmpSaving}
+                                      onClick={() => handleDirectSaveCmpPick(res.provider, res.label, pick)}
+                                      className={`flex-1 py-1.5 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition ${
+                                        isSaved
+                                          ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30'
+                                          : 'bg-emerald-600/90 hover:bg-emerald-500 text-white'
+                                      }`}
                                     >
-                                      <BookmarkPlus className="w-3.5 h-3.5" />
-                                      Registra giocata
+                                      {savingCmpKey === cKey ? (
+                                        <>
+                                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                          Salvataggio...
+                                        </>
+                                      ) : isSaved ? (
+                                        <>
+                                          <CheckCircle2 className="w-3.5 h-3.5" />
+                                          Salvata ✓
+                                        </>
+                                      ) : (
+                                        <>
+                                          <BookmarkPlus className="w-3.5 h-3.5" />
+                                          Salva subito
+                                        </>
+                                      )}
                                     </button>
-                                  )}
+                                    {onQuickRegister && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRegisterAiPick(pick, res.label)}
+                                        title="Apri nel Registro per modificare quota, stake o bookmaker"
+                                        className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
-                              ))}
+                              );
+                              })}
+                              {res.passed_matches && res.passed_matches.length > 0 && (
+                                <div className="p-2.5 rounded-xl bg-amber-500/5 border border-amber-500/25 space-y-1.5">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                    Partite scartate (NO BET)
+                                  </div>
+                                  {res.passed_matches.map((pm) => (
+                                    <div key={`cmp-pass-${res.provider}-${pm.match_id}`} className="text-[11px] text-slate-300">
+                                      <strong className="text-slate-100">{pm.match_label}:</strong> {pm.reason}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </>
                         )}

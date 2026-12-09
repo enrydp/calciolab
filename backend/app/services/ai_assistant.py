@@ -12,9 +12,24 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AiNewsSummary, AiRequestHistory, AiUsageLog, Match, OddsSnapshot, TeamStats, User
+from app.models import (
+    AiNewsSummary,
+    AiRequestHistory,
+    AiUsageLog,
+    ApiCache,
+    HistoricalMatch,
+    Match,
+    OddsSnapshot,
+    TeamStats,
+    User,
+)
 from app.services.analytics import compute_group_leaderboard, compute_user_stats
-from app.services.data_sync import build_match_analysis, sync_btts_odds_for_matches
+from app.services.data_sync import (
+    LEAGUES,
+    _resolve_live_keys,
+    build_match_analysis,
+    sync_btts_odds_for_matches,
+)
 
 logger = logging.getLogger("calciolab.ai")
 
@@ -455,6 +470,7 @@ async def _call_single_provider(
     user_prompt: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
+    expect_json: bool = False,
 ) -> str:
     if provider == "gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -468,14 +484,23 @@ async def _call_single_provider(
                     "data": base64.b64encode(image_bytes).decode("ascii"),
                 }
             })
+        gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 4096}
+        if expect_json and not is_gemma:
+            gen_cfg["responseMimeType"] = "application/json"
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2500},
+            "generationConfig": gen_cfg,
         }
         if not is_gemma:
             payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
         async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(url, params={"key": api_key}, json=payload)
+            if resp.status_code == 400 and "responseMimeType" in gen_cfg:
+                payload_retry = {
+                    **payload,
+                    "generationConfig": {k: v for k, v in gen_cfg.items() if k != "responseMimeType"},
+                }
+                resp = await client.post(url, params={"key": api_key}, json=payload_retry)
             resp.raise_for_status()
             data = resp.json()
             cands = data.get("candidates") or []
@@ -557,7 +582,7 @@ async def _call_single_provider(
         payload = {
             "model": model or "deepseek-chat",
             "temperature": 0.2,
-            "max_tokens": 2048,
+            "max_tokens": 4096,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -583,7 +608,7 @@ async def _call_single_provider(
         payload = {
             "model": model or "gpt-4o-mini",
             "temperature": 0.2,
-            "max_tokens": 2048,
+            "max_tokens": 4096,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -605,6 +630,7 @@ async def _call_llm_with_fallback(
     image_mime: str = "image/jpeg",
     user: User | None = None,
     provider_override: str | None = None,
+    expect_json: bool = False,
 ) -> tuple[str, str]:
     """
     Chiama prima le chiavi AI personali dell'utente (se configurate) e poi le chiavi AI del gruppo.
@@ -636,6 +662,7 @@ async def _call_llm_with_fallback(
                 user_prompt,
                 image_bytes=image_bytes,
                 image_mime=image_mime,
+                expect_json=expect_json,
             )
             if forced in ("gemini", "openrouter", "deepseek", "openai"):
                 tag = f"{scope} • scelto"
@@ -819,48 +846,267 @@ async def verify_ai_keys_live(
     return results
 
 
+_RSS_FEED_CACHE: dict[str, Any] = {"fetched_at": 0.0, "items": []}
+_RSS_CACHE_TTL_SECONDS = 1200  # 20 minuti
+
+_DERBY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("inter", "milan"),
+    ("roma", "lazio"),
+    ("juventus", "torino"),
+    ("genoa", "sampdoria"),
+    ("fiorentina", "bologna"),
+    ("napoli", "roma"),
+    ("inter", "juventus"),
+    ("milan", "juventus"),
+    ("liverpool", "everton"),
+    ("arsenal", "tottenham"),
+    ("manchester city", "manchester united"),
+    ("man city", "man united"),
+    ("chelsea", "arsenal"),
+    ("chelsea", "tottenham"),
+    ("liverpool", "manchester united"),
+    ("real madrid", "atletico"),
+    ("real madrid", "barcelona"),
+    ("barcelona", "espanyol"),
+    ("sevilla", "betis"),
+    ("bayern", "dortmund"),
+    ("psg", "marseille"),
+    ("paris", "marseille"),
+)
+
+
+def _norm_team_key(name: str) -> str:
+    low = (name or "").lower().strip()
+    low = re.sub(r"\b(fc|ac|as|ssc|us|uc|cf|sc|afc|bc|calcio|club)\b", " ", low)
+    low = re.sub(r"[^a-z0-9\s]", " ", low)
+    return re.sub(r"\s+", " ", low).strip()
+
+
+def _team_matches_name(a: str, b: str) -> bool:
+    na, nb = _norm_team_key(a), _norm_team_key(b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    toks_a = {t for t in na.split() if len(t) >= 4}
+    toks_b = {t for t in nb.split() if len(t) >= 4}
+    return bool(toks_a and toks_b and (toks_a & toks_b))
+
+
+def _is_derby_match(home_team: str, away_team: str) -> bool:
+    h = (home_team or "").lower()
+    a = (away_team or "").lower()
+    for t1, t2 in _DERBY_PAIRS:
+        if (t1 in h and t2 in a) or (t2 in h and t1 in a):
+            return True
+    return False
+
+
+async def _fetch_all_rss_items_cached() -> list[dict[str, str]]:
+    """Scarica in parallelo (con cache 20 min) tutti gli item dai feed RSS configurati."""
+    now_ts = time.time()
+    if _RSS_FEED_CACHE["items"] and (now_ts - float(_RSS_FEED_CACHE["fetched_at"])) < _RSS_CACHE_TTL_SECONDS:
+        return list(_RSS_FEED_CACHE["items"])
+
+    async def _one_feed(client: httpx.AsyncClient, source_name: str, feed_url: str) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        try:
+            resp = await client.get(feed_url, headers={"User-Agent": "CalcioLab/1.0"})
+            if resp.status_code != 200:
+                return out
+            root = ET.fromstring(resp.text)
+            for item in root.findall(".//item")[:40]:
+                title = (item.findtext("title") or "").strip()
+                desc = re.sub(r"<[^>]+>", " ", (item.findtext("description") or "")).strip()
+                link = (item.findtext("link") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                if not title:
+                    continue
+                out.append({
+                    "title": title[:180],
+                    "snippet": desc[:260],
+                    "source": source_name,
+                    "published_at": pub[:31] if pub else datetime.now(timezone.utc).strftime("%d/%m/%Y"),
+                    "url": link,
+                    "_haystack": f"{title} {desc}".lower(),
+                })
+        except Exception as exc:
+            logger.debug("RSS %s non raggiungibile: %s", source_name, exc)
+        return out
+
+    items: list[dict[str, str]] = []
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            batches = await asyncio.gather(*(_one_feed(client, s, u) for s, u in RSS_FEEDS))
+            for b in batches:
+                items.extend(b)
+    except Exception as exc:
+        logger.debug("Errore fetch RSS batch: %s", exc)
+
+    if items:
+        _RSS_FEED_CACHE["items"] = items
+        _RSS_FEED_CACHE["fetched_at"] = now_ts
+    return items
+
+
 async def fetch_match_news_rss(home_team: str, away_team: str) -> list[dict[str, str]]:
     """
     Recupera notizie recenti su infortuni, squalifiche e probabili formazioni
-    da fonti sportive affidabili via feed RSS pubblici.
+    da fonti sportive affidabili via feed RSS pubblici (con cache condivisa).
     """
     home_tokens = [t.lower() for t in re.split(r"\s+", home_team) if len(t) >= 4] or [home_team.lower()]
     away_tokens = [t.lower() for t in re.split(r"\s+", away_team) if len(t) >= 4] or [away_team.lower()]
+    all_items = await _fetch_all_rss_items_cached()
     articles: list[dict[str, str]] = []
 
-    async with httpx.AsyncClient(timeout=7.0, follow_redirects=True) as client:
-        for source_name, feed_url in RSS_FEEDS:
-            try:
-                resp = await client.get(feed_url, headers={"User-Agent": "CalcioLab/1.0"})
-                if resp.status_code != 200:
-                    continue
-                root = ET.fromstring(resp.text)
-                for item in root.findall(".//item")[:40]:
-                    title = (item.findtext("title") or "").strip()
-                    desc = re.sub(r"<[^>]+>", " ", (item.findtext("description") or "")).strip()
-                    link = (item.findtext("link") or "").strip()
-                    pub = (item.findtext("pubDate") or "").strip()
-                    haystack = f"{title} {desc}".lower()
-
-                    matches_team = any(tok in haystack for tok in home_tokens + away_tokens)
-                    if not matches_team:
-                        continue
-
-                    relevance = 2 if any(kw in haystack for kw in INJURY_KEYWORDS) else 1
-                    articles.append({
-                        "title": title[:180],
-                        "snippet": desc[:260],
-                        "source": source_name,
-                        "published_at": pub[:31] if pub else datetime.now(timezone.utc).strftime("%d/%m/%Y"),
-                        "url": link,
-                        "relevance": str(relevance),
-                    })
-            except Exception as exc:
-                logger.debug("RSS %s non raggiungibile: %s", source_name, exc)
-                continue
+    for it in all_items:
+        haystack = it.get("_haystack") or f"{it['title']} {it['snippet']}".lower()
+        if not any(tok in haystack for tok in home_tokens + away_tokens):
+            continue
+        relevance = 2 if any(kw in haystack for kw in INJURY_KEYWORDS) else 1
+        articles.append({
+            "title": it["title"],
+            "snippet": it["snippet"],
+            "source": it["source"],
+            "published_at": it["published_at"],
+            "url": it["url"],
+            "relevance": str(relevance),
+        })
 
     articles.sort(key=lambda a: int(a.get("relevance", "1")), reverse=True)
     return articles[:6]
+
+
+async def _fetch_api_football_injuries_map(
+    db: Session,
+    league_codes: set[str],
+    user: User | None = None,
+) -> tuple[dict[str, list[str]], bool]:
+    """
+    Se è configurata la chiave API-Football, recupera (con cache DB 6h) gli infortuni/squalifiche
+    recenti per i campionati richiesti. Restituisce ({team_key: [descrizioni]}, used_api).
+    """
+    _, _, apif_key = _resolve_live_keys(user)
+    if not apif_key or not league_codes:
+        return {}, False
+
+    league_id_by_code = {lg["code"]: lg.get("apif_id") for lg in LEAGUES if lg.get("apif_id")}
+    now = datetime.now(timezone.utc)
+    season = now.year if now.month >= 7 else now.year - 1
+    today_str = now.strftime("%Y-%m-%d")
+    injuries_by_team: dict[str, list[str]] = {}
+    used_any = False
+
+    async with httpx.AsyncClient(timeout=6.0) as client:
+        for lcode in sorted(league_codes):
+            apif_id = league_id_by_code.get(lcode)
+            if not apif_id:
+                continue
+            cache_key = f"apif_injuries_{lcode}_{today_str}"
+            cached = db.query(ApiCache).filter(ApiCache.cache_key == cache_key).first()
+            raw_list: list[dict[str, Any]] | None = None
+            if cached:
+                exp = cached.expires_at
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                if exp > now:
+                    try:
+                        raw_list = json.loads(cached.payload_json or "[]")
+                        used_any = True
+                    except Exception:
+                        raw_list = None
+
+            if raw_list is None:
+                try:
+                    resp = await client.get(
+                        "https://v3.football.api-sports.io/injuries",
+                        headers={"x-apisports-key": apif_key},
+                        params={"league": apif_id, "season": season, "date": today_str},
+                    )
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        raw_list = body.get("response") or []
+                        used_any = True
+                        exp_at = now + timedelta(hours=6)
+                        if cached:
+                            cached.payload_json = json.dumps(raw_list[:150], ensure_ascii=False)
+                            cached.fetched_at = now
+                            cached.expires_at = exp_at
+                        else:
+                            db.add(ApiCache(
+                                cache_key=cache_key,
+                                source="api_football",
+                                payload_json=json.dumps(raw_list[:150], ensure_ascii=False),
+                                fetched_at=now,
+                                expires_at=exp_at,
+                            ))
+                        db.commit()
+                except Exception as exc:
+                    logger.debug("API-Football injuries %s saltato: %s", lcode, exc)
+                    continue
+
+            for entry in (raw_list or []):
+                team_name = str(((entry.get("team") or {}).get("name")) or "").strip()
+                player_name = str(((entry.get("player") or {}).get("name")) or "").strip()
+                reason = str(((entry.get("player") or {}).get("reason")) or ((entry.get("player") or {}).get("type")) or "indisponibile").strip()
+                if not team_name or not player_name:
+                    continue
+                tkey = _norm_team_key(team_name)
+                arr = injuries_by_team.setdefault(tkey, [])
+                txt = f"{player_name} ({reason})"
+                if txt not in arr and len(arr) < 5:
+                    arr.append(txt)
+
+    return injuries_by_team, used_any
+
+
+async def _enrich_news_and_injuries_for_matches(
+    db: Session,
+    analyzed: list[dict[str, Any]],
+    news_map: dict[int, str],
+    user: User | None = None,
+) -> tuple[dict[int, str], dict[str, list[str]], dict[str, Any]]:
+    """
+    Arricchisce automaticamente le partite con:
+    - lanci RSS freschi (infortuni, squalifiche, formazioni) se non è presente un riassunto AI già in cache;
+    - infortuni/squalifiche da API-Football se la chiave è configurata.
+    """
+    enriched_news = dict(news_map)
+    rss_matches = 0
+    try:
+        all_rss = await _fetch_all_rss_items_cached()
+    except Exception:
+        all_rss = []
+
+    if all_rss:
+        for a in analyzed:
+            mid = int(a["id"])
+            if enriched_news.get(mid):
+                rss_matches += 1
+                continue
+            ht = a["home_team"]
+            at = a["away_team"]
+            h_toks = [t.lower() for t in re.split(r"\s+", ht) if len(t) >= 4] or [ht.lower()]
+            a_toks = [t.lower() for t in re.split(r"\s+", at) if len(t) >= 4] or [at.lower()]
+            hits: list[tuple[int, str]] = []
+            for it in all_rss:
+                hay = it.get("_haystack") or ""
+                if any(tok in hay for tok in h_toks + a_toks):
+                    rel = 2 if any(kw in hay for kw in INJURY_KEYWORDS) else 1
+                    hits.append((rel, f"[{it['source']}] {it['title']}"))
+            if hits:
+                hits.sort(key=lambda x: x[0], reverse=True)
+                enriched_news[mid] = " | ".join(t for _, t in hits[:3])[:340]
+                rss_matches += 1
+    else:
+        rss_matches = sum(1 for a in analyzed if enriched_news.get(int(a["id"])))
+
+    league_codes = {str(a.get("league_code") or "") for a in analyzed if a.get("league_code")}
+    injuries_map, injuries_api_used = await _fetch_api_football_injuries_map(db, league_codes, user=user)
+    return enriched_news, injuries_map, {
+        "rss_matches": rss_matches,
+        "injuries_api_used": injuries_api_used,
+    }
 
 
 def _enforce_max_five_lines(text: str) -> str:
@@ -1166,6 +1412,927 @@ async def _ensure_btts_for_ai_scope(
         return {"status": "error", "fetched_matches": 0, "cached_matches": 0}
 
 
+def _compute_league_standings_index(
+    all_team_stats: list[TeamStats],
+) -> dict[str, list[dict[str, Any]]]:
+    """Costruisce la classifica per ogni campionato a partire da TeamStats."""
+    by_league: dict[str, list[TeamStats]] = {}
+    for row in all_team_stats:
+        by_league.setdefault(row.league_code, []).append(row)
+
+    standings_by_league: dict[str, list[dict[str, Any]]] = {}
+    for lcode, rows in by_league.items():
+        # Deduplica eventuali stagioni multiple tenendo la più aggiornata
+        latest_by_team: dict[str, TeamStats] = {}
+        for r in rows:
+            key = _norm_team_key(r.team_name)
+            prev = latest_by_team.get(key)
+            if prev is None or (r.played_home + r.played_away) >= (prev.played_home + prev.played_away):
+                latest_by_team[key] = r
+        ordered = sorted(
+            latest_by_team.values(),
+            key=lambda r: (
+                int(r.points or 0),
+                (int(r.goals_for_home or 0) + int(r.goals_for_away or 0))
+                - (int(r.goals_against_home or 0) + int(r.goals_against_away or 0)),
+                int(r.goals_for_home or 0) + int(r.goals_for_away or 0),
+            ),
+            reverse=True,
+        )
+        total_teams = len(ordered)
+        top_pts = int(ordered[0].points or 0) if ordered else 0
+        top4_pts = int(ordered[min(3, total_teams - 1)].points or 0) if ordered else 0
+        bottom3_pts = int(ordered[max(0, total_teams - 3)].points or 0) if ordered else 0
+
+        table: list[dict[str, Any]] = []
+        for idx, r in enumerate(ordered, start=1):
+            pts = int(r.points or 0)
+            gf = int(r.goals_for_home or 0) + int(r.goals_for_away or 0)
+            ga = int(r.goals_against_home or 0) + int(r.goals_against_away or 0)
+            if total_teams >= 8:
+                if idx <= 4 or (top4_pts - pts) <= 3:
+                    obiettivo = "vertice/Champions"
+                elif idx <= 7:
+                    obiettivo = "zona Europa"
+                elif idx >= total_teams - 3 or (pts - bottom3_pts) <= 3:
+                    obiettivo = "lotta salvezza"
+                else:
+                    obiettivo = "metà classifica"
+            else:
+                obiettivo = "alta classifica" if idx <= max(1, total_teams // 2) else "bassa classifica"
+            table.append({
+                "team_name": r.team_name,
+                "team_key": _norm_team_key(r.team_name),
+                "rank": idx,
+                "total_teams": total_teams,
+                "points": pts,
+                "goal_diff": gf - ga,
+                "pts_from_top": pts - top_pts,
+                "pts_from_top4": pts - top4_pts,
+                "pts_from_bottom3": pts - bottom3_pts,
+                "obiettivo": obiettivo,
+            })
+        standings_by_league[lcode] = table
+    return standings_by_league
+
+
+def _find_standing_entry(
+    standings_by_league: dict[str, list[dict[str, Any]]],
+    league_code: str,
+    team_name: str,
+) -> dict[str, Any] | None:
+    table = standings_by_league.get(league_code) or []
+    for row in table:
+        if _team_matches_name(row["team_name"], team_name):
+            return {
+                "pos": f"{row['rank']}/{row['total_teams']}",
+                "punti": row["points"],
+                "diff_reti": row["goal_diff"],
+                "distacco_vetta": row["pts_from_top"],
+                "distacco_top4": row["pts_from_top4"],
+                "margine_salvezza": row["pts_from_bottom3"],
+                "obiettivo": row["obiettivo"],
+            }
+    return None
+
+
+def _compute_h2h_and_recent_trends(
+    db: Session,
+    analyzed: list[dict[str, Any]],
+) -> tuple[dict[int, dict[str, Any]], dict[tuple[int, str], dict[str, Any]], dict[int, dict[str, Any]]]:
+    """
+    Calcola da HistoricalMatch e Match nel DB:
+    - scontri diretti (H2H) recenti per ciascuna partita;
+    - trend ultime 5 partite (gol fatti/subiti, % Over 2.5, % Gol/BTTS, Clean Sheet);
+    - calendario / giorni di riposo (affaticamento pre/post match).
+    """
+    hist_rows = (
+        db.query(HistoricalMatch)
+        .order_by(HistoricalMatch.match_date.desc())
+        .limit(1200)
+        .all()
+    )
+    all_db_matches = db.query(Match).order_by(Match.commence_time.asc()).all()
+
+    # Unifica risultati passati (HistoricalMatch + Match FINISHED con score)
+    past_results: list[dict[str, Any]] = []
+    for h in hist_rows:
+        dt = h.match_date
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        past_results.append({
+            "date": dt,
+            "home": h.home_team,
+            "away": h.away_team,
+            "hg": int(h.home_goals),
+            "ag": int(h.away_goals),
+        })
+    for m in all_db_matches:
+        if (m.status or "").upper() == "FINISHED" and m.home_score is not None and m.away_score is not None:
+            dt = m.commence_time
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            past_results.append({
+                "date": dt,
+                "home": m.home_team,
+                "away": m.away_team,
+                "hg": int(m.home_score),
+                "ag": int(m.away_score),
+            })
+    past_results.sort(key=lambda r: r["date"], reverse=True)
+
+    h2h_by_mid: dict[int, dict[str, Any]] = {}
+    recent_by_mid_side: dict[tuple[int, str], dict[str, Any]] = {}
+    fatigue_by_mid: dict[int, dict[str, Any]] = {}
+
+    for a in analyzed:
+        mid = int(a["id"])
+        ht = a["home_team"]
+        at = a["away_team"]
+        try:
+            kickoff = datetime.fromisoformat(str(a["commence_time"]).replace("Z", "+00:00"))
+            if kickoff.tzinfo is None:
+                kickoff = kickoff.replace(tzinfo=timezone.utc)
+        except Exception:
+            kickoff = datetime.now(timezone.utc)
+
+        # 1) H2H (ultimi 5 precedenti tra le due squadre)
+        h2h_games: list[dict[str, Any]] = []
+        for r in past_results:
+            if r["date"] >= kickoff:
+                continue
+            same_order = _team_matches_name(r["home"], ht) and _team_matches_name(r["away"], at)
+            rev_order = _team_matches_name(r["home"], at) and _team_matches_name(r["away"], ht)
+            if same_order or rev_order:
+                h2h_games.append({**r, "_same_order": same_order})
+                if len(h2h_games) >= 5:
+                    break
+        if h2h_games:
+            home_w = 0
+            draws = 0
+            away_w = 0
+            tot_goals = 0
+            scores: list[str] = []
+            for g in h2h_games:
+                tot_goals += g["hg"] + g["ag"]
+                if g["_same_order"]:
+                    scores.append(f"{g['hg']}-{g['ag']}")
+                    if g["hg"] > g["ag"]:
+                        home_w += 1
+                    elif g["hg"] == g["ag"]:
+                        draws += 1
+                    else:
+                        away_w += 1
+                else:
+                    scores.append(f"{g['ag']}-{g['hg']}*")
+                    if g["ag"] > g["hg"]:
+                        home_w += 1
+                    elif g["ag"] == g["hg"]:
+                        draws += 1
+                    else:
+                        away_w += 1
+            h2h_by_mid[mid] = {
+                "precedenti": len(h2h_games),
+                "vittorie_casa": home_w,
+                "pareggi": draws,
+                "vittorie_trasferta": away_w,
+                "media_gol": round(tot_goals / len(h2h_games), 2),
+                "ultimi_risultati": scores,
+            }
+
+        # 2) Trend ultime 5 partite (gol fatti/subiti, % Over 2.5, % BTTS, Clean Sheet)
+        for side_label, team_name in (("casa", ht), ("trasferta", at)):
+            team_recent: list[tuple[int, int]] = []
+            for r in past_results:
+                if r["date"] >= kickoff:
+                    continue
+                if _team_matches_name(r["home"], team_name):
+                    team_recent.append((r["hg"], r["ag"]))
+                elif _team_matches_name(r["away"], team_name):
+                    team_recent.append((r["ag"], r["hg"]))
+                if len(team_recent) >= 5:
+                    break
+            if team_recent:
+                n = len(team_recent)
+                gf_avg = round(sum(gf for gf, _ in team_recent) / n, 2)
+                ga_avg = round(sum(ga for _, ga in team_recent) / n, 2)
+                ov25_pct = round(sum(1 for gf, ga in team_recent if gf + ga >= 3) / n * 100.0, 0)
+                btts_pct = round(sum(1 for gf, ga in team_recent if gf >= 1 and ga >= 1) / n * 100.0, 0)
+                cs = sum(1 for _, ga in team_recent if ga == 0)
+                recent_by_mid_side[(mid, side_label)] = {
+                    "gare": n,
+                    "media_gf": gf_avg,
+                    "media_gs": ga_avg,
+                    "over25_pct": int(ov25_pct),
+                    "btts_pct": int(btts_pct),
+                    "clean_sheet": cs,
+                }
+
+        # 3) Calendario / giorni di riposo (da Match schedulati/finiti + HistoricalMatch)
+        def _team_rest_info(team_name: str) -> dict[str, Any] | None:
+            prev_dt: datetime | None = None
+            next_dt: datetime | None = None
+            for m in all_db_matches:
+                if m.id == mid:
+                    continue
+                if not (_team_matches_name(m.home_team, team_name) or _team_matches_name(m.away_team, team_name)):
+                    continue
+                mdt = m.commence_time
+                if mdt.tzinfo is None:
+                    mdt = mdt.replace(tzinfo=timezone.utc)
+                delta_days = (kickoff - mdt).total_seconds() / 86400.0
+                if 0.5 <= delta_days <= 21.0:
+                    if prev_dt is None or mdt > prev_dt:
+                        prev_dt = mdt
+                elif -21.0 <= delta_days <= -0.5:
+                    if next_dt is None or mdt < next_dt:
+                        next_dt = mdt
+            if prev_dt is None:
+                for r in past_results:
+                    delta_days = (kickoff - r["date"]).total_seconds() / 86400.0
+                    if 0.5 <= delta_days <= 21.0 and (
+                        _team_matches_name(r["home"], team_name) or _team_matches_name(r["away"], team_name)
+                    ):
+                        prev_dt = r["date"]
+                        break
+            if prev_dt is None and next_dt is None:
+                return None
+            days_prev = round((kickoff - prev_dt).total_seconds() / 86400.0, 1) if prev_dt else None
+            days_next = round((next_dt - kickoff).total_seconds() / 86400.0, 1) if next_dt else None
+            tight = bool((days_prev is not None and days_prev <= 4.0) or (days_next is not None and days_next <= 4.0))
+            return {
+                "giorni_riposo": days_prev,
+                "giorni_prossima_gara": days_next,
+                "calendario_fitto": tight,
+            }
+
+        h_rest = _team_rest_info(ht)
+        a_rest = _team_rest_info(at)
+        if h_rest or a_rest:
+            fatigue_by_mid[mid] = {"casa": h_rest, "trasferta": a_rest}
+
+    return h2h_by_mid, recent_by_mid_side, fatigue_by_mid
+
+
+def _build_rich_match_dossier(
+    db: Session,
+    analyzed: list[dict[str, Any]],
+    news_map: dict[int, str],
+    injuries_map: dict[str, list[str]],
+    profile: str,
+    bankroll: float,
+    explicit_ids: list[int],
+    effective_max: int,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[tuple[int, str, str], dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
+]:
+    """
+    Costruisce il dossier arricchito per l'AI, il lookup delle opzioni reali quotate
+    e la baseline deterministica Poisson (usata sia per confronto sia come fallback locale).
+    """
+    all_team_stats = db.query(TeamStats).all()
+    standings_by_league = _compute_league_standings_index(all_team_stats)
+    h2h_by_mid, recent_by_mid_side, fatigue_by_mid = _compute_h2h_and_recent_trends(db, analyzed)
+
+    match_by_id: dict[int, dict[str, Any]] = {}
+    option_lookup: dict[tuple[int, str, str], dict[str, Any]] = {}
+    dossier: list[dict[str, Any]] = []
+    poisson_candidates: list[dict[str, Any]] = []
+
+    standings_hits = 0
+    h2h_hits = 0
+    fatigue_hits = 0
+    derby_hits = 0
+
+    for a in analyzed:
+        mid = int(a["id"])
+        match_by_id[mid] = a
+        match_label = f"{a['home_team']} - {a['away_team']}"
+        movements_by_key = {(mv["market"], mv["selection"]): mv for mv in a.get("movements", [])}
+
+        # Costruisci mercati quotati reali + option_lookup + candidati Poisson
+        markets_dossier: dict[str, list[dict[str, Any]]] = {}
+        vb_by_key = {(vb["market"], vb["selection"]): vb for vb in a.get("value_bets", [])}
+
+        for mkt_code in ("1X2", "OU25", "BTTS"):
+            p_sels = a["poisson"]["markets"].get(mkt_code, {})
+            mkt_data = a["markets"].get(mkt_code, {})
+            cons_map = mkt_data.get("consensus", {})
+            avg_margin = mkt_data.get("avg_margin_pct", 0.0)
+            mkt_rows: list[dict[str, Any]] = []
+            for sel, p_info in p_sels.items():
+                if sel not in cons_map:
+                    continue
+                c = cons_map[sel]
+                prob = float(p_info["prob"])
+                prob_pct = round(prob * 100.0, 2)
+                best_odd = round(float(c["best_odds"]), 2)
+                avg_odd = round(float(c.get("avg_odds", best_odd)), 2)
+                spread_pct = round(float(c.get("odds_spread_pct", 0.0)), 2)
+                bm_count = int(c.get("bookmaker_count", 1))
+                edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
+                kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
+                kelly_q_pct = round(max(0.0, kelly_full * 0.25) * 100.0, 2)
+                mv = movements_by_key.get((mkt_code, sel))
+                vb_match = vb_by_key.get((mkt_code, sel))
+                if vb_match:
+                    conf_score = int(vb_match["confidence_score"])
+                    conf_label = vb_match["confidence"]
+                else:
+                    conf_score = int(min(95, max(30, round(prob_pct * 0.7 + max(0.0, edge_pct) * 3.5 + 15))))
+                    conf_label = (
+                        "Alto"
+                        if (edge_pct >= 5.0 and prob_pct >= 45.0)
+                        else ("Medio" if (edge_pct >= 1.5 or (prob >= 0.55 and edge_pct >= -1.5)) else "Basso")
+                    )
+                stake_pct, stake_units, stake_amount = _compute_stake_sizing(kelly_q_pct, profile, bankroll)
+
+                opt_info = {
+                    "match_id": mid,
+                    "league_name": a["league_name"],
+                    "match_label": match_label,
+                    "commence_time": a["commence_time"],
+                    "market": mkt_code,
+                    "selection": sel,
+                    "best_odds": best_odd,
+                    "best_bookmaker": c["best_bookmaker"],
+                    "model_prob_pct": prob_pct,
+                    "model_fair_odds": p_info["fair_odds"],
+                    "market_fair_prob_pct": c["fair_prob_pct"],
+                    "edge_pct": edge_pct,
+                    "confidence": conf_label,
+                    "confidence_score": conf_score,
+                    "kelly_quarter_pct": kelly_q_pct,
+                    "suggested_stake_pct": stake_pct,
+                    "suggested_stake_units": stake_units,
+                    "suggested_stake_amount": stake_amount,
+                    "movement": (
+                        {
+                            "opening_avg_odds": mv["opening_avg_odds"],
+                            "current_avg_odds": mv["current_avg_odds"],
+                            "pct_change": mv["pct_change"],
+                            "direction": mv["direction"],
+                        }
+                        if mv
+                        else None
+                    ),
+                    "cached_news": news_map.get(mid),
+                }
+                option_lookup[(mid, mkt_code, sel)] = opt_info
+                mkt_rows.append({
+                    "esito": sel,
+                    "prob_poisson_pct": prob_pct,
+                    "prob_mercato_fair_pct": c["fair_prob_pct"],
+                    "miglior_quota": best_odd,
+                    "quota_media": avg_odd,
+                    "spread_vs_media_pct": spread_pct,
+                    "bookmaker": c["best_bookmaker"],
+                    "num_bookmaker": bm_count,
+                    "aggio_medio_pct": avg_margin,
+                    "edge_pct": edge_pct,
+                })
+
+                # Ranking per baseline Poisson / fallback locale
+                if profile == "PRUDENTE":
+                    in_band = 1.25 <= best_odd <= 2.25 and prob_pct >= 44.0 and edge_pct >= 0.0
+                    score = (prob_pct * 1.15) + (conf_score * 0.85) + (edge_pct * 2.2) - max(0.0, best_odd - 2.2) * 18.0
+                elif profile == "AGGRESSIVO":
+                    in_band = best_odd >= 1.95 and edge_pct >= 3.0
+                    score = (edge_pct * 3.8) + (best_odd * 11.0) + (conf_score * 0.4)
+                else:
+                    in_band = 1.45 <= best_odd <= 3.15 and edge_pct >= 2.0
+                    score = (edge_pct * 2.8) + (conf_score * 0.85) + (prob_pct * 0.55)
+                if in_band:
+                    score += 25.0
+                if mv and mv.get("direction") == "CALO":
+                    score += 6.0
+                if vb_match or explicit_ids or (prob >= 0.45 and edge_pct >= -2.5):
+                    poisson_candidates.append({**opt_info, "_score": score, "_in_band": in_band})
+            if mkt_rows:
+                markets_dossier[mkt_code] = mkt_rows
+
+        # Classifica e motivazioni
+        h_stand = _find_standing_entry(standings_by_league, a["league_code"], a["home_team"])
+        a_stand = _find_standing_entry(standings_by_league, a["league_code"], a["away_team"])
+        if h_stand or a_stand:
+            standings_hits += 1
+
+        # Spaccato casa / trasferta
+        hs = a.get("home_stats") or {}
+        as_ = a.get("away_stats") or {}
+        ph = int(hs.get("played_home", 0))
+        pa = int(as_.get("played_away", 0))
+        home_split = (
+            {
+                "gare_casa": ph,
+                "media_gf_casa": round(float(hs.get("goals_for_home", 0)) / ph, 2),
+                "media_gs_casa": round(float(hs.get("goals_against_home", 0)) / ph, 2),
+            }
+            if ph > 0
+            else None
+        )
+        away_split = (
+            {
+                "gare_trasferta": pa,
+                "media_gf_trasferta": round(float(as_.get("goals_for_away", 0)) / pa, 2),
+                "media_gs_trasferta": round(float(as_.get("goals_against_away", 0)) / pa, 2),
+            }
+            if pa > 0
+            else None
+        )
+
+        # Mercati derivati di copertura (1X, X2, Over 1.5, Under 3.5, DNB)
+        derived = a["poisson"].get("derived_markets") or {}
+        coverage_probs: dict[str, float] = {}
+        if derived.get("DC"):
+            coverage_probs["1X_pct"] = derived["DC"]["1X"]["prob_pct"]
+            coverage_probs["X2_pct"] = derived["DC"]["X2"]["prob_pct"]
+        if derived.get("OU15"):
+            coverage_probs["Over15_pct"] = derived["OU15"]["Over 1.5"]["prob_pct"]
+        if derived.get("OU35"):
+            coverage_probs["Under35_pct"] = derived["OU35"]["Under 3.5"]["prob_pct"]
+        if derived.get("DNB"):
+            coverage_probs["1_DNB_pct"] = derived["DNB"]["1 DNB"]["prob_pct"]
+            coverage_probs["2_DNB_pct"] = derived["DNB"]["2 DNB"]["prob_pct"]
+
+        # Infortuni API-Football per casa/trasferta
+        h_inj = injuries_map.get(_norm_team_key(a["home_team"])) or []
+        a_inj = injuries_map.get(_norm_team_key(a["away_team"])) or []
+        injuries_block = None
+        if h_inj or a_inj:
+            injuries_block = {"casa": h_inj, "trasferta": a_inj}
+
+        h2h_info = h2h_by_mid.get(mid)
+        if h2h_info:
+            h2h_hits += 1
+        fatigue_info = fatigue_by_mid.get(mid)
+        if fatigue_info:
+            fatigue_hits += 1
+        is_derby = _is_derby_match(a["home_team"], a["away_team"])
+        if is_derby:
+            derby_hits += 1
+
+        recent_block = None
+        r_home = recent_by_mid_side.get((mid, "casa"))
+        r_away = recent_by_mid_side.get((mid, "trasferta"))
+        if r_home or r_away:
+            recent_block = {"casa": r_home, "trasferta": r_away}
+
+        entry_dossier: dict[str, Any] = {
+            "match_id": mid,
+            "partita": match_label,
+            "campionato": a["league_name"],
+            "orario": a["commence_time"][:16],
+            "is_derby": is_derby,
+            "campione_gare_min": a.get("sample_games", min(ph, pa)),
+            "forma": {"casa": a.get("home_form", ""), "trasferta": a.get("away_form", "")},
+            "gol_attesi_poisson": {
+                "casa": a["poisson"]["lambda_home"],
+                "trasferta": a["poisson"]["lambda_away"],
+            },
+            "top_risultati_esatti": [
+                f"{ts['score']} ({ts['probability']}%)" for ts in (a["poisson"].get("top_scores") or [])[:4]
+            ],
+            "mercati_copertura_poisson": coverage_probs,
+            "mercati": markets_dossier,
+            "movimenti_quote": [
+                {
+                    "mercato": mv["market"],
+                    "esito": mv["selection"],
+                    "apertura": mv["opening_avg_odds"],
+                    "attuale": mv["current_avg_odds"],
+                    "variazione_pct": mv["pct_change"],
+                    "direzione": mv["direction"],
+                }
+                for mv in a.get("movements", [])[:4]
+            ],
+        }
+        if h_stand or a_stand:
+            entry_dossier["classifica"] = {"casa": h_stand, "trasferta": a_stand}
+        if home_split or away_split:
+            entry_dossier["rendimento_casa_trasferta"] = {"casa": home_split, "trasferta": away_split}
+        if recent_block:
+            entry_dossier["trend_ultime_5"] = recent_block
+        if h2h_info:
+            entry_dossier["scontri_diretti_h2h"] = h2h_info
+        if fatigue_info:
+            entry_dossier["calendario_e_riposo"] = fatigue_info
+        if news_map.get(mid):
+            entry_dossier["notizie_rss"] = news_map[mid][:340]
+        if injuries_block:
+            entry_dossier["infortuni_api"] = injuries_block
+
+        dossier.append(entry_dossier)
+
+    # Calcola baseline deterministica Poisson (max 1 per partita)
+    poisson_candidates.sort(key=lambda c: (c["_in_band"], c["_score"]), reverse=True)
+    poisson_baseline: list[dict[str, Any]] = []
+    used_p_matches: set[int] = set()
+    for c in poisson_candidates:
+        if c["match_id"] in used_p_matches:
+            continue
+        used_p_matches.add(c["match_id"])
+        clean_p = {k: v for k, v in c.items() if not k.startswith("_")}
+        clean_p["rationale"] = _build_local_pick_rationale(clean_p)
+        poisson_baseline.append(clean_p)
+        if len(poisson_baseline) >= effective_max:
+            break
+
+    context_signals = {
+        "matches_in_dossier": len(dossier),
+        "standings_used": standings_hits > 0,
+        "h2h_matches": h2h_hits,
+        "fatigue_matches": fatigue_hits,
+        "derbies_detected": derby_hits,
+    }
+    return dossier, match_by_id, option_lookup, poisson_baseline, context_signals
+
+
+def _build_active_ai_prompt(
+    username: str,
+    profile: str,
+    bankroll: float,
+    dossier: list[dict[str, Any]],
+    effective_max: int,
+    explicit_ids: list[int],
+    bet_mode: str = "SINGOLE",
+    include_risk_warning: bool = True,
+) -> str:
+    """Costruisce il prompt strutturato per la scelta attiva AI (usato da Consigli AI e Confronta AI)."""
+    profile_rules = {
+        "PRUDENTE": (
+            "privilegia alta probabilità reale (stima AI >= 48%), quote contenute (~1.25–2.25) e bassa varianza; "
+            "evita giocate con trap_risk Alto, derby imprevedibili o partite con forti dubbi di formazione; "
+            "verifica la solidità anche tramite 'mercati_copertura_poisson' (1X/X2/Over 1.5) e preferisci dichiarare PASSA "
+            "(in passed_matches) sulle partite troppo incerte anziché forzare un pronostico debole"
+        ),
+        "BILANCIATO": (
+            "cerca il miglior equilibrio tra stima probabilistica AI, valore matematico (edge %), classifica/motivazioni, "
+            "forma recente, H2H, spread tra bookmaker e movimenti quote (fascia indicativa ~1.45–3.15); "
+            "scarta in passed_matches eventuali value bet 'trappola' contraddette da assenze, fatica o quota in forte rialzo"
+        ),
+        "AGGRESSIVO": (
+            "punta su quote più alte (>= 1.90) ed edge interessanti dove almeno due segnali concreti "
+            "(forma recente, classifica, H2H, spread bookmaker, calo quota o news) supportano uno scenario tattico credibile, "
+            "accettando maggiore varianza ma evitando giocate prive di logica"
+        ),
+    }[profile]
+
+    if bet_mode == "MULTIPLA":
+        if explicit_ids:
+            selection_rule = (
+                f"Modalità MULTIPLA: analizza le {len(dossier)} partite selezionate dall'utente. "
+                f"Inserisci in 'picks' le gambe coerenti col profilo {profile} (idealmente 2–{len(dossier)} selezioni, max 1 per partita) "
+                f"ed elenca in 'passed_matches' eventuali partite troppo rischiose/trappola che consigli di togliere dalla multipla."
+            )
+        else:
+            selection_rule = (
+                f"Modalità MULTIPLA: scegli autonomamente da 2 a {effective_max} selezioni coerenti dal dossier "
+                f"(massimo 1 giocata per partita, evitando gare con trap_risk Alto) per costruire una multipla sensata "
+                f"e segnala in 'passed_matches' le eventuali trappole scartate."
+            )
+    else:
+        if explicit_ids:
+            selection_rule = (
+                f"Analizza ESATTAMENTE le {len(dossier)} partite selezionate dall'utente (massimo 1 giocata per partita): "
+                f"per ciascuna partita scegli il mercato/esito migliore in 'picks' OPPURE, se è una trappola o troppo incerta "
+                f"per il profilo {profile}, inseriscila esplicitamente in 'passed_matches' spiegando perché conviene PASSARE (NO BET)."
+            )
+        else:
+            selection_rule = (
+                f"Scegli autonomamente fino a {effective_max} giocate migliori dal dossier (massimo 1 per partita). "
+                f"Se alcune partite sembrano trappole o troppo incerte per il profilo {profile}, scartale e segnalale in 'passed_matches' "
+                f"(meglio qualche giocata solida in meno che forzare un pronostico poco realistico)."
+            )
+
+    available_market_codes = sorted({mkt for d in dossier for mkt in d.get("mercati", {}).keys()})
+    markets_hint = " | ".join(available_market_codes) if available_market_codes else "1X2 | OU25"
+    allowed_sels: list[str] = []
+    if "1X2" in available_market_codes:
+        allowed_sels.extend(["1", "X", "2"])
+    if "OU25" in available_market_codes:
+        allowed_sels.extend(["Over 2.5", "Under 2.5"])
+    if "BTTS" in available_market_codes:
+        allowed_sels.extend(["Gol", "NoGol"])
+    sels_hint = " | ".join(allowed_sels) if allowed_sels else "1 | X | 2 | Over 2.5 | Under 2.5"
+
+    summary_key = "strategy_summary" if include_risk_warning else "overall_view"
+    risk_line = (
+        '\n  "risk_warning": "1 breve frase di gestione del rischio e gioco responsabile",'
+        if include_risk_warning
+        else ""
+    )
+
+    return f"""Agisci come analista calcistico senior e selettore attivo per Calcio Lab.
+Utente: {username} | Profilo: {profile} ({profile_rules}).
+Modalità: {bet_mode} | Bankroll di riferimento: {bankroll}€.
+{selection_rule}
+
+METODO DI RAGIONAMENTO OBBLIGATORIO (prima di emettere ogni pronostico):
+1. NON copiare ciecamente l'edge più alto di Poisson: Poisson guarda solo le medie gol stagionali.
+2. Integra TUTTI i segnali del dossier: classifica e motivazioni, spaccato casa/trasferta, trend ultime 5 gare, scontri diretti (H2H), calendario/riposo (fatica/turnover), flag derby, top risultati esatti, spread tra bookmaker, movimenti quote, notizie RSS e infortuni.
+3. Stima una TUA probabilità realistica ('ai_prob_pct') spiegando brevemente in 'delta_vs_poisson' perché alzi, abbassi o confermi la stima Poisson.
+4. Valuta se la quota nasconde una trappola ('trap_risk': Basso / Medio / Alto) e indica concretamente pro e rischi.
+5. Usa ESCLUSIVAMENTE match_id, mercati ({markets_hint}) ed esiti ({sels_hint}) presenti dentro "mercati" di quella partita nel dossier JSON. NON inventare mai quote, partite, mercati non quotati o assenze non presenti nei dati.
+
+DOSSIER PARTITE ARRICCHITO (JSON):
+{json.dumps(dossier, ensure_ascii=False)}
+
+Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) con questa struttura esatta:
+{{
+  "{summary_key}": "2-3 frasi concrete in italiano che riassumono la lettura complessiva, il criterio seguito e i segnali decisivi",{risk_line}
+  "picks": [
+    {{
+      "match_id": 123,
+      "market": "{markets_hint}",
+      "selection": "{sels_hint}",
+      "ai_prob_pct": 58.0,
+      "delta_vs_poisson": "es. -4% per turno europeo ravvicinato e dubbio in attacco",
+      "trap_risk": "Basso | Medio | Alto",
+      "key_factors_pro": ["fattore concreto 1 dai dati", "fattore concreto 2 dai dati"],
+      "key_factors_contra": ["rischio concreto 1"],
+      "confidence": "Alto | Medio | Basso",
+      "stake_units": 1.5,
+      "rationale": "2 frasi concrete in italiano che spiegano perché hai scelto proprio questo esito rispetto alle alternative"
+    }}
+  ],
+  "passed_matches": [
+    {{
+      "match_id": 456,
+      "trap_risk": "Alto",
+      "reason": "1 frase concreta sul perché consigli NO BET / PASSA su questa partita"
+    }}
+  ]
+}}"""
+
+
+def _clamp_profile_stake(
+    stake_units_raw: Any,
+    profile: str,
+    bankroll: float,
+    fallback_units: float,
+    trap_risk: str | None = None,
+) -> tuple[float, float, float]:
+    """Normalizza e vincola lo stake suggerito dall'AI entro i limiti del profilo di rischio."""
+    bounds = {
+        "PRUDENTE": {"min_pct": 0.5, "max_pct": 2.5},
+        "BILANCIATO": {"min_pct": 1.0, "max_pct": 4.5},
+        "AGGRESSIVO": {"min_pct": 1.5, "max_pct": 7.0},
+    }[profile]
+    try:
+        su = float(stake_units_raw)
+    except Exception:
+        su = float(fallback_units)
+    if trap_risk == "Alto":
+        su = min(su, 1.5 if profile != "PRUDENTE" else 1.0)
+    su = round(max(0.5, min(5.0, su)), 1)
+    stake_pct = round(max(bounds["min_pct"], min(bounds["max_pct"], su)), 2)
+    stake_units = round(max(0.5, min(5.0, round(stake_pct * 2.0) / 2.0)), 1)
+    stake_amt = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * stake_pct / 100.0), 2)
+    return stake_pct, stake_units, stake_amt
+
+
+def _parse_and_validate_ai_decision(
+    raw_text: str,
+    match_by_id: dict[int, dict[str, Any]],
+    option_lookup: dict[tuple[int, str, str], dict[str, Any]],
+    profile: str,
+    bankroll: float,
+    effective_max: int,
+) -> dict[str, Any]:
+    """
+    Estrae, valida e normalizza la decisione strutturata dell'AI:
+    - verifica ogni (match_id, market, selection) contro le quote reali nel DB;
+    - estrae ai_prob_pct, ai_edge_pct, delta_vs_poisson, trap_risk, pro/contro;
+    - riconosce e valida eventuali partite scartate (NO BET / PASSA).
+    """
+    parsed = _extract_json_object(raw_text)
+    summary = str(
+        parsed.get("strategy_summary")
+        or parsed.get("overall_view")
+        or parsed.get("sintesi")
+        or ""
+    ).strip()
+    risk_warning = str(parsed.get("risk_warning") or "").strip()
+
+    def _resolve_mid(item: dict[str, Any]) -> int | None:
+        mid: int | None = None
+        raw_mid = item.get("match_id") if item.get("match_id") is not None else item.get("id")
+        if raw_mid is not None:
+            try:
+                mid = int(raw_mid)
+            except Exception:
+                m_num = re.search(r"\d+", str(raw_mid))
+                if m_num:
+                    mid = int(m_num.group(0))
+        if mid not in match_by_id:
+            p_lbl = str(item.get("partita") or item.get("match_label") or item.get("match") or "").lower()
+            if p_lbl:
+                for cand_id, cand_m in match_by_id.items():
+                    if cand_m["home_team"].lower() in p_lbl and cand_m["away_team"].lower() in p_lbl:
+                        mid = cand_id
+                        break
+        if mid not in match_by_id and len(match_by_id) == 1:
+            mid = next(iter(match_by_id.keys()))
+        return mid if (mid is not None and mid in match_by_id) else None
+
+    def _clean_factors(val: Any) -> list[str]:
+        if isinstance(val, list):
+            return [str(x).strip()[:160] for x in val if str(x).strip()][:3]
+        if isinstance(val, str) and val.strip():
+            return [val.strip()[:160]]
+        return []
+
+    def _clean_trap(val: Any) -> str | None:
+        t = str(val or "").strip().capitalize()
+        return t if t in ("Basso", "Medio", "Alto") else None
+
+    raw_picks = None
+    for list_key in ("picks", "pronostici", "recommendations", "selections", "giocate", "bets"):
+        if isinstance(parsed.get(list_key), list):
+            raw_picks = parsed[list_key]
+            break
+    if raw_picks is None:
+        if any(k in parsed for k in ("market", "mercato", "selection", "esito")):
+            raw_picks = [parsed]
+        else:
+            raw_picks = []
+
+    validated_picks: list[dict[str, Any]] = []
+    passed_matches: list[dict[str, Any]] = []
+    seen_pick_mids: set[int] = set()
+    seen_pass_mids: set[int] = set()
+
+    pass_tokens = {"passa", "pass", "no bet", "nobet", "no_bet", "skip", "salta", "nessuna", "nessun esito", "evita"}
+
+    for rp in raw_picks:
+        if not isinstance(rp, dict):
+            continue
+        mid = _resolve_mid(rp)
+        if mid is None or mid in seen_pick_mids:
+            continue
+        m_obj = match_by_id[mid]
+        raw_mkt = str(rp.get("market") or rp.get("mercato") or "")
+        raw_sel = str(
+            rp.get("selection")
+            or rp.get("esito")
+            or rp.get("pick")
+            or rp.get("segno")
+            or rp.get("outcome")
+            or ""
+        )
+        if raw_sel.strip().lower() in pass_tokens or raw_mkt.strip().lower() in pass_tokens:
+            if mid not in seen_pass_mids:
+                seen_pass_mids.add(mid)
+                passed_matches.append({
+                    "match_id": mid,
+                    "match_label": f"{m_obj['home_team']} - {m_obj['away_team']}",
+                    "league_name": m_obj["league_name"],
+                    "trap_risk": _clean_trap(rp.get("trap_risk")) or "Alto",
+                    "reason": str(rp.get("rationale") or rp.get("reason") or "Partita troppo incerta per il profilo scelto.").strip()[:260],
+                })
+            continue
+
+        mkt_norm, sel_norm = _normalize_market_selection(
+            raw_mkt,
+            raw_sel,
+            home_team=m_obj.get("home_team", ""),
+            away_team=m_obj.get("away_team", ""),
+        )
+        opt = option_lookup.get((mid, mkt_norm, sel_norm))
+        if not opt:
+            for (k_mid, _, k_sel), val in option_lookup.items():
+                if k_mid == mid and k_sel.lower() == sel_norm.lower():
+                    opt = val
+                    break
+        if not opt:
+            continue
+
+        seen_pick_mids.add(mid)
+        trap_risk = _clean_trap(rp.get("trap_risk"))
+        conf_raw = str(rp.get("confidence") or rp.get("fiducia") or "").strip().capitalize()
+        conf = conf_raw if conf_raw in ("Alto", "Medio", "Basso") else opt["confidence"]
+
+        ai_prob_pct: float | None = None
+        ai_edge_pct: float | None = None
+        raw_ai_prob = rp.get("ai_prob_pct") if rp.get("ai_prob_pct") is not None else rp.get("prob_ai_pct")
+        if raw_ai_prob is not None:
+            try:
+                val_p = float(str(raw_ai_prob).replace("%", "").replace(",", ".").strip())
+                if 0.0 < val_p <= 1.0:
+                    val_p *= 100.0
+                if 3.0 <= val_p <= 97.0:
+                    ai_prob_pct = round(val_p, 1)
+                    ai_edge_pct = round(((ai_prob_pct / 100.0) * float(opt["best_odds"]) - 1.0) * 100.0, 2)
+            except Exception:
+                ai_prob_pct = None
+
+        delta_vs_poisson = str(rp.get("delta_vs_poisson") or rp.get("poisson_adjustment") or "").strip()[:200] or None
+        key_pro = _clean_factors(rp.get("key_factors_pro") or rp.get("pro"))
+        key_contra = _clean_factors(rp.get("key_factors_contra") or rp.get("contro") or rp.get("risks"))
+
+        su_raw = rp.get("stake_units") if rp.get("stake_units") is not None else rp.get("stake", opt["suggested_stake_units"])
+        stake_pct, stake_units, stake_amt = _clamp_profile_stake(
+            su_raw, profile, bankroll, opt["suggested_stake_units"], trap_risk=trap_risk
+        )
+        rationale = (
+            str(
+                rp.get("rationale")
+                or rp.get("motivazione")
+                or rp.get("spiegazione")
+                or rp.get("motivo")
+                or ""
+            ).strip()
+            or _build_local_pick_rationale(opt)
+        )
+
+        validated_picks.append({
+            **{k: v for k, v in opt.items() if not k.startswith("_") and k != "cached_news"},
+            "confidence": conf,
+            "suggested_stake_units": stake_units,
+            "suggested_stake_pct": stake_pct,
+            "suggested_stake_amount": stake_amt,
+            "ai_prob_pct": ai_prob_pct,
+            "ai_edge_pct": ai_edge_pct,
+            "delta_vs_poisson": delta_vs_poisson,
+            "trap_risk": trap_risk,
+            "key_factors_pro": key_pro,
+            "key_factors_contra": key_contra,
+            "rationale": rationale,
+        })
+        if len(validated_picks) >= effective_max:
+            break
+
+    raw_passed = parsed.get("passed_matches") or parsed.get("scartate") or parsed.get("no_bet") or []
+    if isinstance(raw_passed, list):
+        for pm in raw_passed:
+            if not isinstance(pm, dict):
+                continue
+            mid = _resolve_mid(pm)
+            if mid is None or mid in seen_pick_mids or mid in seen_pass_mids:
+                continue
+            m_obj = match_by_id[mid]
+            reason = str(pm.get("reason") or pm.get("motivazione") or pm.get("rationale") or "").strip()
+            if not reason:
+                reason = "Partita scartata dall'AI per rischio elevato o assenza di valore reale."
+            seen_pass_mids.add(mid)
+            passed_matches.append({
+                "match_id": mid,
+                "match_label": f"{m_obj['home_team']} - {m_obj['away_team']}",
+                "league_name": m_obj["league_name"],
+                "trap_risk": _clean_trap(pm.get("trap_risk")) or "Medio",
+                "reason": reason[:260],
+            })
+
+    return {
+        "summary": summary,
+        "risk_warning": risk_warning,
+        "picks": validated_picks,
+        "passed_matches": passed_matches,
+        "raw_picks_preview": str(raw_picks)[:300],
+    }
+
+
+def _compute_accumulator_summary(
+    selected: list[dict[str, Any]],
+    bankroll: float,
+) -> dict[str, Any] | None:
+    if len(selected) < 2:
+        return None
+    comb_odds = 1.0
+    comb_prob = 1.0
+    comb_ai_prob = 1.0
+    has_ai_probs = all(p.get("ai_prob_pct") is not None for p in selected)
+    for p in selected:
+        comb_odds *= float(p["best_odds"])
+        comb_prob *= float(p["model_prob_pct"]) / 100.0
+        if has_ai_probs:
+            comb_ai_prob *= float(p["ai_prob_pct"]) / 100.0
+    eff_prob = comb_ai_prob if has_ai_probs else comb_prob
+    comb_ev_edge = (eff_prob * comb_odds - 1.0) * 100.0
+    kelly_acc = ((comb_odds - 1.0) * eff_prob - (1.0 - eff_prob)) / max(comb_odds - 1.0, 0.01)
+    acc_pct = round(max(0.5, min(2.5, max(0.0, kelly_acc * 0.25) * 100.0)), 2)
+    acc_units = round(max(0.5, min(2.5, round(acc_pct * 2.0) / 2.0)), 1)
+    acc_amount = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * acc_pct / 100.0), 2)
+    out: dict[str, Any] = {
+        "legs_count": len(selected),
+        "combined_odds": round(comb_odds, 2),
+        "combined_model_prob_pct": round(comb_prob * 100.0, 2),
+        "combined_edge_pct": round(comb_ev_edge, 2),
+        "suggested_stake_pct": acc_pct,
+        "suggested_stake_units": acc_units,
+        "suggested_stake_amount": acc_amount,
+        "potential_return": round(acc_amount * comb_odds, 2),
+    }
+    if has_ai_probs:
+        out["combined_ai_prob_pct"] = round(comb_ai_prob * 100.0, 2)
+    return out
+
+
 async def generate_bet_recommendations(
     db: Session,
     user: User,
@@ -1189,190 +2356,6 @@ async def generate_bet_recommendations(
     explicit_ids = [int(mid) for mid in (match_ids or [])][:10]
     effective_max = len(explicit_ids) if explicit_ids else max_picks
 
-    if include_btts:
-        await _ensure_btts_for_ai_scope(
-            db, user=user, league_name=league_name, explicit_ids=explicit_ids, max_auto=max(effective_max, 5)
-        )
-
-    analyzed, news_map, available_leagues = _collect_upcoming_analyses(
-        db, limit=30, league_name=league_name, match_ids=explicit_ids or None
-    )
-
-    # Costruisci pool candidati (max 1 selezione migliore per partita per evitare correlazioni)
-    candidates: list[dict[str, Any]] = []
-    for a in analyzed:
-        match_label = f"{a['home_team']} - {a['away_team']}"
-        movements_by_key = {
-            (mv["market"], mv["selection"]): mv for mv in a.get("movements", [])
-        }
-        pool: list[dict[str, Any]] = list(a.get("value_bets", []))
-
-        # Se mancano value bet pure (o la partita è stata scelta manualmente dall'utente),
-        # aggiungi le selezioni migliori disponibili dai mercati con quote
-        if not pool:
-            fallback_items: list[dict[str, Any]] = []
-            for mkt_code, sels in a["poisson"]["markets"].items():
-                cons_map = a["markets"].get(mkt_code, {}).get("consensus", {})
-                for sel, p_info in sels.items():
-                    if sel not in cons_map:
-                        continue
-                    c = cons_map[sel]
-                    prob = float(p_info["prob"])
-                    best_odd = float(c["best_odds"])
-                    edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
-                    kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
-                    item = {
-                        "market": mkt_code,
-                        "selection": sel,
-                        "model_prob_pct": round(prob * 100.0, 2),
-                        "model_fair_odds": p_info["fair_odds"],
-                        "market_fair_prob_pct": c["fair_prob_pct"],
-                        "market_fair_odds": c["fair_odds"],
-                        "best_odds": best_odd,
-                        "best_bookmaker": c["best_bookmaker"],
-                        "ev_product": round(prob * best_odd, 4),
-                        "edge_pct": edge_pct,
-                        "confidence": "Medio" if prob >= 0.55 and edge_pct >= -1.5 else "Basso",
-                        "confidence_score": 58 if prob >= 0.55 and edge_pct >= -1.5 else 40,
-                        "kelly_quarter_pct": round(max(0.0, kelly_full * 0.25) * 100.0, 2),
-                    }
-                    if explicit_ids or (prob >= 0.48 and edge_pct >= -2.5):
-                        fallback_items.append(item)
-            if fallback_items:
-                fallback_items.sort(key=lambda x: (x["edge_pct"], x["model_prob_pct"]), reverse=True)
-                pool.extend(fallback_items[:3])
-
-        for vb in pool:
-            odds = float(vb["best_odds"])
-            prob_pct = float(vb["model_prob_pct"])
-            edge_pct = float(vb["edge_pct"])
-            conf_score = float(vb["confidence_score"])
-
-            if profile == "PRUDENTE":
-                in_band = 1.25 <= odds <= 2.25 and prob_pct >= 44.0 and edge_pct >= 0.0
-                score = (prob_pct * 1.15) + (conf_score * 0.85) + (edge_pct * 2.2) - max(0.0, odds - 2.2) * 18.0
-            elif profile == "AGGRESSIVO":
-                in_band = odds >= 1.95 and edge_pct >= 3.0
-                score = (edge_pct * 3.8) + (odds * 11.0) + (conf_score * 0.4)
-            else:  # BILANCIATO
-                in_band = 1.45 <= odds <= 3.15 and edge_pct >= 2.0
-                score = (edge_pct * 2.8) + (conf_score * 0.85) + (prob_pct * 0.55)
-
-            if in_band:
-                score += 25.0
-
-            mv = movements_by_key.get((vb["market"], vb["selection"]))
-            if mv and mv.get("direction") == "CALO":
-                score += 6.0
-
-            stake_pct, stake_units, stake_amount = _compute_stake_sizing(
-                float(vb["kelly_quarter_pct"]), profile, bankroll
-            )
-
-            candidates.append({
-                "match_id": a["id"],
-                "league_name": a["league_name"],
-                "match_label": match_label,
-                "commence_time": a["commence_time"],
-                "market": vb["market"],
-                "selection": vb["selection"],
-                "best_odds": round(odds, 2),
-                "best_bookmaker": vb["best_bookmaker"],
-                "model_prob_pct": prob_pct,
-                "model_fair_odds": vb["model_fair_odds"],
-                "market_fair_prob_pct": vb["market_fair_prob_pct"],
-                "edge_pct": edge_pct,
-                "confidence": vb["confidence"],
-                "confidence_score": int(conf_score),
-                "kelly_quarter_pct": float(vb["kelly_quarter_pct"]),
-                "suggested_stake_pct": stake_pct,
-                "suggested_stake_units": stake_units,
-                "suggested_stake_amount": stake_amount,
-                "movement": (
-                    {
-                        "opening_avg_odds": mv["opening_avg_odds"],
-                        "current_avg_odds": mv["current_avg_odds"],
-                        "pct_change": mv["pct_change"],
-                        "direction": mv["direction"],
-                    }
-                    if mv
-                    else None
-                ),
-                "cached_news": news_map.get(a["id"]),
-                "_rank_score": score,
-                "_in_band": in_band,
-            })
-
-    candidates.sort(key=lambda c: (c["_in_band"], c["_rank_score"]), reverse=True)
-
-    # Seleziona massimo 1 giocata per partita
-    selected: list[dict[str, Any]] = []
-    used_matches: set[int] = set()
-    for c in candidates:
-        if c["match_id"] in used_matches:
-            continue
-        used_matches.add(c["match_id"])
-        selected.append(c)
-        if len(selected) >= effective_max:
-            break
-
-    accumulator: dict[str, Any] | None = None
-    if mode == "MULTIPLA" and len(selected) >= 2:
-        comb_odds = 1.0
-        comb_prob = 1.0
-        for p in selected:
-            comb_odds *= p["best_odds"]
-            comb_prob *= p["model_prob_pct"] / 100.0
-        comb_ev_edge = (comb_prob * comb_odds - 1.0) * 100.0
-        kelly_acc = ((comb_odds - 1.0) * comb_prob - (1.0 - comb_prob)) / max(comb_odds - 1.0, 0.01)
-        acc_pct = round(max(0.5, min(2.5, max(0.0, kelly_acc * 0.25) * 100.0)), 2)
-        acc_units = round(max(0.5, min(2.5, round(acc_pct * 2.0) / 2.0)), 1)
-        acc_amount = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * acc_pct / 100.0), 2)
-        accumulator = {
-            "legs_count": len(selected),
-            "combined_odds": round(comb_odds, 2),
-            "combined_model_prob_pct": round(comb_prob * 100.0, 2),
-            "combined_edge_pct": round(comb_ev_edge, 2),
-            "suggested_stake_pct": acc_pct,
-            "suggested_stake_units": acc_units,
-            "suggested_stake_amount": acc_amount,
-            "potential_return": round(acc_amount * comb_odds, 2),
-        }
-
-    # Prepara motivazioni locali di default
-    for p in selected:
-        p["rationale"] = _build_local_pick_rationale(p)
-
-    profile_desc = {
-        "PRUDENTE": "profilo Prudente (priorità a probabilità più alte, quote contenute e volatilità ridotta)",
-        "BILANCIATO": "profilo Bilanciato (equilibrio tra edge positivo, solidità statistica e quota)",
-        "AGGRESSIVO": "profilo Aggressivo (ricerca di edge elevati e quote più alte con maggiore varianza)",
-    }[profile]
-
-    if not selected:
-        strategy_summary = (
-            "Nessuna partita disponibile rispetta i filtri selezionati al momento. "
-            "Prova a rimuovere il filtro campionato o sincronizzare nuove partite."
-        )
-    elif mode == "MULTIPLA" and accumulator:
-        strategy_summary = (
-            f"Multipla da {accumulator['legs_count']} selezioni costruita con {profile_desc}: "
-            f"quota totale {accumulator['combined_odds']} (probabilità stimata Poisson {accumulator['combined_model_prob_pct']}%, "
-            f"edge combinato {accumulator['combined_edge_pct']:+.1f}%). Stake prudente suggerito: {accumulator['suggested_stake_amount']}€ ({accumulator['suggested_stake_units']}u)."
-        )
-    else:
-        avg_edge = round(sum(p["edge_pct"] for p in selected) / len(selected), 2)
-        strategy_summary = (
-            f"Selezionate {len(selected)} giocate singole con {profile_desc}, "
-            f"edge medio +{avg_edge}% rispetto alle migliori quote ADM disponibili e gestione stake tramite Kelly frazionario."
-        )
-
-    risk_warning = (
-        "Gioca responsabilmente (18+, bookmaker ADM): anche con edge matematico positivo la varianza sul singolo evento resta alta; "
-        "non superare il budget prefissato."
-    )
-
-    provider_used = "motore-statistico-locale"
     forced_prov = (provider_override or "").strip().lower()
     if forced_prov not in ("gemini", "openrouter", "deepseek", "openai"):
         forced_prov = ""
@@ -1382,78 +2365,129 @@ async def generate_bet_recommendations(
         if not avail_providers:
             lbl = PROVIDER_DISPLAY_LABELS.get(forced_prov, forced_prov)
             raise RuntimeError(f"Il provider '{lbl}' non è configurato nelle Impostazioni.")
-    if avail_providers and selected:
+
+    if include_btts:
+        await _ensure_btts_for_ai_scope(
+            db, user=user, league_name=league_name, explicit_ids=explicit_ids, max_auto=max(effective_max, 5)
+        )
+
+    dossier_limit = 14 if avail_providers else 30
+    analyzed, news_map, available_leagues = _collect_upcoming_analyses(
+        db, limit=dossier_limit, league_name=league_name, match_ids=explicit_ids or None
+    )
+
+    injuries_map: dict[str, list[str]] = {}
+    news_signals: dict[str, Any] = {"rss_matches": sum(1 for a in analyzed if news_map.get(int(a["id"]))), "injuries_api_used": False}
+    if avail_providers and analyzed:
+        news_map, injuries_map, news_signals = await _enrich_news_and_injuries_for_matches(
+            db, analyzed, news_map, user=user
+        )
+
+    dossier, match_by_id, option_lookup, poisson_selected, dossier_signals = _build_rich_match_dossier(
+        db=db,
+        analyzed=analyzed,
+        news_map=news_map,
+        injuries_map=injuries_map,
+        profile=profile,
+        bankroll=bankroll,
+        explicit_ids=explicit_ids,
+        effective_max=effective_max,
+    )
+    context_signals = {**dossier_signals, **news_signals}
+
+    # Selezione di default dal motore statistico locale (fallback garantito se AI assente o fallisce)
+    selected: list[dict[str, Any]] = [
+        {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
+        for p in poisson_selected
+    ]
+    passed_matches: list[dict[str, Any]] = []
+    selection_mode = "local_fallback"
+
+    profile_desc = {
+        "PRUDENTE": "profilo Prudente (priorità a probabilità più alte, quote contenute e volatilità ridotta)",
+        "BILANCIATO": "profilo Bilanciato (equilibrio tra edge positivo, solidità statistica e quota)",
+        "AGGRESSIVO": "profilo Aggressivo (ricerca di edge elevati e quote più alte con maggiore varianza)",
+    }[profile]
+
+    strategy_summary = ""
+    risk_warning = (
+        "Gioca responsabilmente (18+, bookmaker ADM): anche con edge matematico positivo la varianza sul singolo evento resta alta; "
+        "non superare il budget prefissato."
+    )
+    provider_used = "motore-statistico-locale"
+
+    if avail_providers and dossier:
         _check_and_log_ai_call(db, user, "RECOMMENDATIONS", avail_providers[0]["provider"])
-        compact_picks = [
-            {
-                "match_id": p["match_id"],
-                "partita": p["match_label"],
-                "campionato": p["league_name"],
-                "mercato": p["market"],
-                "esito": p["selection"],
-                "miglior_quota": p["best_odds"],
-                "bookmaker": p["best_bookmaker"],
-                "prob_poisson_pct": p["model_prob_pct"],
-                "prob_mercato_fair_pct": p["market_fair_prob_pct"],
-                "edge_pct": p["edge_pct"],
-                "fiducia": p["confidence"],
-                "stake_suggerito_euro": p["suggested_stake_amount"],
-                "stake_unita": p["suggested_stake_units"],
-                "movimento_quota": p["movement"],
-                "notizie_cache": (p["cached_news"][:260] if p.get("cached_news") else None),
-            }
-            for p in selected
-        ]
-        llm_prompt = f"""L'utente {user.username} ha richiesto consigli sulle giocate con:
-- Profilo rischio: {profile}
-- Modalità: {mode}
-- Bankroll di riferimento: {bankroll}€
-
-GIOCATE GIÀ SELEZIONATE E VERIFICATE DAL MODELLO POISSON/DE-VIG (NON cambiare numeri o quote):
-{json.dumps(compact_picks, ensure_ascii=False)}
-{f"RIEPILOGO MULTIPLA: {json.dumps(accumulator, ensure_ascii=False)}" if accumulator else ""}
-
-COMPITO:
-Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa struttura esatta:
-{{
-  "strategy_summary": "2-3 frasi chiare in italiano che riassumono la strategia e il valore complessivo delle giocate selezionate",
-  "risk_warning": "1 breve frase di gestione del rischio e gioco responsabile",
-  "pick_rationales": [
-    {{"match_id": 123, "rationale": "1-2 frasi concrete in italiano che spiegano perché questa giocata ha valore citando edge, probabilità, bookmaker e (se presenti) movimento quote o news"}}
-  ]
-}}"""
+        llm_prompt = _build_active_ai_prompt(
+            username=user.username,
+            profile=profile,
+            bankroll=bankroll,
+            dossier=dossier,
+            effective_max=effective_max,
+            explicit_ids=explicit_ids,
+            bet_mode=mode,
+            include_risk_warning=True,
+        )
         try:
             raw, used_label = await _call_llm_with_fallback(
                 ADVISORY_SYSTEM_PROMPT,
                 llm_prompt,
                 user=user,
                 provider_override=forced_prov or None,
+                expect_json=True,
             )
-            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, dict):
-                if parsed.get("strategy_summary"):
-                    strategy_summary = str(parsed["strategy_summary"]).strip()
-                if parsed.get("risk_warning"):
-                    risk_warning = str(parsed["risk_warning"]).strip()
-                rat_map = {
-                    int(item["match_id"]): str(item["rationale"]).strip()
-                    for item in parsed.get("pick_rationales", [])
-                    if isinstance(item, dict) and item.get("match_id") is not None and item.get("rationale")
-                }
-                for p in selected:
-                    if p["match_id"] in rat_map:
-                        p["rationale"] = rat_map[p["match_id"]]
+            decision = _parse_and_validate_ai_decision(
+                raw_text=raw,
+                match_by_id=match_by_id,
+                option_lookup=option_lookup,
+                profile=profile,
+                bankroll=bankroll,
+                effective_max=effective_max,
+            )
+            if decision["picks"] or decision["passed_matches"]:
+                selected = decision["picks"]
+                passed_matches = decision["passed_matches"]
+                if decision["summary"]:
+                    strategy_summary = decision["summary"]
+                if decision["risk_warning"]:
+                    risk_warning = decision["risk_warning"]
                 provider_used = used_label
+                selection_mode = "ai_active"
+            else:
+                logger.warning(
+                    "Consigli AI scelta attiva: 0 pick validi e 0 pass; uso fallback statistico locale. Preview=%s",
+                    decision["raw_picks_preview"],
+                )
+                provider_used = "motore-statistico-locale-fallback"
         except Exception as exc:
             logger.warning("Fallback consigli AI locale dopo errore LLM: %s", exc)
             provider_used = "motore-statistico-locale-fallback"
 
-    # Rimuovi campi interni prima della risposta
-    clean_picks = []
-    for p in selected:
-        item = {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
-        clean_picks.append(item)
+    accumulator = _compute_accumulator_summary(selected, bankroll) if mode == "MULTIPLA" else None
+
+    if not strategy_summary:
+        if not selected and passed_matches:
+            strategy_summary = (
+                f"Con {profile_desc} l'AI ha scelto di NON forzare giocate ({len(passed_matches)} partite scartate come NO BET "
+                f"per rischio trappola o incertezza troppo alta). Controlla le motivazioni nella sezione partite scartate."
+            )
+        elif not selected:
+            strategy_summary = (
+                "Nessuna partita disponibile rispetta i filtri selezionati al momento. "
+                "Prova a rimuovere il filtro campionato o sincronizzare nuove partite."
+            )
+        elif mode == "MULTIPLA" and accumulator:
+            strategy_summary = (
+                f"Multipla da {accumulator['legs_count']} selezioni costruita con {profile_desc}: "
+                f"quota totale {accumulator['combined_odds']} (probabilità stimata Poisson {accumulator['combined_model_prob_pct']}%, "
+                f"edge combinato {accumulator['combined_edge_pct']:+.1f}%). Stake prudente suggerito: {accumulator['suggested_stake_amount']}€ ({accumulator['suggested_stake_units']}u)."
+            )
+        else:
+            avg_edge = round(sum(p["edge_pct"] for p in selected) / len(selected), 2)
+            strategy_summary = (
+                f"Selezionate {len(selected)} giocate singole con {profile_desc}, "
+                f"edge medio {avg_edge:+.2f}% rispetto alle migliori quote ADM disponibili e gestione stake tramite Kelly frazionario."
+            )
 
     result_payload = {
         "risk_profile": profile,
@@ -1462,18 +2496,21 @@ Rispondi SOLO con un oggetto JSON valido (senza markdown extra) con questa strut
         "league_filter": league_name or "ALL",
         "strategy_summary": strategy_summary,
         "risk_warning": risk_warning,
-        "picks": clean_picks,
+        "picks": selected,
+        "passed_matches": passed_matches,
+        "selection_mode": selection_mode,
+        "context_signals": context_signals,
         "accumulator": accumulator,
         "available_leagues": available_leagues,
         "provider": provider_used,
     }
-    picks_word = "giocata" if len(clean_picks) == 1 else "giocate"
+    picks_word = "giocata" if len(selected) == 1 else "giocate"
     lg_suffix = f" • {league_name}" if league_name and league_name.upper() != "ALL" else ""
     hist = save_ai_history(
         db=db,
         user=user,
         kind="RECOMMENDATIONS",
-        title=f"Consigli {profile} • {mode} ({len(clean_picks)} {picks_word}){lg_suffix}",
+        title=f"Consigli {profile} • {mode} ({len(selected)} {picks_word}){lg_suffix}",
         request_data={
             "risk_profile": profile,
             "bet_mode": mode,
@@ -1537,7 +2574,12 @@ async def chat_with_assistant(
                 "partita": f"{a['home_team']} - {a['away_team']}",
                 "campionato": a["league_name"],
                 "orario": a["commence_time"][:16],
+                "is_derby": _is_derby_match(a["home_team"], a["away_team"]),
+                "forma": {"casa": a.get("home_form", ""), "trasferta": a.get("away_form", "")},
                 "gol_attesi": {"casa": a["poisson"]["lambda_home"], "trasferta": a["poisson"]["lambda_away"]},
+                "top_risultati_esatti": [
+                    f"{ts['score']} ({ts['probability']}%)" for ts in (a["poisson"].get("top_scores") or [])[:3]
+                ],
                 "poisson_1x2": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["1X2"].items()},
                 "poisson_ou25": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["OU25"].items()},
                 "poisson_btts": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["BTTS"].items()},
@@ -1858,9 +2900,10 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
   "notes": "breve nota opzionale"
 }}"""
         try:
-            raw, used_label = await _call_llm_with_fallback(ADVISORY_SYSTEM_PROMPT, prompt, user=user)
-            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-            parsed = json.loads(cleaned)
+            raw, used_label = await _call_llm_with_fallback(
+                ADVISORY_SYSTEM_PROMPT, prompt, user=user, expect_json=True
+            )
+            parsed = _extract_json_object(raw)
             provider_used = used_label
         except Exception as exc:
             logger.warning("Fallback parser testo schedina: %s", exc)
@@ -1928,9 +2971,9 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
         image_bytes=image_bytes,
         image_mime=content_type or "image/jpeg",
         user=user,
+        expect_json=True,
     )
-    cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-    parsed = json.loads(cleaned)
+    parsed = _extract_json_object(raw)
     hist = save_ai_history(
         db=db,
         user=user,
@@ -1955,23 +2998,68 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
     }
 
 
+def _sanitize_json_candidate(raw_slice: str) -> str:
+    """Escapa caratteri di controllo grezzi dentro stringhe JSON e rimuove virgole finali spurie."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in raw_slice:
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == '"':
+                out.append(ch)
+                in_str = False
+                continue
+            code = ord(ch)
+            if ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif code < 0x20:
+                out.append(" ")
+            else:
+                out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+            out.append(ch)
+    s = "".join(out)
+    # Rimuovi eventuali trailing commas prima di } o ]
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    """Estrae un oggetto JSON anche se l'LLM aggiunge testo o code-fence attorno."""
+    """Estrae un oggetto JSON anche se l'LLM aggiunge testo, code-fence o caratteri di controllo non escapati."""
     text = (raw or "").strip()
     cleaned = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
-    try:
-        obj = json.loads(cleaned)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
+    candidates: list[str] = [cleaned]
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
-        obj = json.loads(cleaned[start : end + 1])
-        if isinstance(obj, dict):
-            return obj
-    raise ValueError("Risposta AI non in formato JSON valido.")
+        sliced = cleaned[start : end + 1]
+        if sliced != cleaned:
+            candidates.append(sliced)
+
+    last_err: Exception | None = None
+    for cand in candidates:
+        for attempt in (cand, _sanitize_json_candidate(cand)):
+            try:
+                obj = json.loads(attempt, strict=False)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception as exc:
+                last_err = exc
+    raise ValueError(f"Risposta AI non in formato JSON valido ({last_err or 'parse error'}).")
 
 
 def _normalize_market_selection(
@@ -2080,135 +3168,9 @@ async def compare_ai_predictions(
             "poisson_baseline": [],
             "results": [],
             "consensus_by_match": [],
+            "context_signals": {},
             "quota": get_ai_quota_status(db, user=user),
         }
-
-    # Costruisci lookup completo (match_id, market, selection) -> dati reali verificati
-    match_by_id: dict[int, dict[str, Any]] = {}
-    option_lookup: dict[tuple[int, str, str], dict[str, Any]] = {}
-    dossier: list[dict[str, Any]] = []
-    poisson_candidates: list[dict[str, Any]] = []
-
-    for a in analyzed:
-        mid = int(a["id"])
-        match_by_id[mid] = a
-        match_label = f"{a['home_team']} - {a['away_team']}"
-        movements_by_key = {(mv["market"], mv["selection"]): mv for mv in a.get("movements", [])}
-
-        markets_dossier: dict[str, list[dict[str, Any]]] = {}
-        for mkt_code in ("1X2", "OU25", "BTTS"):
-            p_sels = a["poisson"]["markets"].get(mkt_code, {})
-            cons_map = a["markets"].get(mkt_code, {}).get("consensus", {})
-            mkt_rows: list[dict[str, Any]] = []
-            for sel, p_info in p_sels.items():
-                if sel not in cons_map:
-                    continue
-                c = cons_map[sel]
-                prob = float(p_info["prob"])
-                prob_pct = round(prob * 100.0, 2)
-                best_odd = round(float(c["best_odds"]), 2)
-                edge_pct = round((prob * best_odd - 1.0) * 100.0, 2)
-                kelly_full = ((best_odd - 1.0) * prob - (1.0 - prob)) / max(best_odd - 1.0, 0.01)
-                kelly_q_pct = round(max(0.0, kelly_full * 0.25) * 100.0, 2)
-                mv = movements_by_key.get((mkt_code, sel))
-                conf_score = int(min(95, max(30, round(prob_pct * 0.7 + max(0.0, edge_pct) * 3.5 + 15))))
-                conf_label = "Alto" if (edge_pct >= 5.0 and prob_pct >= 45.0) else ("Medio" if edge_pct >= 1.5 else "Basso")
-                stake_pct, stake_units, stake_amount = _compute_stake_sizing(kelly_q_pct, profile, bankroll)
-
-                opt_info = {
-                    "match_id": mid,
-                    "league_name": a["league_name"],
-                    "match_label": match_label,
-                    "commence_time": a["commence_time"],
-                    "market": mkt_code,
-                    "selection": sel,
-                    "best_odds": best_odd,
-                    "best_bookmaker": c["best_bookmaker"],
-                    "model_prob_pct": prob_pct,
-                    "model_fair_odds": p_info["fair_odds"],
-                    "market_fair_prob_pct": c["fair_prob_pct"],
-                    "edge_pct": edge_pct,
-                    "confidence": conf_label,
-                    "confidence_score": conf_score,
-                    "kelly_quarter_pct": kelly_q_pct,
-                    "suggested_stake_pct": stake_pct,
-                    "suggested_stake_units": stake_units,
-                    "suggested_stake_amount": stake_amount,
-                    "movement": (
-                        {
-                            "opening_avg_odds": mv["opening_avg_odds"],
-                            "current_avg_odds": mv["current_avg_odds"],
-                            "pct_change": mv["pct_change"],
-                            "direction": mv["direction"],
-                        }
-                        if mv
-                        else None
-                    ),
-                }
-                option_lookup[(mid, mkt_code, sel)] = opt_info
-                mkt_rows.append({
-                    "esito": sel,
-                    "prob_poisson_pct": prob_pct,
-                    "prob_mercato_fair_pct": c["fair_prob_pct"],
-                    "miglior_quota": best_odd,
-                    "bookmaker": c["best_bookmaker"],
-                    "edge_pct": edge_pct,
-                })
-
-                # Ranking per baseline Poisson
-                if profile == "PRUDENTE":
-                    in_band = 1.25 <= best_odd <= 2.25 and prob_pct >= 44.0 and edge_pct >= 0.0
-                    score = (prob_pct * 1.15) + (conf_score * 0.85) + (edge_pct * 2.2) - max(0.0, best_odd - 2.2) * 18.0
-                elif profile == "AGGRESSIVO":
-                    in_band = best_odd >= 1.95 and edge_pct >= 3.0
-                    score = (edge_pct * 3.8) + (best_odd * 11.0) + (conf_score * 0.4)
-                else:
-                    in_band = 1.45 <= best_odd <= 3.15 and edge_pct >= 2.0
-                    score = (edge_pct * 2.8) + (conf_score * 0.85) + (prob_pct * 0.55)
-                if in_band:
-                    score += 25.0
-                if mv and mv.get("direction") == "CALO":
-                    score += 6.0
-                poisson_candidates.append({**opt_info, "_score": score, "_in_band": in_band})
-            if mkt_rows:
-                markets_dossier[mkt_code] = mkt_rows
-
-        dossier.append({
-            "match_id": mid,
-            "partita": match_label,
-            "campionato": a["league_name"],
-            "orario": a["commence_time"][:16],
-            "forma": {"casa": a.get("home_form", ""), "trasferta": a.get("away_form", "")},
-            "gol_attesi_poisson": {
-                "casa": a["poisson"]["lambda_home"],
-                "trasferta": a["poisson"]["lambda_away"],
-            },
-            "mercati": markets_dossier,
-            "movimenti_quote": [
-                {
-                    "mercato": mv["market"],
-                    "esito": mv["selection"],
-                    "variazione_pct": mv["pct_change"],
-                    "direzione": mv["direction"],
-                }
-                for mv in a.get("movements", [])[:3]
-            ],
-            "notizie_cache": (news_map[mid][:220] if mid in news_map else None),
-        })
-
-    # Calcola baseline deterministica Poisson (max 1 per partita)
-    poisson_candidates.sort(key=lambda c: (c["_in_band"], c["_score"]), reverse=True)
-    poisson_baseline: list[dict[str, Any]] = []
-    used_p_matches: set[int] = set()
-    for c in poisson_candidates:
-        if c["match_id"] in used_p_matches:
-            continue
-        used_p_matches.add(c["match_id"])
-        clean_p = {k: v for k, v in c.items() if not k.startswith("_")}
-        clean_p["rationale"] = _build_local_pick_rationale(clean_p)
-        poisson_baseline.append(clean_p)
-        if len(poisson_baseline) >= effective_max:
-            break
 
     target_providers = _resolve_target_providers(user, providers)
     if not target_providers:
@@ -2222,60 +3184,40 @@ async def compare_ai_predictions(
         raise RuntimeError(
             f"Quota giornaliera insufficiente: servono {len(target_providers)} chiamate per il confronto ma ne restano {quota_now['remaining_today']}. Aumenta il limite nelle Impostazioni o seleziona meno provider."
         )
+
+    news_map, injuries_map, news_signals = await _enrich_news_and_injuries_for_matches(
+        db, analyzed, news_map, user=user
+    )
+    dossier, match_by_id, option_lookup, poisson_baseline, dossier_signals = _build_rich_match_dossier(
+        db=db,
+        analyzed=analyzed,
+        news_map=news_map,
+        injuries_map=injuries_map,
+        profile=profile,
+        bankroll=bankroll,
+        explicit_ids=explicit_ids,
+        effective_max=effective_max,
+    )
+    poisson_baseline = [
+        {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
+        for p in poisson_baseline
+    ]
+    context_signals = {**dossier_signals, **news_signals}
+
     for entry in target_providers:
         db.add(AiUsageLog(user_id=user.id, feature="COMPARE_PREDICTIONS", provider=entry["provider"]))
     db.commit()
 
-    profile_rules = {
-        "PRUDENTE": "privilegia alta probabilità e stabilità (quote ~1.25–2.25), evitando giocate troppo speculative",
-        "BILANCIATO": "cerca il miglior compromesso tra valore matematico (edge %), solidità statistica, forma e movimenti quote",
-        "AGGRESSIVO": "punta su quote più alte (>= 1.90) ed edge interessanti accettando maggiore varianza",
-    }[profile]
-
-    selection_rule = (
-        f"Devi formulare ESATTAMENTE 1 pronostico indipendente per ciascuna delle {len(dossier)} partite fornite."
-        if explicit_ids
-        else f"Scegli autonomamente le {effective_max} partite/giocate migliori dal dossier (massimo 1 giocata per partita)."
+    compare_prompt = _build_active_ai_prompt(
+        username=user.username,
+        profile=profile,
+        bankroll=bankroll,
+        dossier=dossier,
+        effective_max=effective_max,
+        explicit_ids=explicit_ids,
+        bet_mode="SINGOLE",
+        include_risk_warning=False,
     )
-
-    available_market_codes = sorted({mkt for d in dossier for mkt in d.get("mercati", {}).keys()})
-    markets_hint = " | ".join(available_market_codes) if available_market_codes else "1X2 | OU25"
-    allowed_sels: list[str] = []
-    if "1X2" in available_market_codes:
-        allowed_sels.extend(["1", "X", "2"])
-    if "OU25" in available_market_codes:
-        allowed_sels.extend(["Over 2.5", "Under 2.5"])
-    if "BTTS" in available_market_codes:
-        allowed_sels.extend(["Gol", "NoGol"])
-    sels_hint = " | ".join(allowed_sels) if allowed_sels else "1 | X | 2 | Over 2.5 | Under 2.5"
-
-    compare_prompt = f"""Agisci come analista calcistico indipendente per Calcio Lab.
-Profilo richiesto dall'utente ({user.username}): {profile} ({profile_rules}).
-Bankroll di riferimento: {bankroll}€.
-{selection_rule}
-
-IMPORTANTE:
-- Non limitarti a copiare ciecamente l'edge più alto: valuta nell'insieme forma recente, gol attesi Poisson, probabilità di mercato, movimenti delle quote e notizie.
-- Usa ESCLUSIVAMENTE match_id, mercati ({markets_hint}) ed esiti ({sels_hint}) realmente presenti dentro "mercati" di quella partita nel dossier JSON qui sotto.
-- NON inventare quote, mercati assenti (es. non proporre BTTS se non è presente in "mercati" della partita) o partite.
-
-DOSSIER PARTITE REALI (JSON):
-{json.dumps(dossier, ensure_ascii=False)}
-
-Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) con questa struttura esatta:
-{{
-  "overall_view": "2-3 frasi in italiano che sintetizzano la tua lettura personale e il criterio seguito",
-  "picks": [
-    {{
-      "match_id": 123,
-      "market": "{markets_hint}",
-      "selection": "{sels_hint}",
-      "confidence": "Alto | Medio | Basso",
-      "stake_units": 1.5,
-      "rationale": "2 frasi concrete in italiano che spiegano perché hai scelto proprio questo esito rispetto alle alternative"
-    }}
-  ]
-}}"""
 
     async def _run_one(entry: dict[str, str]) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -2290,121 +3232,27 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                 model_name,
                 ADVISORY_SYSTEM_PROMPT,
                 compare_prompt,
+                expect_json=True,
             )
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            parsed = _extract_json_object(raw)
-            overall_view = str(
-                parsed.get("overall_view")
-                or parsed.get("strategy_summary")
-                or parsed.get("sintesi")
-                or ""
-            ).strip()
-            raw_picks = None
-            for list_key in ("picks", "pronostici", "recommendations", "selections", "giocate", "bets"):
-                if isinstance(parsed.get(list_key), list):
-                    raw_picks = parsed[list_key]
-                    break
-            if raw_picks is None:
-                if any(k in parsed for k in ("market", "mercato", "selection", "esito")):
-                    raw_picks = [parsed]
-                else:
-                    raw_picks = []
+            decision = _parse_and_validate_ai_decision(
+                raw_text=raw,
+                match_by_id=match_by_id,
+                option_lookup=option_lookup,
+                profile=profile,
+                bankroll=bankroll,
+                effective_max=effective_max,
+            )
+            overall_view = decision["summary"]
+            validated_picks = decision["picks"]
+            passed_matches = decision["passed_matches"]
 
-            validated_picks: list[dict[str, Any]] = []
-            seen_mids: set[int] = set()
-            for rp in raw_picks:
-                if not isinstance(rp, dict):
-                    continue
-                mid: int | None = None
-                raw_mid = rp.get("match_id") if rp.get("match_id") is not None else rp.get("id")
-                if raw_mid is not None:
-                    try:
-                        mid = int(raw_mid)
-                    except Exception:
-                        m_num = re.search(r"\d+", str(raw_mid))
-                        if m_num:
-                            mid = int(m_num.group(0))
-                if mid not in match_by_id:
-                    # Prova a risolvere dal nome partita (es. "Roma - Torino")
-                    p_lbl = str(rp.get("partita") or rp.get("match_label") or rp.get("match") or "").lower()
-                    if p_lbl:
-                        for cand_id, cand_m in match_by_id.items():
-                            if (
-                                cand_m["home_team"].lower() in p_lbl
-                                and cand_m["away_team"].lower() in p_lbl
-                            ):
-                                mid = cand_id
-                                break
-                if mid not in match_by_id and len(match_by_id) == 1:
-                    mid = next(iter(match_by_id.keys()))
-                if mid is None or mid not in match_by_id or mid in seen_mids:
-                    continue
-
-                m_obj = match_by_id[mid]
-                raw_mkt = str(rp.get("market") or rp.get("mercato") or "")
-                raw_sel = str(
-                    rp.get("selection")
-                    or rp.get("esito")
-                    or rp.get("pick")
-                    or rp.get("segno")
-                    or rp.get("outcome")
-                    or ""
-                )
-                mkt_norm, sel_norm = _normalize_market_selection(
-                    raw_mkt,
-                    raw_sel,
-                    home_team=m_obj.get("home_team", ""),
-                    away_team=m_obj.get("away_team", ""),
-                )
-                opt = option_lookup.get((mid, mkt_norm, sel_norm))
-                if not opt:
-                    # Prova a trovare corrispondenza case-insensitive sullo stesso match
-                    for (k_mid, k_mkt, k_sel), val in option_lookup.items():
-                        if k_mid == mid and k_sel.lower() == sel_norm.lower():
-                            opt = val
-                            break
-                if not opt:
-                    continue
-                seen_mids.add(mid)
-
-                conf_raw = str(rp.get("confidence") or rp.get("fiducia") or "").strip().capitalize()
-                conf = conf_raw if conf_raw in ("Alto", "Medio", "Basso") else opt["confidence"]
-                try:
-                    su_val = rp.get("stake_units") if rp.get("stake_units") is not None else rp.get("stake", opt["suggested_stake_units"])
-                    su = float(su_val)
-                    su = round(max(0.5, min(5.0, su)), 1)
-                except Exception:
-                    su = opt["suggested_stake_units"]
-                stake_pct = round(max(0.5, min(7.0, su)), 2)
-                stake_amt = round(max(1.0 if bankroll >= 10 else 0.5, bankroll * stake_pct / 100.0), 2)
-                rationale = (
-                    str(
-                        rp.get("rationale")
-                        or rp.get("motivazione")
-                        or rp.get("spiegazione")
-                        or rp.get("motivo")
-                        or ""
-                    ).strip()
-                    or _build_local_pick_rationale(opt)
-                )
-
-                validated_picks.append({
-                    **opt,
-                    "confidence": conf,
-                    "suggested_stake_units": su,
-                    "suggested_stake_pct": stake_pct,
-                    "suggested_stake_amount": stake_amt,
-                    "rationale": rationale,
-                })
-                if len(validated_picks) >= effective_max:
-                    break
-
-            if not validated_picks:
+            if not validated_picks and not passed_matches:
                 logger.warning(
-                    "Confronto Multi-AI %s (%s): 0 pick validi. Raw picks=%s",
+                    "Confronto Multi-AI %s (%s): 0 pick validi e 0 pass. Raw picks=%s",
                     prov,
                     model_name,
-                    str(raw_picks)[:300],
+                    decision["raw_picks_preview"],
                 )
                 return {
                     "provider": prov,
@@ -2415,6 +3263,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                     "latency_ms": latency_ms,
                     "overall_view": overall_view,
                     "picks": [],
+                    "passed_matches": [],
                     "error": "L'AI ha proposto un mercato/esito non presente tra le quote reali del dossier (es. BTTS o Doppia Chance non quotati). Riprova.",
                 }
 
@@ -2427,6 +3276,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                 "latency_ms": latency_ms,
                 "overall_view": overall_view or f"Analisi generata da {label} ({model_name}).",
                 "picks": validated_picks,
+                "passed_matches": passed_matches,
                 "error": None,
             }
         except Exception as exc:
@@ -2441,6 +3291,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                 "latency_ms": latency_ms,
                 "overall_view": "",
                 "picks": [],
+                "passed_matches": [],
                 "error": str(exc)[:220],
             }
 
@@ -2460,6 +3311,11 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
             if mid not in seen_involved:
                 seen_involved.add(mid)
                 involved_mids.append(mid)
+        for pm in res.get("passed_matches", []):
+            mid = pm["match_id"]
+            if mid not in seen_involved:
+                seen_involved.add(mid)
+                involved_mids.append(mid)
     for pk in poisson_baseline:
         mid = pk["match_id"]
         if mid not in seen_involved:
@@ -2471,6 +3327,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
     for mid in involved_mids:
         m = match_by_id[mid]
         ai_picks_for_match: list[dict[str, Any]] = []
+        passed_by_provider: dict[str, str] = {}
         vote_counts: dict[tuple[str, str], int] = {}
         for r in results:
             if r["status"] != "ok":
@@ -2488,7 +3345,13 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                     "best_odds": found["best_odds"],
                     "edge_pct": found["edge_pct"],
                     "confidence": found["confidence"],
+                    "ai_prob_pct": found.get("ai_prob_pct"),
+                    "trap_risk": found.get("trap_risk"),
                 })
+            else:
+                found_pass = next((pm for pm in r.get("passed_matches", []) if pm["match_id"] == mid), None)
+                if found_pass:
+                    passed_by_provider[r["provider"]] = found_pass["reason"]
 
         top_choice = None
         agreement_level = "SINGOLA"
@@ -2528,6 +3391,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
                 else None
             ),
             "ai_picks": ai_picks_for_match,
+            "passed_by_provider": passed_by_provider,
             "agreement_level": agreement_level,
             "top_choice": top_choice,
             "responded_ais": ok_ai_count,
@@ -2557,6 +3421,7 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) c
         "poisson_baseline": poisson_baseline,
         "results": results,
         "consensus_by_match": consensus_by_match,
+        "context_signals": context_signals,
     }
 
     # Salva nello storico solo se almeno 1 AI ha risposto con successo (evita voci vuote/in errore)
@@ -2646,7 +3511,12 @@ async def compare_ai_chat(
                 "partita": f"{a['home_team']} - {a['away_team']}",
                 "campionato": a["league_name"],
                 "orario": a["commence_time"][:16],
+                "is_derby": _is_derby_match(a["home_team"], a["away_team"]),
+                "forma": {"casa": a.get("home_form", ""), "trasferta": a.get("away_form", "")},
                 "gol_attesi": {"casa": a["poisson"]["lambda_home"], "trasferta": a["poisson"]["lambda_away"]},
+                "top_risultati_esatti": [
+                    f"{ts['score']} ({ts['probability']}%)" for ts in (a["poisson"].get("top_scores") or [])[:3]
+                ],
                 "poisson_1x2": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["1X2"].items()},
                 "poisson_ou25": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["OU25"].items()},
                 "poisson_btts": {k: v["prob_pct"] for k, v in a["poisson"]["markets"]["BTTS"].items()},

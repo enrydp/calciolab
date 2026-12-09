@@ -92,7 +92,9 @@ def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
     p_home = 0.0
     p_draw = 0.0
     p_away = 0.0
+    p_over15 = 0.0
     p_over25 = 0.0
+    p_over35 = 0.0
     p_btts_yes = 0.0
     exact_scores: list[tuple[str, float]] = []
 
@@ -106,8 +108,12 @@ def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
             else:
                 p_away += p
 
+            if h + a >= 2:
+                p_over15 += p
             if h + a >= 3:
                 p_over25 += p
+            if h + a >= 4:
+                p_over35 += p
             if h >= 1 and a >= 1:
                 p_btts_yes += p
 
@@ -119,8 +125,16 @@ def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
         for s, p in exact_scores[:6]
     ]
 
+    p_under15 = max(0.0, 1.0 - p_over15)
     p_under25 = max(0.0, 1.0 - p_over25)
+    p_under35 = max(0.0, 1.0 - p_over35)
     p_btts_no = max(0.0, 1.0 - p_btts_yes)
+    p_1x = min(1.0, p_home + p_draw)
+    p_x2 = min(1.0, p_draw + p_away)
+    p_12 = min(1.0, p_home + p_away)
+    p_ha_sum = max(1e-6, p_home + p_away)
+    p_dnb_1 = p_home / p_ha_sum
+    p_dnb_2 = p_away / p_ha_sum
 
     def safe_fair(p: float) -> float:
         return round(1.0 / max(p, 0.005), 2)
@@ -141,6 +155,25 @@ def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
             "BTTS": {
                 "Gol": {"prob": round(p_btts_yes, 4), "prob_pct": round(p_btts_yes * 100, 2), "fair_odds": safe_fair(p_btts_yes)},
                 "NoGol": {"prob": round(p_btts_no, 4), "prob_pct": round(p_btts_no * 100, 2), "fair_odds": safe_fair(p_btts_no)},
+            },
+        },
+        "derived_markets": {
+            "DC": {
+                "1X": {"prob": round(p_1x, 4), "prob_pct": round(p_1x * 100, 2), "fair_odds": safe_fair(p_1x)},
+                "X2": {"prob": round(p_x2, 4), "prob_pct": round(p_x2 * 100, 2), "fair_odds": safe_fair(p_x2)},
+                "12": {"prob": round(p_12, 4), "prob_pct": round(p_12 * 100, 2), "fair_odds": safe_fair(p_12)},
+            },
+            "OU15": {
+                "Over 1.5": {"prob": round(p_over15, 4), "prob_pct": round(p_over15 * 100, 2), "fair_odds": safe_fair(p_over15)},
+                "Under 1.5": {"prob": round(p_under15, 4), "prob_pct": round(p_under15 * 100, 2), "fair_odds": safe_fair(p_under15)},
+            },
+            "OU35": {
+                "Over 3.5": {"prob": round(p_over35, 4), "prob_pct": round(p_over35 * 100, 2), "fair_odds": safe_fair(p_over35)},
+                "Under 3.5": {"prob": round(p_under35, 4), "prob_pct": round(p_under35 * 100, 2), "fair_odds": safe_fair(p_under35)},
+            },
+            "DNB": {
+                "1 DNB": {"prob": round(p_dnb_1, 4), "prob_pct": round(p_dnb_1 * 100, 2), "fair_odds": safe_fair(p_dnb_1)},
+                "2 DNB": {"prob": round(p_dnb_2, 4), "prob_pct": round(p_dnb_2 * 100, 2), "fair_odds": safe_fair(p_dnb_2)},
             },
         },
         "top_scores": top_scores,
@@ -185,6 +218,7 @@ def compute_market_consensus(bookmaker_odds: dict[str, dict[str, float]]) -> dic
     """
     per_bookmaker: dict[str, Any] = {}
     fair_prob_lists: dict[str, list[float]] = defaultdict(list)
+    raw_odds_lists: dict[str, list[float]] = defaultdict(list)
     best_odds: dict[str, dict[str, Any]] = {}
     margins: list[float] = []
 
@@ -197,6 +231,8 @@ def compute_market_consensus(bookmaker_odds: dict[str, dict[str, float]]) -> dic
             margins.append(devig["margin_pct"])
 
         for sel, odd in sel_odds.items():
+            if odd and float(odd) > 1.0:
+                raw_odds_lists[sel].append(float(odd))
             if sel in devig["selections"]:
                 fair_prob_lists[sel].append(devig["selections"][sel]["fair_prob"])
             if sel not in best_odds or odd > best_odds[sel]["odds"]:
@@ -205,11 +241,17 @@ def compute_market_consensus(bookmaker_odds: dict[str, dict[str, float]]) -> dic
     consensus: dict[str, Any] = {}
     for sel, probs in fair_prob_lists.items():
         avg_p = sum(probs) / len(probs)
+        raw_list = raw_odds_lists.get(sel, [])
+        avg_odd = round(sum(raw_list) / len(raw_list), 2) if raw_list else best_odds[sel]["odds"]
+        best_o = best_odds[sel]["odds"]
+        spread_pct = round(((best_o - avg_odd) / avg_odd) * 100.0, 2) if avg_odd > 0 else 0.0
         consensus[sel] = {
             "fair_prob": round(avg_p, 4),
             "fair_prob_pct": round(avg_p * 100.0, 2),
             "fair_odds": round(1.0 / avg_p, 3) if avg_p > 0 else 99.0,
-            "best_odds": best_odds[sel]["odds"],
+            "avg_odds": avg_odd,
+            "odds_spread_pct": spread_pct,
+            "best_odds": best_o,
             "best_bookmaker": best_odds[sel]["bookmaker"],
             "bookmaker_count": len(probs),
         }

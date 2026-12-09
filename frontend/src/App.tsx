@@ -362,6 +362,7 @@ export default function App() {
               setQuickPrefill(prefill);
               setActiveTab('register');
             }}
+            onOpenRegister={() => setActiveTab('register')}
           />
         )}
       </main>

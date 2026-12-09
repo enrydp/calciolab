@@ -30,6 +30,9 @@ import {
   Users,
   User as UserIcon,
   GitCompareArrows,
+  CheckCircle2,
+  ClipboardList,
+  Pencil,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
@@ -61,6 +64,7 @@ interface ChatMessage {
 interface Props {
   currentUser: User;
   onQuickRegister?: (prefill: QuickBetPrefill) => void;
+  onOpenRegister?: () => void;
 }
 
 type SubTab = 'advisor' | 'compare' | 'chat' | 'history';
@@ -152,6 +156,9 @@ function historyItemToRecResult(item: AiHistoryItem): AiRecommendationsResponse 
     strategy_summary: res.strategy_summary || '',
     risk_warning: res.risk_warning || '',
     picks: Array.isArray(res.picks) ? res.picks : [],
+    passed_matches: Array.isArray(res.passed_matches) ? res.passed_matches : [],
+    selection_mode: res.selection_mode,
+    context_signals: res.context_signals,
     accumulator: res.accumulator || null,
     available_leagues: Array.isArray(res.available_leagues) ? res.available_leagues : [],
     provider: res.provider || item.provider || 'locale',
@@ -233,7 +240,7 @@ const KIND_META: Record<
   },
 };
 
-export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister }) => {
+export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister, onOpenRegister }) => {
   const [subTab, setSubTab] = useState<SubTab>('advisor');
   const [quota, setQuota] = useState<AiQuotaStatus | null>(null);
 
@@ -262,6 +269,14 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
   const [recLoading, setRecLoading] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
   const [recResult, setRecResult] = useState<AiRecommendationsResponse | null>(null);
+
+  // Selezione multipla e salvataggio diretto nel Registro senza cambiare scheda
+  const [selectedPickKeys, setSelectedPickKeys] = useState<string[]>([]);
+  const [savedPickKeys, setSavedPickKeys] = useState<string[]>([]);
+  const [savingPickKey, setSavingPickKey] = useState<string | null>(null);
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkShareToBoard, setBulkShareToBoard] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Stato Chat AI
   const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_CHAT_MSG]);
@@ -488,6 +503,149 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
     }
   };
 
+  const getPickKey = (pick: AiRecommendedPick) => `${pick.match_id}-${pick.market}-${pick.selection}`;
+
+  useEffect(() => {
+    setSelectedPickKeys([]);
+    setSavedPickKeys([]);
+    setBulkFeedback(null);
+  }, [recResult?.history_id, recResult?.created_at]);
+
+  const togglePickChecked = (key: string) => {
+    setSelectedPickKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleSelectAllPicks = () => {
+    if (!recResult?.picks.length) return;
+    const unsavedKeys = recResult.picks
+      .map(getPickKey)
+      .filter((k) => !savedPickKeys.includes(k));
+    const targetKeys = unsavedKeys.length > 0 ? unsavedKeys : recResult.picks.map(getPickKey);
+    const allChecked = targetKeys.every((k) => selectedPickKeys.includes(k));
+    setSelectedPickKeys(allChecked ? [] : targetKeys);
+  };
+
+  const buildPickBetPayload = (pick: AiRecommendedPick) => ({
+    match_id: pick.match_id ?? null,
+    league_name: (pick.league_name || 'Serie A').slice(0, 80),
+    match_label: pick.match_label.slice(0, 200),
+    commence_time: pick.commence_time || null,
+    market: (pick.market || '1X2').slice(0, 40),
+    selection: pick.selection.slice(0, 60),
+    odds: Math.max(1.01, Math.min(1000, Number(pick.best_odds) || 1.5)),
+    stake: Math.max(0.5, Number(pick.suggested_stake_amount) || 5),
+    bookmaker: (pick.best_bookmaker || currentUser.favorite_bookmaker || 'Snai').slice(0, 60),
+    status: 'PENDING',
+    notes: `Consiglio AI (${recResult?.risk_profile ?? riskProfile}) • Edge ${pick.edge_pct >= 0 ? '+' : ''}${pick.edge_pct}% • Poisson ${pick.model_prob_pct}%${pick.ai_prob_pct != null ? ` • AI ${pick.ai_prob_pct}%` : ''}`.slice(0, 500),
+    is_shared: bulkShareToBoard,
+  });
+
+  const handleDirectSaveSinglePick = async (pick: AiRecommendedPick) => {
+    const key = getPickKey(pick);
+    if (savingPickKey || bulkSaving) return;
+    setSavingPickKey(key);
+    setBulkFeedback(null);
+    try {
+      await apiFetch('/api/bets', {
+        method: 'POST',
+        body: JSON.stringify(buildPickBetPayload(pick)),
+      });
+      setSavedPickKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+      setSelectedPickKeys((prev) => prev.filter((k) => k !== key));
+      setBulkFeedback({
+        text: `Giocata "${pick.match_label} (${pick.market} ${pick.selection})" salvata nel Registro senza uscire dalla pagina.`,
+      });
+    } catch (err: any) {
+      setBulkFeedback({
+        text: err.message || 'Impossibile salvare la giocata nel Registro.',
+        isError: true,
+      });
+    } finally {
+      setSavingPickKey(null);
+    }
+  };
+
+  const handleBulkSavePicks = async (asMultiple = false) => {
+    if (!recResult || bulkSaving) return;
+    const chosen = recResult.picks.filter((p) => selectedPickKeys.includes(getPickKey(p)));
+    if (chosen.length === 0) return;
+
+    setBulkSaving(true);
+    setBulkFeedback(null);
+    try {
+      if (asMultiple && chosen.length >= 2) {
+        const combOdds = Math.min(
+          1000,
+          Math.max(
+            1.01,
+            Number(chosen.reduce((acc, p) => acc * (Number(p.best_odds) || 1), 1).toFixed(2))
+          )
+        );
+        const multStake =
+          recResult.accumulator && chosen.length === recResult.picks.length
+            ? recResult.accumulator.suggested_stake_amount
+            : Math.max(1, Number((Math.max(5, Number(bankroll) || 100) * 0.015).toFixed(2)));
+        const matchLabel = `Multipla (${chosen.length}): ${chosen.map((p) => p.match_label).join(' + ')}`.slice(0, 200);
+        const selSummary = chosen.map((p) => `${p.match_label.split(' - ')[0].slice(0, 10)}:${p.selection}`).join(' | ').slice(0, 60);
+        const fullLegsNote = chosen
+          .map((p) => `${p.match_label} (${p.market} ${p.selection} @ ${p.best_odds.toFixed(2)})`)
+          .join(' ; ');
+        const leagues = Array.from(new Set(chosen.map((p) => p.league_name)));
+        await apiFetch('/api/bets', {
+          method: 'POST',
+          body: JSON.stringify({
+            match_id: null,
+            league_name: (leagues.length === 1 ? leagues[0] : 'Multipla').slice(0, 80),
+            match_label: matchLabel,
+            commence_time: chosen[0].commence_time || null,
+            market: 'Altro',
+            selection: selSummary || `Multipla ${chosen.length} eventi`,
+            odds: combOdds,
+            stake: multStake,
+            bookmaker: (chosen[0].best_bookmaker || currentUser.favorite_bookmaker || 'Snai').slice(0, 60),
+            status: 'PENDING',
+            notes: `Multipla AI (${recResult.risk_profile}) • ${fullLegsNote}`.slice(0, 500),
+            is_shared: bulkShareToBoard,
+          }),
+        });
+        const keys = chosen.map(getPickKey);
+        setSavedPickKeys((prev) => Array.from(new Set([...prev, ...keys])));
+        setSelectedPickKeys([]);
+        setBulkFeedback({
+          text: `Multipla da ${chosen.length} selezioni (@ ${combOdds.toFixed(2)}, stake ${multStake.toFixed(2)}€) salvata nel Registro!`,
+        });
+      } else {
+        let okCount = 0;
+        const newlySaved: string[] = [];
+        for (const pick of chosen) {
+          await apiFetch('/api/bets', {
+            method: 'POST',
+            body: JSON.stringify(buildPickBetPayload(pick)),
+          });
+          okCount += 1;
+          newlySaved.push(getPickKey(pick));
+        }
+        setSavedPickKeys((prev) => Array.from(new Set([...prev, ...newlySaved])));
+        setSelectedPickKeys((prev) => prev.filter((k) => !newlySaved.includes(k)));
+        setBulkFeedback({
+          text:
+            okCount === 1
+              ? '1 giocata salvata nel Registro!'
+              : `${okCount} giocate salvate tutte insieme nel Registro!`,
+        });
+      }
+    } catch (err: any) {
+      setBulkFeedback({
+        text: err.message || 'Errore durante il salvataggio delle giocate nel Registro.',
+        isError: true,
+      });
+    } finally {
+      setBulkSaving(false);
+    }
+  };
+
   const handleRegisterPick = (pick: AiRecommendedPick) => {
     if (!onQuickRegister) return;
     onQuickRegister({
@@ -500,7 +658,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
       odds: pick.best_odds,
       stake: pick.suggested_stake_amount,
       bookmaker: pick.best_bookmaker,
-      notes: `Consiglio AI (${recResult?.risk_profile ?? riskProfile}) • Edge +${pick.edge_pct}% • Poisson ${pick.model_prob_pct}%`,
+      notes: `Consiglio AI (${recResult?.risk_profile ?? riskProfile}) • Edge ${pick.edge_pct >= 0 ? '+' : ''}${pick.edge_pct}% • Poisson ${pick.model_prob_pct}%`,
     });
   };
 
@@ -588,6 +746,12 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
     if (conf === 'Alto') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (conf === 'Medio') return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
     return 'bg-slate-800 text-slate-300 border-slate-700';
+  };
+
+  const trapStyle = (trap?: string | null) => {
+    if (trap === 'Alto') return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+    if (trap === 'Medio') return 'bg-amber-500/15 text-amber-200 border-amber-500/35';
+    return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35';
   };
 
   return (
@@ -1062,6 +1226,11 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                   <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-300">
                     <Sparkles className="w-4 h-4" />
                     Strategia consigliata • {recResult.risk_profile} ({recResult.bet_mode})
+                    {recResult.selection_mode === 'ai_active' && (
+                      <span className="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/45 text-sky-200 text-[10px] font-bold uppercase tracking-wide">
+                        Scelta attiva AI
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {recResult.requested_by && (
@@ -1093,6 +1262,41 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                     </span>
                   </div>
                 </div>
+                {recResult.context_signals && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="text-slate-400 font-semibold">Segnali dossier:</span>
+                    {recResult.context_signals.standings_used && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+                        Classifica &amp; Motivazioni
+                      </span>
+                    )}
+                    {(recResult.context_signals.rss_matches ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-emerald-300">
+                        News RSS ({recResult.context_signals.rss_matches})
+                      </span>
+                    )}
+                    {recResult.context_signals.injuries_api_used && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-sky-300">
+                        Infortuni API
+                      </span>
+                    )}
+                    {(recResult.context_signals.h2h_matches ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+                        H2H &amp; Trend ({recResult.context_signals.h2h_matches})
+                      </span>
+                    )}
+                    {(recResult.context_signals.fatigue_matches ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+                        Calendario/Riposo
+                      </span>
+                    )}
+                    {(recResult.context_signals.derbies_detected ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-200">
+                        Derby rilevati ({recResult.context_signals.derbies_detected})
+                      </span>
+                    )}
+                  </div>
+                )}
                 <p className="text-xs text-slate-200 leading-relaxed">{recResult.strategy_summary}</p>
                 <p className="text-[11px] text-amber-300/90">{recResult.risk_warning}</p>
               </div>
@@ -1107,7 +1311,16 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                         Riepilogo Multipla ({recResult.accumulator.legs_count} selezioni)
                       </div>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        Probabilità stimata Poisson combinata: {recResult.accumulator.combined_model_prob_pct}% • Edge combinato:{' '}
+                        Probabilità Poisson combinata: {recResult.accumulator.combined_model_prob_pct}%
+                        {recResult.accumulator.combined_ai_prob_pct != null && (
+                          <>
+                            {' '}• Stima AI:{' '}
+                            <span className="text-sky-300 font-semibold">
+                              {recResult.accumulator.combined_ai_prob_pct}%
+                            </span>
+                          </>
+                        )}{' '}
+                        • Edge combinato:{' '}
                         <span className="text-emerald-300 font-semibold">
                           {recResult.accumulator.combined_edge_pct >= 0 ? '+' : ''}
                           {recResult.accumulator.combined_edge_pct}%
@@ -1141,39 +1354,190 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                 </div>
               )}
 
+              {/* Barra selezione multipla & registrazione diretta senza cambiare pagina */}
+              {recResult.picks.length > 0 && (
+                <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllPicks}
+                        className="px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 transition"
+                      >
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        {selectedPickKeys.length > 0 &&
+                        selectedPickKeys.length >=
+                          recResult.picks.filter((p) => !savedPickKeys.includes(getPickKey(p))).length
+                          ? 'Deseleziona tutte'
+                          : 'Spunta tutte'}
+                      </button>
+                      <span className="text-xs text-slate-300">
+                        <strong className="text-emerald-300 font-mono-num">{selectedPickKeys.length}</strong> /{' '}
+                        {recResult.picks.length} spuntate
+                        {selectedPickKeys.length > 0 && (
+                          <span className="text-slate-400 font-mono-num ml-1.5">
+                            (stake tot:{' '}
+                            {recResult.picks
+                              .filter((p) => selectedPickKeys.includes(getPickKey(p)))
+                              .reduce((s, p) => s + p.suggested_stake_amount, 0)
+                              .toFixed(2)}
+                            €)
+                          </span>
+                        )}
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={bulkShareToBoard}
+                          onChange={(e) => setBulkShareToBoard(e.target.checked)}
+                          className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                        />
+                        Condividi in Bacheca
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedPickKeys.length >= 2 && (
+                        <button
+                          type="button"
+                          disabled={bulkSaving}
+                          onClick={() => handleBulkSavePicks(true)}
+                          className="px-3.5 py-2 rounded-xl bg-sky-600/90 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+                        >
+                          <Layers className="w-3.5 h-3.5" />
+                          Salva Multipla (@{' '}
+                          {recResult.picks
+                            .filter((p) => selectedPickKeys.includes(getPickKey(p)))
+                            .reduce((acc, p) => acc * p.best_odds, 1)
+                            .toFixed(2)}
+                          )
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={selectedPickKeys.length === 0 || bulkSaving}
+                        onClick={() => handleBulkSavePicks(false)}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow"
+                      >
+                        {bulkSaving ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            Salvataggio...
+                          </>
+                        ) : (
+                          <>
+                            <BookmarkPlus className="w-3.5 h-3.5" />
+                            Salva {selectedPickKeys.length > 0 ? `${selectedPickKeys.length} ` : ''}nel Registro
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {bulkFeedback && (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
+                        bulkFeedback.isError
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                          : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        {bulkFeedback.text}
+                      </span>
+                      {!bulkFeedback.isError && onOpenRegister && (
+                        <button
+                          type="button"
+                          onClick={onOpenRegister}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1 transition shrink-0"
+                        >
+                          <ClipboardList className="w-3.5 h-3.5" />
+                          Apri Registro &amp; CLV →
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Lista giocate consigliate */}
               {recResult.picks.length === 0 ? (
                 <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-6 text-center text-xs text-slate-400">
-                  Nessuna giocata trovata con i filtri attuali. Prova a selezionare &quot;Tutti i campionati&quot;.
+                  {recResult.passed_matches && recResult.passed_matches.length > 0
+                    ? 'L’AI ha scelto di non forzare alcuna giocata su queste partite (vedi motivazioni NO BET sotto).'
+                    : 'Nessuna giocata trovata con i filtri attuali. Prova a selezionare "Tutti i campionati".'}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-                  {recResult.picks.map((pick, idx) => (
+                  {recResult.picks.map((pick, idx) => {
+                    const pKey = getPickKey(pick);
+                    const isChecked = selectedPickKeys.includes(pKey);
+                    const isSaved = savedPickKeys.includes(pKey);
+                    return (
                     <div
-                      key={`${pick.match_id}-${pick.market}-${pick.selection}`}
-                      className="bg-slate-900/85 border border-slate-800 hover:border-emerald-500/40 rounded-2xl p-4 flex flex-col justify-between gap-3 transition"
+                      key={pKey}
+                      className={`bg-slate-900/85 border rounded-2xl p-4 flex flex-col justify-between gap-3 transition ${
+                        isSaved
+                          ? 'border-emerald-500/50 bg-emerald-950/15'
+                          : isChecked
+                          ? 'border-sky-400/70 ring-1 ring-sky-400/30'
+                          : 'border-slate-800 hover:border-emerald-500/40'
+                      }`}
                     >
                       <div className="space-y-3">
                         {/* Top row */}
                         <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                              <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-200 font-semibold">
-                                #{idx + 1}
-                              </span>
-                              <span>{pick.league_name}</span>
-                              <span>•</span>
-                              <span>{formatKickoff(pick.commence_time)}</span>
+                          <div className="flex items-start gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => togglePickChecked(pKey)}
+                              title={isChecked ? 'Deseleziona giocata' : 'Spunta per registrare in blocco'}
+                              className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                                isChecked
+                                  ? 'bg-sky-500 border-sky-400 text-white'
+                                  : isSaved
+                                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                                  : 'bg-slate-950 border-slate-600 hover:border-sky-400'
+                              }`}
+                            >
+                              {(isChecked || isSaved) && <Check className="w-3.5 h-3.5" />}
+                            </button>
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                                <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-200 font-semibold">
+                                  #{idx + 1}
+                                </span>
+                                <span>{pick.league_name}</span>
+                                <span>•</span>
+                                <span>{formatKickoff(pick.commence_time)}</span>
+                                {isSaved && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold">
+                                    Salvata ✓
+                                  </span>
+                                )}
+                              </div>
+                              <h3 className="text-sm font-bold text-white mt-1">{pick.match_label}</h3>
                             </div>
-                            <h3 className="text-sm font-bold text-white mt-1">{pick.match_label}</h3>
                           </div>
-                          <span
-                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${confidenceStyle(
-                              pick.confidence
-                            )}`}
-                          >
-                            Fiducia {pick.confidence}
-                          </span>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <span
+                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold ${confidenceStyle(
+                                pick.confidence
+                              )}`}
+                            >
+                              Fiducia {pick.confidence}
+                            </span>
+                            {pick.trap_risk && (
+                              <span
+                                className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${trapStyle(
+                                  pick.trap_risk
+                                )}`}
+                              >
+                                Trappola: {pick.trap_risk}
+                              </span>
+                            )}
+                          </div>
                         </div>
 
                         {/* Selezione + Quota */}
@@ -1197,22 +1561,35 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                         {/* Metriche chiave */}
                         <div className="grid grid-cols-4 gap-2 text-center font-mono-num">
                           <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80">
-                            <div className="text-[10px] text-slate-400">Poisson</div>
-                            <div className="text-xs font-bold text-white">{pick.model_prob_pct}%</div>
+                            <div className="text-[10px] text-slate-400">
+                              {pick.ai_prob_pct != null ? 'Stima AI / Poiss' : 'Poisson'}
+                            </div>
+                            <div className="text-xs font-bold text-white">
+                              {pick.ai_prob_pct != null ? (
+                                <>
+                                  <span className="text-sky-300">{pick.ai_prob_pct}%</span>
+                                  <span className="text-slate-500 text-[10px]"> / {pick.model_prob_pct}%</span>
+                                </>
+                              ) : (
+                                `${pick.model_prob_pct}%`
+                              )}
+                            </div>
                           </div>
                           <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80">
                             <div className="text-[10px] text-slate-400">Quota Fair</div>
                             <div className="text-xs font-bold text-slate-200">{pick.model_fair_odds}</div>
                           </div>
                           <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80">
-                            <div className="text-[10px] text-slate-400">Edge</div>
+                            <div className="text-[10px] text-slate-400">
+                              {pick.ai_edge_pct != null ? 'Edge AI' : 'Edge'}
+                            </div>
                             <div
                               className={`text-xs font-bold ${
-                                pick.edge_pct >= 0 ? 'text-emerald-400' : 'text-amber-300'
+                                (pick.ai_edge_pct ?? pick.edge_pct) >= 0 ? 'text-emerald-400' : 'text-amber-300'
                               }`}
                             >
-                              {pick.edge_pct >= 0 ? '+' : ''}
-                              {pick.edge_pct}%
+                              {(pick.ai_edge_pct ?? pick.edge_pct) >= 0 ? '+' : ''}
+                              {pick.ai_edge_pct ?? pick.edge_pct}%
                             </div>
                           </div>
                           <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80">
@@ -1222,6 +1599,12 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                             </div>
                           </div>
                         </div>
+
+                        {pick.delta_vs_poisson && (
+                          <div className="text-[11px] text-sky-200/90 bg-sky-500/10 border border-sky-500/25 rounded-lg px-2.5 py-1.5">
+                            <strong className="text-sky-300">Correzione vs Poisson:</strong> {pick.delta_vs_poisson}
+                          </div>
+                        )}
 
                         {/* Movimento quote se rilevante */}
                         {pick.movement && Math.abs(pick.movement.pct_change) >= 1.5 && (
@@ -1237,6 +1620,37 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                           </div>
                         )}
 
+                        {/* Fattori Pro / Contro strutturati */}
+                        {((pick.key_factors_pro && pick.key_factors_pro.length > 0) ||
+                          (pick.key_factors_contra && pick.key_factors_contra.length > 0)) && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                            {pick.key_factors_pro && pick.key_factors_pro.length > 0 && (
+                              <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl p-2.5 space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                                  Pro
+                                </div>
+                                <ul className="space-y-0.5 text-slate-300 list-disc pl-3.5">
+                                  {pick.key_factors_pro.map((f, i) => (
+                                    <li key={i}>{f}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {pick.key_factors_contra && pick.key_factors_contra.length > 0 && (
+                              <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-2.5 space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                  Rischi
+                                </div>
+                                <ul className="space-y-0.5 text-slate-300 list-disc pl-3.5">
+                                  {pick.key_factors_contra.map((f, i) => (
+                                    <li key={i}>{f}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {/* Motivazione AI */}
                         <p className="text-xs text-slate-300 leading-relaxed bg-slate-950/50 border border-slate-800/70 rounded-xl p-3">
                           {pick.rationale}
@@ -1245,14 +1659,42 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
 
                       {/* Azioni */}
                       <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={savingPickKey === pKey || bulkSaving}
+                          onClick={() => handleDirectSaveSinglePick(pick)}
+                          className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition ${
+                            isSaved
+                              ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30'
+                              : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                          }`}
+                        >
+                          {savingPickKey === pKey ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              Salvataggio...
+                            </>
+                          ) : isSaved ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Salvata nel Registro ✓
+                            </>
+                          ) : (
+                            <>
+                              <BookmarkPlus className="w-3.5 h-3.5" />
+                              Salva subito
+                            </>
+                          )}
+                        </button>
                         {onQuickRegister && (
                           <button
                             type="button"
                             onClick={() => handleRegisterPick(pick)}
-                            className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
+                            title="Apri nel Registro per modificare quota, stake o bookmaker"
+                            className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition"
                           >
-                            <BookmarkPlus className="w-3.5 h-3.5" />
-                            Registra nel Registro
+                            <Pencil className="w-3.5 h-3.5" />
+                            Modifica
                           </button>
                         )}
                         <button
@@ -1261,11 +1703,48 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
                           className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
-                          Chiedi in Chat
+                          Chat
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
+                </div>
+              )}
+
+              {/* Partite scartate dall'AI (NO BET / PASSA) */}
+              {recResult.passed_matches && recResult.passed_matches.length > 0 && (
+                <div className="bg-slate-900/80 border border-amber-500/30 rounded-2xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                      <ShieldAlert className="w-4 h-4" />
+                      Partite scartate dall&apos;AI — NO BET / PASSA ({recResult.passed_matches.length})
+                    </h4>
+                    <span className="text-[10px] text-slate-400">
+                      L&apos;AI ha preferito evitare queste gare per il profilo {recResult.risk_profile}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {recResult.passed_matches.map((pm) => (
+                      <div
+                        key={`pass-${pm.match_id}`}
+                        className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-bold text-slate-200">{pm.match_label}</div>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold shrink-0 ${trapStyle(
+                              pm.trap_risk
+                            )}`}
+                          >
+                            PASSA • {pm.trap_risk || 'Rischio'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500">{pm.league_name}</div>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">{pm.reason}</p>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1283,6 +1762,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister 
           onQuotaUpdate={setQuota}
           onHistoryRefresh={() => loadAiHistory(false)}
           onQuickRegister={onQuickRegister}
+          onOpenRegister={onOpenRegister}
           initialPredResult={reopenedComparePred}
           initialChatResult={reopenedCompareChat}
           initialMode={compareInitialMode}

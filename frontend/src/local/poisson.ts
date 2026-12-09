@@ -104,6 +104,12 @@ export interface PoissonResult {
     OU25: Record<string, PoissonSelection>;
     BTTS: Record<string, PoissonSelection>;
   };
+  derived_markets?: {
+    DC: Record<string, PoissonSelection>;
+    OU15: Record<string, PoissonSelection>;
+    OU35: Record<string, PoissonSelection>;
+    DNB: Record<string, PoissonSelection>;
+  };
   top_scores: { score: string; probability: number; fair_odds: number }[];
 }
 
@@ -125,7 +131,9 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
   let pHome = 0;
   let pDraw = 0;
   let pAway = 0;
+  let pOver15 = 0;
   let pOver25 = 0;
+  let pOver35 = 0;
   let pBttsYes = 0;
   const exactScores: [string, number][] = [];
 
@@ -135,7 +143,9 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
       if (h > a) pHome += p;
       else if (h === a) pDraw += p;
       else pAway += p;
+      if (h + a >= 2) pOver15 += p;
       if (h + a >= 3) pOver25 += p;
+      if (h + a >= 4) pOver35 += p;
       if (h >= 1 && a >= 1) pBttsYes += p;
       exactScores.push([`${h}-${a}`, p]);
     }
@@ -148,8 +158,16 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
     fair_odds: p > 0 ? round(1 / p, 2) : 99,
   }));
 
+  const pUnder15 = Math.max(0, 1 - pOver15);
   const pUnder25 = Math.max(0, 1 - pOver25);
+  const pUnder35 = Math.max(0, 1 - pOver35);
   const pBttsNo = Math.max(0, 1 - pBttsYes);
+  const p1X = Math.min(1, pHome + pDraw);
+  const pX2 = Math.min(1, pDraw + pAway);
+  const p12 = Math.min(1, pHome + pAway);
+  const pHa = Math.max(1e-6, pHome + pAway);
+  const pDnb1 = pHome / pHa;
+  const pDnb2 = pAway / pHa;
   const safeFair = (p: number) => round(1 / Math.max(p, 0.005), 2);
 
   return {
@@ -168,6 +186,25 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
       BTTS: {
         Gol: { prob: round(pBttsYes, 4), prob_pct: round(pBttsYes * 100, 2), fair_odds: safeFair(pBttsYes) },
         NoGol: { prob: round(pBttsNo, 4), prob_pct: round(pBttsNo * 100, 2), fair_odds: safeFair(pBttsNo) },
+      },
+    },
+    derived_markets: {
+      DC: {
+        '1X': { prob: round(p1X, 4), prob_pct: round(p1X * 100, 2), fair_odds: safeFair(p1X) },
+        X2: { prob: round(pX2, 4), prob_pct: round(pX2 * 100, 2), fair_odds: safeFair(pX2) },
+        '12': { prob: round(p12, 4), prob_pct: round(p12 * 100, 2), fair_odds: safeFair(p12) },
+      },
+      OU15: {
+        'Over 1.5': { prob: round(pOver15, 4), prob_pct: round(pOver15 * 100, 2), fair_odds: safeFair(pOver15) },
+        'Under 1.5': { prob: round(pUnder15, 4), prob_pct: round(pUnder15 * 100, 2), fair_odds: safeFair(pUnder15) },
+      },
+      OU35: {
+        'Over 3.5': { prob: round(pOver35, 4), prob_pct: round(pOver35 * 100, 2), fair_odds: safeFair(pOver35) },
+        'Under 3.5': { prob: round(pUnder35, 4), prob_pct: round(pUnder35 * 100, 2), fair_odds: safeFair(pUnder35) },
+      },
+      DNB: {
+        '1 DNB': { prob: round(pDnb1, 4), prob_pct: round(pDnb1 * 100, 2), fair_odds: safeFair(pDnb1) },
+        '2 DNB': { prob: round(pDnb2, 4), prob_pct: round(pDnb2 * 100, 2), fair_odds: safeFair(pDnb2) },
       },
     },
     top_scores,
@@ -212,6 +249,7 @@ export function computeMarketConsensus(
 ): MarketOddsData {
   const per_bookmaker: Record<string, BookmakerDevig> = {};
   const fairProbLists: Record<string, number[]> = {};
+  const rawOddsLists: Record<string, number[]> = {};
   const best_odds: Record<string, { odds: number; bookmaker: string }> = {};
   const margins: number[] = [];
 
@@ -222,6 +260,10 @@ export function computeMarketConsensus(
     if (devig.margin_pct > 0) margins.push(devig.margin_pct);
 
     for (const [sel, odd] of Object.entries(selOdds)) {
+      if (odd && Number(odd) > 1.0) {
+        if (!rawOddsLists[sel]) rawOddsLists[sel] = [];
+        rawOddsLists[sel].push(Number(odd));
+      }
       if (devig.selections[sel]) {
         if (!fairProbLists[sel]) fairProbLists[sel] = [];
         fairProbLists[sel].push(devig.selections[sel].fair_prob);
@@ -235,11 +277,19 @@ export function computeMarketConsensus(
   const consensus: Record<string, MarketConsensusItem> = {};
   for (const [sel, probs] of Object.entries(fairProbLists)) {
     const avgP = probs.reduce((a, b) => a + b, 0) / probs.length;
+    const rawList = rawOddsLists[sel] || [];
+    const avgOdd = rawList.length
+      ? round(rawList.reduce((a, b) => a + b, 0) / rawList.length, 2)
+      : best_odds[sel].odds;
+    const bestO = best_odds[sel].odds;
+    const spreadPct = avgOdd > 0 ? round(((bestO - avgOdd) / avgOdd) * 100, 2) : 0;
     consensus[sel] = {
       fair_prob: round(avgP, 4),
       fair_prob_pct: round(avgP * 100, 2),
       fair_odds: avgP > 0 ? round(1 / avgP, 3) : 99,
-      best_odds: best_odds[sel].odds,
+      avg_odds: avgOdd,
+      odds_spread_pct: spreadPct,
+      best_odds: bestO,
       best_bookmaker: best_odds[sel].bookmaker,
       bookmaker_count: probs.length,
     };

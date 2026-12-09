@@ -5,9 +5,11 @@ import {
   AiComparePredictionsResponse,
   AiConfiguredProvider,
   AiConsensusMatchRow,
+  AiContextSignals,
   AiHistoryItem,
   AiHistoryKind,
   AiNewsSummary,
+  AiPassedMatch,
   AiProviderId,
   AiQuotaStatus,
   AiRecommendationsResponse,
@@ -1266,24 +1268,41 @@ async function callSingleBrowserEntry(
     if (imageBase64) {
       parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
     }
+    const wantsJson = /Rispondi SOLO con (?:un oggetto )?JSON/i.test(userPrompt);
+    const genConfig: Record<string, any> = { temperature: 0.2, maxOutputTokens: 4096 };
+    if (wantsJson && !isGemma) {
+      genConfig.responseMimeType = 'application/json';
+    }
     const bodyObj: any = {
       contents: [{ role: 'user', parts }],
-      generationConfig: { temperature: 0.25, maxOutputTokens: 1500 },
+      generationConfig: genConfig,
     };
     if (!isGemma) {
       bodyObj.system_instruction = { parts: [{ text: systemPrompt }] };
     }
-    const resp = await fetch(url, {
+    let resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyObj),
     });
+    if (resp.status === 400 && genConfig.responseMimeType) {
+      const retryCfg = { ...genConfig };
+      delete retryCfg.responseMimeType;
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...bodyObj, generationConfig: retryCfg }),
+      });
+    }
     if (!resp.ok) {
       const txt = await resp.text();
       throw new Error(`Gemini HTTP ${resp.status}: ${txt.slice(0, 160)}`);
     }
     const data = await resp.json();
-    return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    const respParts: any[] = data?.candidates?.[0]?.content?.parts || [];
+    const nonThought = respParts.filter((p) => p && typeof p.text === 'string' && !p.thought).map((p) => p.text);
+    const allTxt = nonThought.length ? nonThought : respParts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
+    return allTxt.join('\n').trim();
   }
 
   if (provider === 'openrouter') {
@@ -1374,8 +1393,8 @@ async function callSingleBrowserEntry(
       },
       body: JSON.stringify({
         model: model || 'deepseek-chat',
-        temperature: 0.25,
-        max_tokens: 1500,
+        temperature: 0.2,
+        max_tokens: 4096,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -1404,8 +1423,8 @@ async function callSingleBrowserEntry(
     },
     body: JSON.stringify({
       model: model || 'gpt-4o-mini',
-      temperature: 0.25,
-      max_tokens: 1500,
+      temperature: 0.2,
+      max_tokens: 4096,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent },
@@ -1483,19 +1502,60 @@ async function callLlmFromBrowser(
   return text;
 }
 
+function sanitizeJsonCandidateBrowser(rawSlice: string): string {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < rawSlice.length; i++) {
+    const ch = rawSlice[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inStr = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch === '\n') out += '\\n';
+      else if (ch === '\r') out += '\\r';
+      else if (ch === '\t') out += '\\t';
+      else if (code < 0x20) out += ' ';
+      else out += ch;
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 function extractJsonObjectBrowser(raw: string): Record<string, any> {
   const cleaned = (raw || '').trim().replace(/^```(?:json)?|```$/gm, '').trim();
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-  } catch {
-    // fallback slice
-  }
+  const candidates: string[] = [cleaned];
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start !== -1 && end > start) {
-    const parsed = JSON.parse(cleaned.slice(start, end + 1));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    const sliced = cleaned.slice(start, end + 1);
+    if (sliced !== cleaned) candidates.push(sliced);
+  }
+  for (const cand of candidates) {
+    for (const attempt of [cand, sanitizeJsonCandidateBrowser(cand)]) {
+      try {
+        const parsed = JSON.parse(attempt);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+      } catch {
+        // try next
+      }
+    }
   }
   throw new Error('Risposta AI non in formato JSON valido.');
 }
@@ -3646,6 +3706,486 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     return { ...entry, cached: false, history_id: hist.id, quota: getAiQuota(db) } as AiNewsSummary as T;
   }
 
+  const BROWSER_DERBY_PAIRS: [string, string][] = [
+    ['inter', 'milan'],
+    ['roma', 'lazio'],
+    ['juventus', 'torino'],
+    ['genoa', 'sampdoria'],
+    ['fiorentina', 'bologna'],
+    ['napoli', 'roma'],
+    ['inter', 'juventus'],
+    ['milan', 'juventus'],
+    ['liverpool', 'everton'],
+    ['arsenal', 'tottenham'],
+    ['manchester city', 'manchester united'],
+    ['chelsea', 'arsenal'],
+    ['real madrid', 'atletico'],
+    ['real madrid', 'barcelona'],
+    ['sevilla', 'betis'],
+    ['bayern', 'dortmund'],
+    ['psg', 'marseille'],
+  ];
+
+  const isDerbyBrowser = (home: string, away: string) => {
+    const h = home.toLowerCase();
+    const a = away.toLowerCase();
+    return BROWSER_DERBY_PAIRS.some(([t1, t2]) => (h.includes(t1) && a.includes(t2)) || (h.includes(t2) && a.includes(t1)));
+  };
+
+  const buildRichBrowserDossier = (
+    targetMatches: StoredMatch[],
+    profile: 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO',
+    bankroll: number,
+    explicitIds: number[],
+    effectiveMax: number
+  ) => {
+    const cfgMap = {
+      PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
+      BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
+      AGGRESSIVO: { mult: 1.35, minPct: 1.5, maxPct: 7.0 },
+    };
+    const cfg = cfgMap[profile];
+
+    // Classifica per lega da db.teamStats
+    const standingsByLeague = new Map<string, (TeamStatRow & { rank: number; total: number; gd: number; obiettivo: string })[]>();
+    const groupedStats = new Map<string, TeamStatRow[]>();
+    for (const ts of db.teamStats) {
+      const arr = groupedStats.get(ts.league_code) || [];
+      arr.push(ts);
+      groupedStats.set(ts.league_code, arr);
+    }
+    for (const [lcode, list] of groupedStats.entries()) {
+      const sorted = [...list].sort((a, b) => {
+        const gdA = a.goals_for_home + a.goals_for_away - (a.goals_against_home + a.goals_against_away);
+        const gdB = b.goals_for_home + b.goals_for_away - (b.goals_against_home + b.goals_against_away);
+        return b.points - a.points || gdB - gdA;
+      });
+      const total = sorted.length;
+      const top4Pts = sorted[Math.min(3, total - 1)]?.points || 0;
+      const bot3Pts = sorted[Math.max(0, total - 3)]?.points || 0;
+      standingsByLeague.set(
+        lcode,
+        sorted.map((s, idx) => {
+          const rank = idx + 1;
+          const gd = s.goals_for_home + s.goals_for_away - (s.goals_against_home + s.goals_against_away);
+          const obiettivo =
+            total >= 8
+              ? rank <= 4 || top4Pts - s.points <= 3
+                ? 'vertice/Champions'
+                : rank <= 7
+                ? 'zona Europa'
+                : rank >= total - 3 || s.points - bot3Pts <= 3
+                ? 'lotta salvezza'
+                : 'metà classifica'
+              : rank <= Math.max(1, Math.floor(total / 2))
+              ? 'alta classifica'
+              : 'bassa classifica';
+          return { ...s, rank, total, gd, obiettivo };
+        })
+      );
+    }
+
+    const findStand = (lcode: string, team: string) => {
+      const rows = standingsByLeague.get(lcode) || [];
+      const low = team.toLowerCase();
+      const found = rows.find((r) => r.team_name.toLowerCase() === low || r.team_name.toLowerCase().includes(low) || low.includes(r.team_name.toLowerCase()));
+      if (!found) return null;
+      return {
+        pos: `${found.rank}/${found.total}`,
+        punti: found.points,
+        diff_reti: found.gd,
+        obiettivo: found.obiettivo,
+        gare_casa: found.played_home,
+        gare_trasferta: found.played_away,
+        media_gf_casa: found.played_home > 0 ? round(found.goals_for_home / found.played_home, 2) : null,
+        media_gs_casa: found.played_home > 0 ? round(found.goals_against_home / found.played_home, 2) : null,
+        media_gf_trasferta: found.played_away > 0 ? round(found.goals_for_away / found.played_away, 2) : null,
+        media_gs_trasferta: found.played_away > 0 ? round(found.goals_against_away / found.played_away, 2) : null,
+      };
+    };
+
+    const matchById = new Map<number, MatchAnalysis>();
+    const optionLookup = new Map<string, AiRecommendedPick>();
+    const dossier: any[] = [];
+    interface PCand extends AiRecommendedPick {
+      _score: number;
+      _inBand: boolean;
+    }
+    const poissonCands: PCand[] = [];
+    let standingsHits = 0;
+    let rssHits = 0;
+    let derbyHits = 0;
+
+    for (const m of targetMatches) {
+      const a = buildMatchAnalysis(db, m);
+      matchById.set(a.id, a);
+      const matchLabel = `${a.home_team} - ${a.away_team}`;
+      const mvMap = new Map(a.movements.map((mv) => [`${mv.market}||${mv.selection}`, mv]));
+      const vbMap = new Map(a.value_bets.map((vb) => [`${vb.market}||${vb.selection}`, vb]));
+      const marketsDossier: Record<string, any[]> = {};
+
+      for (const mktCode of ['1X2', 'OU25', 'BTTS'] as const) {
+        const pSels = a.poisson.markets[mktCode] || {};
+        const mktData = a.markets[mktCode];
+        const consMap = mktData?.consensus || {};
+        const rows: any[] = [];
+        for (const [sel, pInfo] of Object.entries(pSels)) {
+          const c = consMap[sel];
+          if (!c) continue;
+          const prob = pInfo.prob;
+          const probPct = round(prob * 100, 2);
+          const bestOdd = round(c.best_odds, 2);
+          const avgOdd = round(c.avg_odds ?? bestOdd, 2);
+          const spreadPct = round(c.odds_spread_pct ?? 0, 2);
+          const edgePct = round((prob * bestOdd - 1) * 100, 2);
+          const kf = ((bestOdd - 1) * prob - (1 - prob)) / Math.max(bestOdd - 1, 0.01);
+          const kellyQ = round(Math.max(0, kf * 0.25) * 100, 2);
+          const mv = mvMap.get(`${mktCode}||${sel}`);
+          const vb = vbMap.get(`${mktCode}||${sel}`);
+          const confScore = vb
+            ? vb.confidence_score
+            : Math.min(95, Math.max(30, Math.round(probPct * 0.7 + Math.max(0, edgePct) * 3.5 + 15)));
+          const confLabel: 'Alto' | 'Medio' | 'Basso' = vb
+            ? vb.confidence
+            : edgePct >= 5 && probPct >= 45
+            ? 'Alto'
+            : edgePct >= 1.5 || (prob >= 0.55 && edgePct >= -1.5)
+            ? 'Medio'
+            : 'Basso';
+          const baseK = kellyQ > 0 ? kellyQ : cfg.minPct;
+          const stakePct = round(Math.max(cfg.minPct, Math.min(cfg.maxPct, baseK * cfg.mult)), 2);
+          const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
+          const stakeAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
+
+          const opt: AiRecommendedPick = {
+            match_id: a.id,
+            league_name: a.league_name,
+            match_label: matchLabel,
+            commence_time: a.commence_time,
+            market: mktCode,
+            selection: sel,
+            best_odds: bestOdd,
+            best_bookmaker: c.best_bookmaker,
+            model_prob_pct: probPct,
+            model_fair_odds: pInfo.fair_odds,
+            market_fair_prob_pct: c.fair_prob_pct,
+            edge_pct: edgePct,
+            confidence: confLabel,
+            confidence_score: confScore,
+            kelly_quarter_pct: kellyQ,
+            suggested_stake_pct: stakePct,
+            suggested_stake_units: stakeUnits,
+            suggested_stake_amount: stakeAmount,
+            movement: mv
+              ? {
+                  opening_avg_odds: mv.opening_avg_odds,
+                  current_avg_odds: mv.current_avg_odds,
+                  pct_change: mv.pct_change,
+                  direction: mv.direction,
+                }
+              : null,
+            rationale: `Il modello Poisson stima ${probPct}% (fair ${pInfo.fair_odds}) vs mercato ${c.fair_prob_pct}%; miglior quota ${bestOdd.toFixed(2)} su ${c.best_bookmaker} (edge ${edgePct >= 0 ? '+' : ''}${edgePct}%).`,
+          };
+          optionLookup.set(`${a.id}||${mktCode}||${sel}`, opt);
+          rows.push({
+            esito: sel,
+            prob_poisson_pct: probPct,
+            prob_mercato_fair_pct: c.fair_prob_pct,
+            miglior_quota: bestOdd,
+            quota_media: avgOdd,
+            spread_vs_media_pct: spreadPct,
+            bookmaker: c.best_bookmaker,
+            num_bookmaker: c.bookmaker_count,
+            aggio_medio_pct: mktData?.avg_margin_pct ?? 0,
+            edge_pct: edgePct,
+          });
+
+          let inBand = false;
+          let score = 0;
+          if (profile === 'PRUDENTE') {
+            inBand = bestOdd >= 1.25 && bestOdd <= 2.25 && probPct >= 44 && edgePct >= 0;
+            score = probPct * 1.15 + confScore * 0.85 + edgePct * 2.2 - Math.max(0, bestOdd - 2.2) * 18;
+          } else if (profile === 'AGGRESSIVO') {
+            inBand = bestOdd >= 1.95 && edgePct >= 3;
+            score = edgePct * 3.8 + bestOdd * 11 + confScore * 0.4;
+          } else {
+            inBand = bestOdd >= 1.45 && bestOdd <= 3.15 && edgePct >= 2;
+            score = edgePct * 2.8 + confScore * 0.85 + probPct * 0.55;
+          }
+          if (inBand) score += 25;
+          if (mv?.direction === 'CALO') score += 6;
+          if (vb || explicitIds.length > 0 || (prob >= 0.45 && edgePct >= -2.5)) {
+            poissonCands.push({ ...opt, _score: score, _inBand: inBand });
+          }
+        }
+        if (rows.length) marketsDossier[mktCode] = rows;
+      }
+
+      const hStand = findStand(a.league_code, a.home_team);
+      const aStand = findStand(a.league_code, a.away_team);
+      if (hStand || aStand) standingsHits += 1;
+      const isDerby = isDerbyBrowser(a.home_team, a.away_team);
+      if (isDerby) derbyHits += 1;
+      const cachedNews = db.newsCache[a.id]?.summary;
+      if (cachedNews) rssHits += 1;
+      const derived = a.poisson.derived_markets;
+      const coverage = derived
+        ? {
+            '1X_pct': derived.DC?.['1X']?.prob_pct,
+            X2_pct: derived.DC?.X2?.prob_pct,
+            Over15_pct: derived.OU15?.['Over 1.5']?.prob_pct,
+            Under35_pct: derived.OU35?.['Under 3.5']?.prob_pct,
+          }
+        : undefined;
+
+      dossier.push({
+        match_id: a.id,
+        partita: matchLabel,
+        campionato: a.league_name,
+        orario: a.commence_time.slice(0, 16),
+        is_derby: isDerby,
+        forma: { casa: a.home_form, trasferta: a.away_form },
+        classifica: hStand || aStand ? { casa: hStand, trasferta: aStand } : undefined,
+        gol_attesi_poisson: { casa: a.poisson.lambda_home, trasferta: a.poisson.lambda_away },
+        top_risultati_esatti: (a.poisson.top_scores || []).slice(0, 4).map((t) => `${t.score} (${t.probability}%)`),
+        mercati_copertura_poisson: coverage,
+        mercati: marketsDossier,
+        movimenti_quote: a.movements.slice(0, 4).map((mv) => ({
+          mercato: mv.market,
+          esito: mv.selection,
+          apertura: mv.opening_avg_odds,
+          attuale: mv.current_avg_odds,
+          variazione_pct: mv.pct_change,
+          direzione: mv.direction,
+        })),
+        notizie_rss: cachedNews ? cachedNews.slice(0, 300) : undefined,
+      });
+    }
+
+    poissonCands.sort((a, b) => Number(b._inBand) - Number(a._inBand) || b._score - a._score);
+    const poissonBaseline: AiRecommendedPick[] = [];
+    const usedP = new Set<number>();
+    for (const c of poissonCands) {
+      if (usedP.has(c.match_id)) continue;
+      usedP.add(c.match_id);
+      const { _score, _inBand, ...clean } = c;
+      poissonBaseline.push(clean);
+      if (poissonBaseline.length >= effectiveMax) break;
+    }
+
+    const context_signals: AiContextSignals = {
+      matches_in_dossier: dossier.length,
+      standings_used: standingsHits > 0,
+      rss_matches: rssHits,
+      derbies_detected: derbyHits,
+      injuries_api_used: false,
+    };
+
+    return { dossier, matchById, optionLookup, poissonBaseline, context_signals };
+  };
+
+  const buildActiveBrowserPrompt = (
+    profile: 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO',
+    bankroll: number,
+    dossier: any[],
+    effectiveMax: number,
+    explicitIds: number[],
+    betMode: 'SINGOLE' | 'MULTIPLA',
+    includeRiskWarning: boolean
+  ) => {
+    const profileRules =
+      profile === 'PRUDENTE'
+        ? 'privilegia alta probabilità reale (stima AI >= 48%), quote contenute (~1.25–2.25) e bassa varianza; evita trap_risk Alto e preferisci PASSA in passed_matches sulle partite incerte'
+        : profile === 'AGGRESSIVO'
+        ? 'punta su quote >= 1.90 ed edge interessanti supportati da almeno 2 segnali concreti (forma, classifica, spread bookmaker, movimenti o news)'
+        : 'cerca equilibrio tra stima AI, edge %, classifica/motivazioni, forma, spread bookmaker e movimenti quote (~1.45–3.15), scartando in passed_matches le value bet trappola';
+    const selectionRule =
+      betMode === 'MULTIPLA'
+        ? `Modalità MULTIPLA: scegli da 2 a ${effectiveMax} gambe coerenti (max 1 per partita, evita trap_risk Alto) e segnala in passed_matches eventuali trappole scartate.`
+        : explicitIds.length > 0
+        ? `Analizza ESATTAMENTE le ${dossier.length} partite selezionate: per ciascuna scegli il miglior mercato/esito in picks OPPURE inseriscila in passed_matches (NO BET) se troppo rischiosa.`
+        : `Scegli autonomamente fino a ${effectiveMax} giocate migliori dal dossier (max 1 per partita) e segnala in passed_matches eventuali partite trappola/incerte da evitare.`;
+    const availMkts = Array.from(new Set(dossier.flatMap((d) => Object.keys(d.mercati || {})))).sort();
+    const mktsHint = availMkts.length ? availMkts.join(' | ') : '1X2 | OU25';
+    const summaryKey = includeRiskWarning ? 'strategy_summary' : 'overall_view';
+    const riskField = includeRiskWarning ? '"risk_warning":"1 frase gestione rischio",' : '';
+    return `Agisci come analista calcistico senior e selettore attivo per Calcio Lab.
+Profilo: ${profile} (${profileRules}). Modalità: ${betMode}. Bankroll: ${bankroll}€.
+${selectionRule}
+Integra TUTTI i segnali del dossier (classifica, casa/trasferta, forma, derby, top risultati esatti, coperture Poisson, spread bookmaker, movimenti quote e news) e NON copiare ciecamente l'edge più alto.
+Usa ESCLUSIVAMENTE match_id, mercati (${mktsHint}) ed esiti esatti presenti dentro "mercati" nel dossier JSON.
+DOSSIER PARTITE ARRICCHITO (JSON):
+${JSON.stringify(dossier)}
+Rispondi SOLO con JSON valido:
+{"${summaryKey}":"2-3 frasi in italiano",${riskField}"picks":[{"match_id":123,"market":"${mktsHint}","selection":"1","ai_prob_pct":58.0,"delta_vs_poisson":"motivo correzione vs Poisson","trap_risk":"Basso|Medio|Alto","key_factors_pro":["pro 1","pro 2"],"key_factors_contra":["rischio 1"],"confidence":"Alto|Medio|Basso","stake_units":1.5,"rationale":"2 frasi"}],"passed_matches":[{"match_id":456,"trap_risk":"Alto","reason":"motivo NO BET"}]}`;
+  };
+
+  const parseActiveBrowserDecision = (
+    raw: string,
+    matchById: Map<number, MatchAnalysis>,
+    optionLookup: Map<string, AiRecommendedPick>,
+    profile: 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO',
+    bankroll: number,
+    effectiveMax: number
+  ) => {
+    const parsed = extractJsonObjectBrowser(raw);
+    const summary = String(parsed.strategy_summary || parsed.overall_view || parsed.sintesi || '').trim();
+    const riskWarning = String(parsed.risk_warning || '').trim();
+    const bounds =
+      profile === 'PRUDENTE'
+        ? { minPct: 0.5, maxPct: 2.5 }
+        : profile === 'AGGRESSIVO'
+        ? { minPct: 1.5, maxPct: 7.0 }
+        : { minPct: 1.0, maxPct: 4.5 };
+
+    const resolveMid = (item: any): number | null => {
+      let mid = Number(item?.match_id ?? item?.id);
+      if (!Number.isFinite(mid) || !matchById.has(mid)) {
+        const numM = String(item?.match_id ?? item?.id ?? '').match(/\d+/);
+        if (numM) mid = Number(numM[0]);
+      }
+      if (!Number.isFinite(mid) || !matchById.has(mid)) {
+        const pLbl = String(item?.partita || item?.match_label || item?.match || '').toLowerCase();
+        if (pLbl) {
+          for (const [cid, cm] of matchById.entries()) {
+            if (pLbl.includes(cm.home_team.toLowerCase()) && pLbl.includes(cm.away_team.toLowerCase())) {
+              mid = cid;
+              break;
+            }
+          }
+        }
+      }
+      if ((!Number.isFinite(mid) || !matchById.has(mid)) && matchById.size === 1) {
+        mid = Array.from(matchById.keys())[0];
+      }
+      return Number.isFinite(mid) && matchById.has(mid) ? mid : null;
+    };
+
+    const cleanTrap = (v: any): 'Basso' | 'Medio' | 'Alto' | null => {
+      const s = String(v || '').trim();
+      const cap = s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+      return cap === 'Basso' || cap === 'Medio' || cap === 'Alto' ? cap : null;
+    };
+
+    const rawPicks =
+      (Array.isArray(parsed.picks) && parsed.picks) ||
+      (Array.isArray(parsed.pronostici) && parsed.pronostici) ||
+      (Array.isArray(parsed.recommendations) && parsed.recommendations) ||
+      (Array.isArray(parsed.giocate) && parsed.giocate) ||
+      (parsed.market || parsed.mercato || parsed.selection || parsed.esito ? [parsed] : []);
+
+    const passTokens = new Set(['passa', 'pass', 'no bet', 'nobet', 'no_bet', 'skip', 'salta', 'nessuna', 'evita']);
+    const picks: AiRecommendedPick[] = [];
+    const passed_matches: AiPassedMatch[] = [];
+    const seenPick = new Set<number>();
+    const seenPass = new Set<number>();
+
+    for (const rp of rawPicks) {
+      if (!rp || typeof rp !== 'object') continue;
+      const mid = resolveMid(rp);
+      if (mid == null || seenPick.has(mid)) continue;
+      const mObj = matchById.get(mid)!;
+      const rawMkt = String(rp.market || rp.mercato || '');
+      const rawSel = String(rp.selection || rp.esito || rp.pick || rp.segno || '');
+      if (passTokens.has(rawSel.trim().toLowerCase()) || passTokens.has(rawMkt.trim().toLowerCase())) {
+        if (!seenPass.has(mid)) {
+          seenPass.add(mid);
+          passed_matches.push({
+            match_id: mid,
+            match_label: `${mObj.home_team} - ${mObj.away_team}`,
+            league_name: mObj.league_name,
+            trap_risk: cleanTrap(rp.trap_risk) || 'Alto',
+            reason: String(rp.rationale || rp.reason || 'Partita troppo incerta per il profilo scelto.').slice(0, 260),
+          });
+        }
+        continue;
+      }
+
+      const [mktNorm, selNorm] = normalizeMarketSelectionBrowser(rawMkt, rawSel, mObj.home_team, mObj.away_team);
+      let opt = optionLookup.get(`${mid}||${mktNorm}||${selNorm}`);
+      if (!opt) {
+        for (const [k, v] of optionLookup.entries()) {
+          if (k.startsWith(`${mid}||`) && v.selection.toLowerCase() === selNorm.toLowerCase()) {
+            opt = v;
+            break;
+          }
+        }
+      }
+      if (!opt) continue;
+      seenPick.add(mid);
+
+      const trapRisk = cleanTrap(rp.trap_risk);
+      const confRaw = String(rp.confidence || rp.fiducia || '').trim();
+      const confCap = confRaw.charAt(0).toUpperCase() + confRaw.slice(1).toLowerCase();
+      const conf: 'Alto' | 'Medio' | 'Basso' =
+        confCap === 'Alto' || confCap === 'Medio' || confCap === 'Basso' ? confCap : opt.confidence;
+
+      let aiProb: number | null = null;
+      let aiEdge: number | null = null;
+      const rawP = rp.ai_prob_pct ?? rp.prob_ai_pct;
+      if (rawP != null) {
+        let pVal = Number(String(rawP).replace('%', '').replace(',', '.').trim());
+        if (Number.isFinite(pVal)) {
+          if (pVal > 0 && pVal <= 1) pVal *= 100;
+          if (pVal >= 3 && pVal <= 97) {
+            aiProb = round(pVal, 1);
+            aiEdge = round(((aiProb / 100) * opt.best_odds - 1) * 100, 2);
+          }
+        }
+      }
+
+      const suRaw = Number(rp.stake_units ?? rp.stake);
+      let suBase = Number.isFinite(suRaw) ? suRaw : opt.suggested_stake_units;
+      if (trapRisk === 'Alto') suBase = Math.min(suBase, profile === 'PRUDENTE' ? 1.0 : 1.5);
+      const stakePct = round(Math.max(bounds.minPct, Math.min(bounds.maxPct, suBase)), 2);
+      const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
+      const stakeAmt = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
+
+      const keyPro = Array.isArray(rp.key_factors_pro)
+        ? rp.key_factors_pro.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 3)
+        : [];
+      const keyContra = Array.isArray(rp.key_factors_contra)
+        ? rp.key_factors_contra.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 3)
+        : [];
+
+      picks.push({
+        ...opt,
+        confidence: conf,
+        suggested_stake_units: stakeUnits,
+        suggested_stake_pct: stakePct,
+        suggested_stake_amount: stakeAmt,
+        ai_prob_pct: aiProb,
+        ai_edge_pct: aiEdge,
+        delta_vs_poisson: String(rp.delta_vs_poisson || '').trim().slice(0, 200) || null,
+        trap_risk: trapRisk,
+        key_factors_pro: keyPro,
+        key_factors_contra: keyContra,
+        rationale: String(rp.rationale || rp.motivazione || rp.spiegazione || '').trim() || opt.rationale,
+      });
+      if (picks.length >= effectiveMax) break;
+    }
+
+    const rawPassed = parsed.passed_matches || parsed.scartate || parsed.no_bet || [];
+    if (Array.isArray(rawPassed)) {
+      for (const pm of rawPassed) {
+        if (!pm || typeof pm !== 'object') continue;
+        const mid = resolveMid(pm);
+        if (mid == null || seenPick.has(mid) || seenPass.has(mid)) continue;
+        const mObj = matchById.get(mid)!;
+        seenPass.add(mid);
+        passed_matches.push({
+          match_id: mid,
+          match_label: `${mObj.home_team} - ${mObj.away_team}`,
+          league_name: mObj.league_name,
+          trap_risk: cleanTrap(pm.trap_risk) || 'Medio',
+          reason: String(pm.reason || pm.motivazione || 'Partita scartata per rischio elevato.').slice(0, 260),
+        });
+      }
+    }
+
+    return { summary, riskWarning, picks, passed_matches };
+  };
+
   if (path === '/api/ai/recommendations' && method === 'POST') {
     const body = readBody();
     const profile = (['PRUDENTE', 'BILANCIATO', 'AGGRESSIVO'].includes(
@@ -3664,6 +4204,15 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       : [];
     const effectiveMax = explicitIds.length > 0 ? explicitIds.length : maxPicks;
 
+    const forcedProv = String(body.provider_override || '').trim().toLowerCase();
+    const availEntries = getOrderedBrowserProviderEntries(db, currentUser);
+    const hasConfigured = forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv)
+      ? availEntries.some((e) => e.provider === forcedProv)
+      : availEntries.length > 0;
+    if (forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv) && !hasConfigured) {
+      throw new ApiError(400, `Il provider '${BROWSER_PROVIDER_LABELS[forcedProv as AiProviderId]}' non è configurato nelle Impostazioni.`);
+    }
+
     const nowMs = Date.now();
     let poolMatches = db.matches.filter((m) => m.status !== 'FINISHED' && Date.parse(m.commence_time) > nowMs);
     if (!poolMatches.length) poolMatches = db.matches.filter((m) => m.status !== 'FINISHED');
@@ -3676,6 +4225,7 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
     } else if (leagueFilter && leagueFilter.toUpperCase() !== 'ALL') {
       poolMatches = poolMatches.filter((m) => m.league_name.toLowerCase() === leagueFilter.toLowerCase());
     }
+    poolMatches = poolMatches.slice(0, hasConfigured ? 14 : 30);
 
     if (body.include_btts !== false && poolMatches.length > 0) {
       const nearPool = poolMatches.filter((m) => Date.parse(m.commence_time) <= nowMs + 72 * 3600_000);
@@ -3684,153 +4234,68 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 360);
     }
 
-    const cfgMap = {
-      PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
-      BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
-      AGGRESSIVO: { mult: 1.35, minPct: 1.5, maxPct: 7.0 },
-    };
-    const cfg = cfgMap[profile];
+    const { dossier, matchById, optionLookup, poissonBaseline, context_signals } = buildRichBrowserDossier(
+      poolMatches,
+      profile,
+      bankroll,
+      explicitIds,
+      effectiveMax
+    );
 
-    interface Cand extends AiRecommendedPick {
-      _score: number;
-      _inBand: boolean;
-    }
+    let cleanPicks: AiRecommendedPick[] = poissonBaseline;
+    let passedMatches: AiPassedMatch[] = [];
+    let selectionMode: 'ai_active' | 'local_fallback' = 'local_fallback';
+    let strategySummary = '';
+    let riskWarning =
+      'Gioca responsabilmente (18+, bookmaker ADM): la varianza sul singolo evento resta alta; rispetta sempre il budget.';
+    let provider = 'motore-statistico-locale';
 
-    const candidates: Cand[] = [];
-    for (const m of poolMatches) {
-      const a = buildMatchAnalysis(db, m);
-      const matchLabel = `${a.home_team} - ${a.away_team}`;
-      const mvMap = new Map(a.movements.map((mv) => [`${mv.market}||${mv.selection}`, mv]));
-      const vbs = [...a.value_bets];
-
-      if (!vbs.length) {
-        for (const [mktCode, sels] of Object.entries(a.poisson.markets)) {
-          const consMap = (a.markets as Record<string, any>)[mktCode]?.consensus || {};
-          for (const [sel, pInfo] of Object.entries(sels)) {
-            const c = consMap[sel];
-            if (!c) continue;
-            const prob = pInfo.prob;
-            const edge = round((prob * c.best_odds - 1) * 100, 2);
-            if (explicitIds.length > 0 || (prob >= 0.48 && edge >= -2.5)) {
-              const kf = ((c.best_odds - 1) * prob - (1 - prob)) / Math.max(c.best_odds - 1, 0.01);
-              vbs.push({
-                market: mktCode,
-                selection: sel,
-                model_prob_pct: round(prob * 100, 2),
-                model_fair_odds: pInfo.fair_odds,
-                market_fair_prob_pct: c.fair_prob_pct,
-                market_fair_odds: c.fair_odds,
-                best_odds: c.best_odds,
-                best_bookmaker: c.best_bookmaker,
-                ev_product: round(prob * c.best_odds, 4),
-                edge_pct: edge,
-                confidence: prob >= 0.55 ? 'Medio' : 'Basso',
-                confidence_score: prob >= 0.55 ? 58 : 42,
-                kelly_quarter_pct: round(Math.max(0, kf * 0.25) * 100, 2),
-              });
-            }
-          }
-        }
-      }
-
-      for (const vb of vbs) {
-        const odds = vb.best_odds;
-        const probPct = vb.model_prob_pct;
-        const edgePct = vb.edge_pct;
-        const confScore = vb.confidence_score;
-
-        let inBand = false;
-        let score = 0;
-        if (profile === 'PRUDENTE') {
-          inBand = odds >= 1.25 && odds <= 2.25 && probPct >= 44 && edgePct >= 0;
-          score = probPct * 1.15 + confScore * 0.85 + edgePct * 2.2 - Math.max(0, odds - 2.2) * 18;
-        } else if (profile === 'AGGRESSIVO') {
-          inBand = odds >= 1.95 && edgePct >= 3;
-          score = edgePct * 3.8 + odds * 11 + confScore * 0.4;
-        } else {
-          inBand = odds >= 1.45 && odds <= 3.15 && edgePct >= 2;
-          score = edgePct * 2.8 + confScore * 0.85 + probPct * 0.55;
-        }
-        if (inBand) score += 25;
-
-        const mv = mvMap.get(`${vb.market}||${vb.selection}`);
-        if (mv?.direction === 'CALO') score += 6;
-
-        const baseK = vb.kelly_quarter_pct > 0 ? vb.kelly_quarter_pct : cfg.minPct;
-        const stakePct = round(Math.max(cfg.minPct, Math.min(cfg.maxPct, baseK * cfg.mult)), 2);
-        const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
-        const stakeAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
-
-        const localRat = [
-          `Il modello Poisson stima ${probPct}% (quota fair ${vb.model_fair_odds}) contro il ${vb.market_fair_prob_pct}% del mercato; miglior quota ${odds.toFixed(2)} su ${vb.best_bookmaker} con edge ${edgePct >= 0 ? '+' : ''}${edgePct}% [fiducia ${vb.confidence}].`,
-          mv && Math.abs(mv.pct_change) >= 2
-            ? `Quota ${mv.pct_change < 0 ? 'in calo' : 'in rialzo'} (${mv.pct_change > 0 ? '+' : ''}${mv.pct_change}%).`
-            : '',
-        ]
-          .filter(Boolean)
-          .join(' ');
-
-        candidates.push({
-          match_id: a.id,
-          league_name: a.league_name,
-          match_label: matchLabel,
-          commence_time: a.commence_time,
-          market: vb.market,
-          selection: vb.selection,
-          best_odds: round(odds, 2),
-          best_bookmaker: vb.best_bookmaker,
-          model_prob_pct: probPct,
-          model_fair_odds: vb.model_fair_odds,
-          market_fair_prob_pct: vb.market_fair_prob_pct,
-          edge_pct: edgePct,
-          confidence: vb.confidence,
-          confidence_score: confScore,
-          kelly_quarter_pct: vb.kelly_quarter_pct,
-          suggested_stake_pct: stakePct,
-          suggested_stake_units: stakeUnits,
-          suggested_stake_amount: stakeAmount,
-          movement: mv
-            ? {
-                opening_avg_odds: mv.opening_avg_odds,
-                current_avg_odds: mv.current_avg_odds,
-                pct_change: mv.pct_change,
-                direction: mv.direction,
-              }
-            : null,
-          rationale: localRat,
-          _score: score,
-          _inBand: inBand,
+    if (hasConfigured && dossier.length > 0) {
+      consumeAiQuota(db);
+      try {
+        const llmPrompt = buildActiveBrowserPrompt(profile, bankroll, dossier, effectiveMax, explicitIds, mode, true);
+        const { text: raw, providerLabel } = await callLlmFromBrowserWithMeta(db, ADVISORY_SYSTEM_PROMPT, llmPrompt, {
+          user: currentUser,
+          providerOverride: forcedProv || null,
         });
+        const decision = parseActiveBrowserDecision(raw, matchById, optionLookup, profile, bankroll, effectiveMax);
+        if (decision.picks.length > 0 || decision.passed_matches.length > 0) {
+          cleanPicks = decision.picks;
+          passedMatches = decision.passed_matches;
+          if (decision.summary) strategySummary = decision.summary;
+          if (decision.riskWarning) riskWarning = decision.riskWarning;
+          provider = providerLabel;
+          selectionMode = 'ai_active';
+        } else {
+          provider = 'motore-statistico-locale-fallback';
+        }
+      } catch {
+        provider = 'motore-statistico-locale-fallback';
       }
-    }
-
-    candidates.sort((a, b) => Number(b._inBand) - Number(a._inBand) || b._score - a._score);
-    const selected: Cand[] = [];
-    const used = new Set<number>();
-    for (const c of candidates) {
-      if (used.has(c.match_id)) continue;
-      used.add(c.match_id);
-      selected.push(c);
-      if (selected.length >= effectiveMax) break;
     }
 
     let accumulator: AiRecommendationsResponse['accumulator'] = null;
-    if (mode === 'MULTIPLA' && selected.length >= 2) {
+    if (mode === 'MULTIPLA' && cleanPicks.length >= 2) {
       let combOdds = 1;
       let combProb = 1;
-      for (const p of selected) {
+      let combAiProb = 1;
+      const hasAiProbs = cleanPicks.every((p) => p.ai_prob_pct != null);
+      for (const p of cleanPicks) {
         combOdds *= p.best_odds;
         combProb *= p.model_prob_pct / 100;
+        if (hasAiProbs) combAiProb *= (p.ai_prob_pct as number) / 100;
       }
-      const combEdge = (combProb * combOdds - 1) * 100;
-      const kellyAcc = ((combOdds - 1) * combProb - (1 - combProb)) / Math.max(combOdds - 1, 0.01);
+      const effProb = hasAiProbs ? combAiProb : combProb;
+      const combEdge = (effProb * combOdds - 1) * 100;
+      const kellyAcc = ((combOdds - 1) * effProb - (1 - effProb)) / Math.max(combOdds - 1, 0.01);
       const accPct = round(Math.max(0.5, Math.min(2.5, Math.max(0, kellyAcc * 0.25) * 100)), 2);
       const accUnits = round(Math.max(0.5, Math.min(2.5, Math.round(accPct * 2) / 2)), 1);
       const accAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * accPct) / 100), 2);
       accumulator = {
-        legs_count: selected.length,
+        legs_count: cleanPicks.length,
         combined_odds: round(combOdds, 2),
         combined_model_prob_pct: round(combProb * 100, 2),
+        combined_ai_prob_pct: hasAiProbs ? round(combAiProb * 100, 2) : undefined,
         combined_edge_pct: round(combEdge, 2),
         suggested_stake_pct: accPct,
         suggested_stake_units: accUnits,
@@ -3839,68 +4304,20 @@ Scrivi una sintesi pre-partita in italiano di MASSIMO 5 righe con i punti chiave
       };
     }
 
-    let strategySummary = !selected.length
-      ? 'Nessuna partita disponibile per i filtri selezionati.'
-      : accumulator
-      ? `Multipla da ${accumulator.legs_count} selezioni (${profile}): quota totale ${accumulator.combined_odds}, probabilità Poisson ${accumulator.combined_model_prob_pct}%, stake suggerito ${accumulator.suggested_stake_amount}€ (${accumulator.suggested_stake_units}u).`
-      : `Selezionate ${selected.length} giocate singole (${profile}) con edge medio +${round(
-          selected.reduce((a, b) => a + b.edge_pct, 0) / selected.length,
-          2
-        )}% e gestione stake tramite Kelly frazionario.`;
-    let riskWarning =
-      'Gioca responsabilmente (18+, bookmaker ADM): la varianza sul singolo evento resta alta; rispetta sempre il budget.';
-    let provider = 'motore-statistico-locale';
-    const forcedProv = String(body.provider_override || '').trim().toLowerCase();
-    const availEntries = getOrderedBrowserProviderEntries(db, currentUser);
-    const hasConfigured = forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv)
-      ? availEntries.some((e) => e.provider === forcedProv)
-      : availEntries.length > 0;
-    if (forcedProv && ['gemini', 'openrouter', 'deepseek', 'openai'].includes(forcedProv) && !hasConfigured) {
-      throw new ApiError(400, `Il provider '${BROWSER_PROVIDER_LABELS[forcedProv as AiProviderId]}' non è configurato nelle Impostazioni.`);
+    if (!strategySummary) {
+      strategySummary =
+        !cleanPicks.length && passedMatches.length
+          ? `Con profilo ${profile} l'AI ha scelto di non forzare giocate (${passedMatches.length} partite scartate come NO BET).`
+          : !cleanPicks.length
+          ? 'Nessuna partita disponibile per i filtri selezionati.'
+          : accumulator
+          ? `Multipla da ${accumulator.legs_count} selezioni (${profile}): quota totale ${accumulator.combined_odds}, probabilità Poisson ${accumulator.combined_model_prob_pct}%, stake suggerito ${accumulator.suggested_stake_amount}€ (${accumulator.suggested_stake_units}u).`
+          : `Selezionate ${cleanPicks.length} giocate singole (${profile}) con edge medio ${round(
+              cleanPicks.reduce((a, b) => a + b.edge_pct, 0) / cleanPicks.length,
+              2
+            )}% e gestione stake tramite Kelly frazionario.`;
     }
 
-    if (hasConfigured && selected.length) {
-      consumeAiQuota(db);
-      try {
-        const llmPrompt = `Profilo: ${profile}, Modalità: ${mode}, Bankroll: ${bankroll}€.
-Giocate selezionate dal modello Poisson/De-Vig (NON cambiare quote o numeri):
-${JSON.stringify(
-  selected.map((p) => ({
-    match_id: p.match_id,
-    partita: p.match_label,
-    mercato: p.market,
-    esito: p.selection,
-    quota: p.best_odds,
-    bookmaker: p.best_bookmaker,
-    prob_poisson: p.model_prob_pct,
-    edge_pct: p.edge_pct,
-    fiducia: p.confidence,
-    stake_euro: p.suggested_stake_amount,
-  }))
-)}
-Rispondi SOLO con JSON valido:
-{"strategy_summary":"2 frasi","risk_warning":"1 frase","pick_rationales":[{"match_id":123,"rationale":"1-2 frasi"}]}`;
-        const { text: raw, providerLabel } = await callLlmFromBrowserWithMeta(db, ADVISORY_SYSTEM_PROMPT, llmPrompt, {
-          user: currentUser,
-          providerOverride: forcedProv || null,
-        });
-        const parsed = extractJsonObjectBrowser(raw);
-        if (parsed.strategy_summary) strategySummary = String(parsed.strategy_summary);
-        if (parsed.risk_warning) riskWarning = String(parsed.risk_warning);
-        const rMap = new Map<number, string>();
-        for (const item of parsed.pick_rationales || []) {
-          if (item?.match_id != null && item?.rationale) rMap.set(Number(item.match_id), String(item.rationale));
-        }
-        for (const p of selected) {
-          if (rMap.has(p.match_id)) p.rationale = rMap.get(p.match_id)!;
-        }
-        provider = providerLabel;
-      } catch {
-        provider = 'motore-statistico-locale-fallback';
-      }
-    }
-
-    const cleanPicks: AiRecommendedPick[] = selected.map(({ _score, _inBand, ...rest }) => rest);
     const resultPayload = {
       risk_profile: profile,
       bet_mode: mode,
@@ -3909,6 +4326,9 @@ Rispondi SOLO con JSON valido:
       strategy_summary: strategySummary,
       risk_warning: riskWarning,
       picks: cleanPicks,
+      passed_matches: passedMatches,
+      selection_mode: selectionMode,
+      context_signals,
       accumulator,
       available_leagues,
       provider,
@@ -4000,155 +4420,23 @@ Rispondi SOLO con JSON valido:
       await syncBttsForMatchesBrowser(db, bttsScope, currentUser, false, 360);
     }
 
-    const cfgMap = {
-      PRUDENTE: { mult: 0.55, minPct: 0.5, maxPct: 2.5 },
-      BILANCIATO: { mult: 1.0, minPct: 1.0, maxPct: 4.5 },
-      AGGRESSIVO: { mult: 1.35, minPct: 1.5, maxPct: 7.0 },
-    };
-    const cfg = cfgMap[profile];
+    const { dossier, matchById, optionLookup, poissonBaseline, context_signals } = buildRichBrowserDossier(
+      poolMatches,
+      profile,
+      bankroll,
+      explicitIds,
+      effectiveMax
+    );
 
-    const matchById = new Map<number, MatchAnalysis>();
-    const optionLookup = new Map<string, AiRecommendedPick>();
-    const dossier: any[] = [];
-    const poissonCands: (AiRecommendedPick & { _score: number; _inBand: boolean })[] = [];
-
-    for (const m of poolMatches) {
-      const a = buildMatchAnalysis(db, m);
-      matchById.set(a.id, a);
-      const matchLabel = `${a.home_team} - ${a.away_team}`;
-      const mvMap = new Map(a.movements.map((mv) => [`${mv.market}||${mv.selection}`, mv]));
-      const marketsDossier: Record<string, any[]> = {};
-
-      for (const mktCode of ['1X2', 'OU25', 'BTTS'] as const) {
-        const pSels = a.poisson.markets[mktCode] || {};
-        const consMap = a.markets[mktCode]?.consensus || {};
-        const rows: any[] = [];
-        for (const [sel, pInfo] of Object.entries(pSels)) {
-          const c = consMap[sel];
-          if (!c) continue;
-          const prob = pInfo.prob;
-          const probPct = round(prob * 100, 2);
-          const bestOdd = round(c.best_odds, 2);
-          const edgePct = round((prob * bestOdd - 1) * 100, 2);
-          const kf = ((bestOdd - 1) * prob - (1 - prob)) / Math.max(bestOdd - 1, 0.01);
-          const kellyQ = round(Math.max(0, kf * 0.25) * 100, 2);
-          const mv = mvMap.get(`${mktCode}||${sel}`);
-          const confScore = Math.min(95, Math.max(30, Math.round(probPct * 0.7 + Math.max(0, edgePct) * 3.5 + 15)));
-          const confLabel: 'Alto' | 'Medio' | 'Basso' =
-            edgePct >= 5 && probPct >= 45 ? 'Alto' : edgePct >= 1.5 ? 'Medio' : 'Basso';
-          const baseK = kellyQ > 0 ? kellyQ : cfg.minPct;
-          const stakePct = round(Math.max(cfg.minPct, Math.min(cfg.maxPct, baseK * cfg.mult)), 2);
-          const stakeUnits = round(Math.max(0.5, Math.min(5.0, Math.round(stakePct * 2) / 2)), 1);
-          const stakeAmount = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
-
-          const opt: AiRecommendedPick = {
-            match_id: a.id,
-            league_name: a.league_name,
-            match_label: matchLabel,
-            commence_time: a.commence_time,
-            market: mktCode,
-            selection: sel,
-            best_odds: bestOdd,
-            best_bookmaker: c.best_bookmaker,
-            model_prob_pct: probPct,
-            model_fair_odds: pInfo.fair_odds,
-            market_fair_prob_pct: c.fair_prob_pct,
-            edge_pct: edgePct,
-            confidence: confLabel,
-            confidence_score: confScore,
-            kelly_quarter_pct: kellyQ,
-            suggested_stake_pct: stakePct,
-            suggested_stake_units: stakeUnits,
-            suggested_stake_amount: stakeAmount,
-            movement: mv
-              ? {
-                  opening_avg_odds: mv.opening_avg_odds,
-                  current_avg_odds: mv.current_avg_odds,
-                  pct_change: mv.pct_change,
-                  direction: mv.direction,
-                }
-              : null,
-            rationale: `Poisson ${probPct}% (fair ${pInfo.fair_odds}) vs mercato ${c.fair_prob_pct}%; quota ${bestOdd.toFixed(2)} su ${c.best_bookmaker} (edge ${edgePct >= 0 ? '+' : ''}${edgePct}%).`,
-          };
-          optionLookup.set(`${a.id}||${mktCode}||${sel}`, opt);
-          rows.push({
-            esito: sel,
-            prob_poisson_pct: probPct,
-            prob_mercato_fair_pct: c.fair_prob_pct,
-            miglior_quota: bestOdd,
-            bookmaker: c.best_bookmaker,
-            edge_pct: edgePct,
-          });
-
-          let inBand = false;
-          let score = 0;
-          if (profile === 'PRUDENTE') {
-            inBand = bestOdd >= 1.25 && bestOdd <= 2.25 && probPct >= 44 && edgePct >= 0;
-            score = probPct * 1.15 + confScore * 0.85 + edgePct * 2.2 - Math.max(0, bestOdd - 2.2) * 18;
-          } else if (profile === 'AGGRESSIVO') {
-            inBand = bestOdd >= 1.95 && edgePct >= 3;
-            score = edgePct * 3.8 + bestOdd * 11 + confScore * 0.4;
-          } else {
-            inBand = bestOdd >= 1.45 && bestOdd <= 3.15 && edgePct >= 2;
-            score = edgePct * 2.8 + confScore * 0.85 + probPct * 0.55;
-          }
-          if (inBand) score += 25;
-          if (mv?.direction === 'CALO') score += 6;
-          poissonCands.push({ ...opt, _score: score, _inBand: inBand });
-        }
-        if (rows.length) marketsDossier[mktCode] = rows;
-      }
-
-      dossier.push({
-        match_id: a.id,
-        partita: matchLabel,
-        campionato: a.league_name,
-        orario: a.commence_time.slice(0, 16),
-        forma: { casa: a.home_form, trasferta: a.away_form },
-        gol_attesi_poisson: { casa: a.poisson.lambda_home, trasferta: a.poisson.lambda_away },
-        mercati: marketsDossier,
-        movimenti_quote: a.movements.slice(0, 3).map((mv) => ({
-          mercato: mv.market,
-          esito: mv.selection,
-          variazione_pct: mv.pct_change,
-          direzione: mv.direction,
-        })),
-      });
-    }
-
-    poissonCands.sort((a, b) => Number(b._inBand) - Number(a._inBand) || b._score - a._score);
-    const poissonBaseline: AiRecommendedPick[] = [];
-    const usedP = new Set<number>();
-    for (const c of poissonCands) {
-      if (usedP.has(c.match_id)) continue;
-      usedP.add(c.match_id);
-      const { _score, _inBand, ...clean } = c;
-      poissonBaseline.push(clean);
-      if (poissonBaseline.length >= effectiveMax) break;
-    }
-
-    const profileRules =
-      profile === 'PRUDENTE'
-        ? 'privilegia alta probabilità e stabilità (quote ~1.25–2.25)'
-        : profile === 'AGGRESSIVO'
-        ? 'punta su quote più alte (>= 1.90) ed edge interessanti'
-        : 'cerca equilibrio tra edge %, solidità statistica, forma e movimenti quote';
-
-    const selectionRule =
-      explicitIds.length > 0
-        ? `Formula ESATTAMENTE 1 pronostico indipendente per ciascuna delle ${dossier.length} partite fornite.`
-        : `Scegli autonomamente le ${effectiveMax} partite/giocate migliori dal dossier (max 1 per partita).`;
-
-    const availMkts = Array.from(new Set(dossier.flatMap((d) => Object.keys(d.mercati || {})))).sort();
-    const mktsHint = availMkts.length ? availMkts.join(' | ') : '1X2 | OU25';
-    const comparePrompt = `Agisci come analista calcistico indipendente per Calcio Lab.
-Profilo: ${profile} (${profileRules}). Bankroll: ${bankroll}€.
-${selectionRule}
-Usa ESCLUSIVAMENTE match_id, mercati (${mktsHint}) ed esiti esatti presenti dentro "mercati" di quella partita nel dossier JSON (non proporre mercati non quotati).
-DOSSIER PARTITE REALI (JSON):
-${JSON.stringify(dossier)}
-Rispondi SOLO con JSON valido:
-{"overall_view":"2-3 frasi in italiano","picks":[{"match_id":123,"market":"${mktsHint}","selection":"1","confidence":"Alto","stake_units":1.5,"rationale":"2 frasi"}]}`;
+    const comparePrompt = buildActiveBrowserPrompt(
+      profile,
+      bankroll,
+      dossier,
+      effectiveMax,
+      explicitIds,
+      'SINGOLE',
+      false
+    );
 
     const results: AiComparePredictionProviderResult[] = await Promise.all(
       targets.map(async (entry): Promise<AiComparePredictionProviderResult> => {
@@ -4156,77 +4444,9 @@ Rispondi SOLO con JSON valido:
         try {
           const raw = await callSingleBrowserEntry(entry, ADVISORY_SYSTEM_PROMPT, comparePrompt);
           const latency_ms = Math.round(performance.now() - t0);
-          const parsed = extractJsonObjectBrowser(raw);
-          const overall_view = String(parsed.overall_view || parsed.strategy_summary || parsed.sintesi || '').trim();
-          const rawPicks =
-            (Array.isArray(parsed.picks) && parsed.picks) ||
-            (Array.isArray(parsed.pronostici) && parsed.pronostici) ||
-            (Array.isArray(parsed.recommendations) && parsed.recommendations) ||
-            (Array.isArray(parsed.giocate) && parsed.giocate) ||
-            (parsed.market || parsed.mercato || parsed.selection || parsed.esito ? [parsed] : []);
-          const validated: AiRecommendedPick[] = [];
-          const seenMids = new Set<number>();
+          const decision = parseActiveBrowserDecision(raw, matchById, optionLookup, profile, bankroll, effectiveMax);
 
-          for (const rp of rawPicks) {
-            if (!rp || typeof rp !== 'object') continue;
-            let mid = Number(rp.match_id ?? rp.id);
-            if (!Number.isFinite(mid) || !matchById.has(mid)) {
-              const numM = String(rp.match_id ?? rp.id ?? '').match(/\d+/);
-              if (numM) mid = Number(numM[0]);
-            }
-            if (!Number.isFinite(mid) || !matchById.has(mid)) {
-              const pLbl = String(rp.partita || rp.match_label || rp.match || '').toLowerCase();
-              if (pLbl) {
-                for (const [cid, cm] of matchById.entries()) {
-                  if (pLbl.includes(cm.home_team.toLowerCase()) && pLbl.includes(cm.away_team.toLowerCase())) {
-                    mid = cid;
-                    break;
-                  }
-                }
-              }
-            }
-            if ((!Number.isFinite(mid) || !matchById.has(mid)) && matchById.size === 1) {
-              mid = Array.from(matchById.keys())[0];
-            }
-            if (!Number.isFinite(mid) || !matchById.has(mid) || seenMids.has(mid)) continue;
-            const mObj = matchById.get(mid)!;
-            const [mktNorm, selNorm] = normalizeMarketSelectionBrowser(
-              String(rp.market || rp.mercato || ''),
-              String(rp.selection || rp.esito || rp.pick || rp.segno || ''),
-              mObj.home_team,
-              mObj.away_team
-            );
-            let opt = optionLookup.get(`${mid}||${mktNorm}||${selNorm}`);
-            if (!opt) {
-              for (const [k, v] of optionLookup.entries()) {
-                if (k.startsWith(`${mid}||`) && v.selection.toLowerCase() === selNorm.toLowerCase()) {
-                  opt = v;
-                  break;
-                }
-              }
-            }
-            if (!opt) continue;
-            seenMids.add(mid);
-            const confRaw = String(rp.confidence || rp.fiducia || '').trim();
-            const confCap = confRaw.charAt(0).toUpperCase() + confRaw.slice(1).toLowerCase();
-            const conf: 'Alto' | 'Medio' | 'Basso' =
-              confCap === 'Alto' || confCap === 'Medio' || confCap === 'Basso' ? confCap : opt.confidence;
-            const suRaw = Number(rp.stake_units ?? rp.stake);
-            const su = Number.isFinite(suRaw) ? round(Math.max(0.5, Math.min(5.0, suRaw)), 1) : opt.suggested_stake_units;
-            const stakePct = round(Math.max(0.5, Math.min(7.0, su)), 2);
-            const stakeAmt = round(Math.max(bankroll >= 10 ? 1 : 0.5, (bankroll * stakePct) / 100), 2);
-            validated.push({
-              ...opt,
-              confidence: conf,
-              suggested_stake_units: su,
-              suggested_stake_pct: stakePct,
-              suggested_stake_amount: stakeAmt,
-              rationale: String(rp.rationale || rp.motivazione || rp.spiegazione || '').trim() || opt.rationale,
-            });
-            if (validated.length >= effectiveMax) break;
-          }
-
-          if (!validated.length) {
+          if (!decision.picks.length && !decision.passed_matches.length) {
             return {
               provider: entry.provider,
               label: entry.label,
@@ -4234,8 +4454,9 @@ Rispondi SOLO con JSON valido:
               scope: entry.scope,
               status: 'error',
               latency_ms,
-              overall_view,
+              overall_view: decision.summary,
               picks: [],
+              passed_matches: [],
               error: "L'AI ha proposto un mercato/esito non presente tra le quote reali del dossier (es. BTTS o Doppia Chance non quotati). Riprova.",
             };
           }
@@ -4246,8 +4467,9 @@ Rispondi SOLO con JSON valido:
             scope: entry.scope,
             status: 'ok',
             latency_ms,
-            overall_view: overall_view || `Analisi generata da ${entry.label} (${entry.model}).`,
-            picks: validated,
+            overall_view: decision.summary || `Analisi generata da ${entry.label} (${entry.model}).`,
+            picks: decision.picks,
+            passed_matches: decision.passed_matches,
             error: null,
           };
         } catch (err: any) {
@@ -4260,6 +4482,7 @@ Rispondi SOLO con JSON valido:
             latency_ms: Math.round(performance.now() - t0),
             overall_view: '',
             picks: [],
+            passed_matches: [],
             error: String(err?.message || err).slice(0, 220),
           };
         }
@@ -4282,6 +4505,12 @@ Rispondi SOLO con JSON valido:
           involvedMids.push(pk.match_id);
         }
       }
+      for (const pm of r.passed_matches || []) {
+        if (!seenInv.has(pm.match_id)) {
+          seenInv.add(pm.match_id);
+          involvedMids.push(pm.match_id);
+        }
+      }
     }
     for (const pk of poissonBaseline) {
       if (!seenInv.has(pk.match_id)) {
@@ -4294,6 +4523,7 @@ Rispondi SOLO con JSON valido:
     const consensus_by_match: AiConsensusMatchRow[] = involvedMids.map((mid) => {
       const m = matchById.get(mid)!;
       const aiPicks: AiConsensusMatchRow['ai_picks'] = [];
+      const passedByProvider: Record<string, string> = {};
       const votes = new Map<string, { market: string; selection: string; count: number }>();
       for (const r of results) {
         if (r.status !== 'ok') continue;
@@ -4311,7 +4541,12 @@ Rispondi SOLO con JSON valido:
             best_odds: found.best_odds,
             edge_pct: found.edge_pct,
             confidence: found.confidence,
+            ai_prob_pct: found.ai_prob_pct ?? null,
+            trap_risk: found.trap_risk ?? null,
           });
+        } else {
+          const fp = (r.passed_matches || []).find((pm) => pm.match_id === mid);
+          if (fp) passedByProvider[r.provider] = fp.reason;
         }
       }
 
@@ -4350,6 +4585,7 @@ Rispondi SOLO con JSON valido:
             }
           : null,
         ai_picks: aiPicks,
+        passed_by_provider: passedByProvider,
         agreement_level,
         top_choice,
         responded_ais: okAiCount,
@@ -4366,6 +4602,7 @@ Rispondi SOLO con JSON valido:
       league_filter: leagueFilter || 'ALL',
       available_leagues,
       matches_analyzed: poolMatches.length,
+      context_signals,
       poisson_baseline: poissonBaseline,
       results,
       consensus_by_match,

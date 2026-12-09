@@ -46,6 +46,8 @@ export interface MarketConsensusItem {
   fair_prob: number;
   fair_prob_pct: number;
   fair_odds: number;
+  avg_odds?: number;
+  odds_spread_pct?: number;
   best_odds: number;
   best_bookmaker: string;
   bookmaker_count: number;
@@ -126,6 +128,12 @@ export interface MatchAnalysis {
       '1X2': Record<string, PoissonSelection>;
       OU25: Record<string, PoissonSelection>;
       BTTS: Record<string, PoissonSelection>;
+    };
+    derived_markets?: {
+      DC: Record<string, PoissonSelection>;
+      OU15: Record<string, PoissonSelection>;
+      OU35: Record<string, PoissonSelection>;
+      DNB: Record<string, PoissonSelection>;
     };
     top_scores: { score: string; probability: number; fair_odds: number }[];
   };
@@ -376,6 +384,24 @@ export interface AiHistoryItem {
   response: Record<string, any>;
 }
 
+export interface AiPassedMatch {
+  match_id: number;
+  match_label: string;
+  league_name: string;
+  trap_risk?: 'Basso' | 'Medio' | 'Alto' | string;
+  reason: string;
+}
+
+export interface AiContextSignals {
+  matches_in_dossier?: number;
+  standings_used?: boolean;
+  h2h_matches?: number;
+  fatigue_matches?: number;
+  derbies_detected?: number;
+  rss_matches?: number;
+  injuries_api_used?: boolean;
+}
+
 export interface AiRecommendedPick {
   match_id: number;
   league_name: string;
@@ -401,6 +427,12 @@ export interface AiRecommendedPick {
     pct_change: number;
     direction: 'CALO' | 'RIALZO' | 'STABILE';
   } | null;
+  ai_prob_pct?: number | null;
+  ai_edge_pct?: number | null;
+  delta_vs_poisson?: string | null;
+  trap_risk?: 'Basso' | 'Medio' | 'Alto' | null;
+  key_factors_pro?: string[];
+  key_factors_contra?: string[];
   rationale: string;
 }
 
@@ -408,6 +440,7 @@ export interface AiAccumulatorSummary {
   legs_count: number;
   combined_odds: number;
   combined_model_prob_pct: number;
+  combined_ai_prob_pct?: number;
   combined_edge_pct: number;
   suggested_stake_pct: number;
   suggested_stake_units: number;
@@ -423,6 +456,9 @@ export interface AiRecommendationsResponse {
   strategy_summary: string;
   risk_warning: string;
   picks: AiRecommendedPick[];
+  passed_matches?: AiPassedMatch[];
+  selection_mode?: 'ai_active' | 'local_fallback';
+  context_signals?: AiContextSignals;
   accumulator: AiAccumulatorSummary | null;
   available_leagues: string[];
   provider: string;
@@ -441,6 +477,7 @@ export interface AiComparePredictionProviderResult {
   latency_ms: number;
   overall_view: string;
   picks: AiRecommendedPick[];
+  passed_matches?: AiPassedMatch[];
   error: string | null;
 }
 
@@ -465,7 +502,10 @@ export interface AiConsensusMatchRow {
     best_odds: number;
     edge_pct: number;
     confidence: 'Alto' | 'Medio' | 'Basso';
+    ai_prob_pct?: number | null;
+    trap_risk?: 'Basso' | 'Medio' | 'Alto' | null;
   }[];
+  passed_by_provider?: Record<string, string>;
   agreement_level: 'UNANIME' | 'MAGGIORANZA' | 'DIVERGENTE' | 'SINGOLA' | 'SOLO_POISSON';
   top_choice: {
     market: string;
@@ -485,6 +525,7 @@ export interface AiComparePredictionsResponse {
   poisson_baseline: AiRecommendedPick[];
   results: AiComparePredictionProviderResult[];
   consensus_by_match: AiConsensusMatchRow[];
+  context_signals?: AiContextSignals;
   history_id?: number;
   created_at?: string;
   requested_by?: AiRequestAuthor;
