@@ -466,6 +466,20 @@ def _extract_chat_completion_text(data: dict[str, Any], provider_name: str) -> s
     )
 
 
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+)
+
+
+def _sanitize_error_text(exc: Any) -> str:
+    """Rimuove eventuali parametri ?key=... / apiKey=... dai messaggi di errore prima di loggarli o mostrarli in UI."""
+    txt = str(exc or "")
+    txt = re.sub(r"([?&](?:key|apiKey|token)=)[^&\s'\"]+", r"\1***", txt, flags=re.IGNORECASE)
+    return txt
+
+
 async def _call_single_provider(
     provider: str,
     api_key: str,
@@ -477,47 +491,116 @@ async def _call_single_provider(
     expect_json: bool = False,
 ) -> str:
     if provider == "gemini":
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        is_gemma = "gemma" in model.lower()
-        text_prompt = f"{system_prompt}\n\n{user_prompt}" if is_gemma else user_prompt
-        parts: list[dict[str, Any]] = [{"text": text_prompt}]
-        if image_bytes:
-            parts.append({
-                "inline_data": {
-                    "mime_type": image_mime,
-                    "data": base64.b64encode(image_bytes).decode("ascii"),
+        primary_model = (model or "gemini-2.5-flash").strip()
+        models_to_try: list[str] = [primary_model]
+        for alt_m in GEMINI_FALLBACK_MODELS:
+            if alt_m.lower() != primary_model.lower() and alt_m not in models_to_try:
+                models_to_try.append(alt_m)
+
+        headers = {"x-goog-api-key": api_key}
+        last_err_msg = "Gemini temporaneamente non disponibile (HTTP 503)."
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for idx_m, cand_model in enumerate(models_to_try[:3]):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
+                is_gemma = "gemma" in cand_model.lower()
+                text_prompt = f"{system_prompt}\n\n{user_prompt}" if is_gemma else user_prompt
+                parts: list[dict[str, Any]] = [{"text": text_prompt}]
+                if image_bytes:
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": image_mime,
+                            "data": base64.b64encode(image_bytes).decode("ascii"),
+                        }
+                    })
+                gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 4096}
+                if expect_json and not is_gemma:
+                    gen_cfg["responseMimeType"] = "application/json"
+                payload: dict[str, Any] = {
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": gen_cfg,
                 }
-            })
-        gen_cfg: dict[str, Any] = {"temperature": 0.2, "maxOutputTokens": 4096}
-        if expect_json and not is_gemma:
-            gen_cfg["responseMimeType"] = "application/json"
-        payload: dict[str, Any] = {
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": gen_cfg,
-        }
-        if not is_gemma:
-            payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(url, params={"key": api_key}, json=payload)
-            if resp.status_code == 400 and "responseMimeType" in gen_cfg:
-                payload_retry = {
-                    **payload,
-                    "generationConfig": {k: v for k, v in gen_cfg.items() if k != "responseMimeType"},
-                }
-                resp = await client.post(url, params={"key": api_key}, json=payload_retry)
-            resp.raise_for_status()
-            data = resp.json()
-            cands = data.get("candidates") or []
-            if not cands:
-                raise RuntimeError("Gemini ha restituito una risposta vuota.")
-            resp_parts = ((cands[0].get("content") or {}).get("parts")) or []
-            # Escludi eventuali parti interne 'thought' di Gemini 2.5
-            non_thought = [p.get("text", "") for p in resp_parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
-            all_txt = non_thought or [p.get("text", "") for p in resp_parts if isinstance(p, dict) and p.get("text")]
-            out_txt = "\n".join(all_txt).strip()
-            if not out_txt:
-                raise RuntimeError("Gemini ha restituito testo vuoto.")
-            return out_txt
+                if not is_gemma:
+                    payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
+
+                # Su modello primario fa 1 retry breve in caso di 503/429/500/502/504, poi fallback su modello stabile
+                max_attempts = 2 if idx_m == 0 else 1
+                resp: httpx.Response | None = None
+                for attempt in range(max_attempts):
+                    try:
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 400 and "responseMimeType" in gen_cfg:
+                            payload_retry = {
+                                **payload,
+                                "generationConfig": {k: v for k, v in gen_cfg.items() if k != "responseMimeType"},
+                            }
+                            resp = await client.post(url, headers=headers, json=payload_retry)
+                    except httpx.RequestError as req_exc:
+                        last_err_msg = f"Gemini ({cand_model}) errore rete: {_sanitize_error_text(req_exc)[:140]}"
+                        resp = None
+                        if attempt + 1 < max_attempts:
+                            await asyncio.sleep(1.2)
+                            continue
+                        break
+
+                    if resp.status_code == 200:
+                        break
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        detail = ""
+                        try:
+                            detail = str((resp.json().get("error") or {}).get("message") or "")[:120]
+                        except Exception:
+                            pass
+                        last_err_msg = (
+                            f"Gemini ({cand_model}) temporaneamente sovraccarico (HTTP {resp.status_code})"
+                            + (f": {detail}" if detail else ".")
+                        )
+                        if attempt + 1 < max_attempts:
+                            await asyncio.sleep(1.2)
+                            continue
+                        break
+                    # Altri errori (es. 404 modello non disponibile -> prova fallback; 401/403 chiave errata -> stop)
+                    detail = ""
+                    try:
+                        detail = str((resp.json().get("error") or {}).get("message") or "")[:140]
+                    except Exception:
+                        pass
+                    last_err_msg = f"Gemini ({cand_model}) HTTP {resp.status_code}" + (f": {detail}" if detail else "")
+                    if resp.status_code in (401, 403):
+                        raise RuntimeError(last_err_msg)
+                    break
+
+                if resp is not None and resp.status_code == 200:
+                    data = resp.json()
+                    cands = data.get("candidates") or []
+                    if not cands:
+                        last_err_msg = f"Gemini ({cand_model}) ha restituito una risposta vuota."
+                        continue
+                    resp_parts = ((cands[0].get("content") or {}).get("parts")) or []
+                    # Escludi eventuali parti interne 'thought' di Gemini 2.5+
+                    non_thought = [
+                        p.get("text", "")
+                        for p in resp_parts
+                        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                    ]
+                    all_txt = non_thought or [p.get("text", "") for p in resp_parts if isinstance(p, dict) and p.get("text")]
+                    out_txt = "\n".join(all_txt).strip()
+                    if out_txt:
+                        if idx_m > 0:
+                            logger.info("Gemini fallback riuscito: %s -> %s", primary_model, cand_model)
+                        return out_txt
+                    last_err_msg = f"Gemini ({cand_model}) ha restituito testo vuoto."
+                    continue
+
+                if idx_m + 1 < min(len(models_to_try), 3):
+                    logger.warning(
+                        "Gemini modello '%s' fallito (%s), provo fallback '%s'...",
+                        cand_model,
+                        last_err_msg,
+                        models_to_try[idx_m + 1],
+                    )
+                    continue
+
+        raise RuntimeError(last_err_msg)
 
     if provider == "openrouter":
         safe_model = normalize_openrouter_free_model(model, strict=True)
@@ -4093,7 +4176,8 @@ async def compare_ai_predictions(
             }
         except Exception as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000)
-            logger.warning("Confronto Multi-AI errore su %s (%s): %s", prov, model_name, exc)
+            clean_err = _sanitize_error_text(exc)
+            logger.warning("Confronto Multi-AI errore su %s (%s): %s", prov, model_name, clean_err)
             return {
                 "provider": prov,
                 "label": label,
@@ -4104,7 +4188,7 @@ async def compare_ai_predictions(
                 "overall_view": "",
                 "picks": [],
                 "passed_matches": [],
-                "error": str(exc)[:220],
+                "error": clean_err[:220],
             }
 
     results = list(await asyncio.gather(*(_run_one(e) for e in target_providers)))
@@ -4359,7 +4443,8 @@ Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake),
                 "error": None,
             }
         except Exception as exc:
-            logger.warning("Confronto Chat Multi-AI errore su %s (%s): %s", prov, model_name, exc)
+            clean_err = _sanitize_error_text(exc)
+            logger.warning("Confronto Chat Multi-AI errore su %s (%s): %s", prov, model_name, clean_err)
             return {
                 "provider": prov,
                 "label": label,
@@ -4368,7 +4453,7 @@ Se l'utente chiede consigli sulle giocate (singole, multiple, schedina o stake),
                 "status": "error",
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
                 "reply": "",
-                "error": str(exc)[:220],
+                "error": clean_err[:220],
             }
 
     results = list(await asyncio.gather(*(_run_chat_one(e) for e in target_providers)))

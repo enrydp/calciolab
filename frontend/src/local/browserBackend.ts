@@ -1267,49 +1267,72 @@ async function callSingleBrowserEntry(
 ): Promise<string> {
   const { provider, apiKey, model } = entry;
   if (provider === 'gemini') {
-    const isGemma = model.toLowerCase().includes('gemma');
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const parts: any[] = [{ text: isGemma ? `${systemPrompt}\n\n${userPrompt}` : userPrompt }];
-    if (imageBase64) {
-      parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
-    }
+    const primary = (model || 'gemini-2.5-flash').trim();
+    const fallbacks = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+    const modelsToTry = [primary, ...fallbacks.filter((m) => m.toLowerCase() !== primary.toLowerCase())].slice(0, 3);
     const wantsJson = /Rispondi SOLO con (?:un oggetto )?JSON/i.test(userPrompt);
-    const genConfig: Record<string, any> = { temperature: 0.2, maxOutputTokens: 4096 };
-    if (wantsJson && !isGemma) {
-      genConfig.responseMimeType = 'application/json';
+    let lastErr = 'Gemini temporaneamente sovraccarico (HTTP 503).';
+
+    for (let idx = 0; idx < modelsToTry.length; idx++) {
+      const candModel = modelsToTry[idx];
+      const isGemma = candModel.toLowerCase().includes('gemma');
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candModel)}:generateContent`;
+      const parts: any[] = [{ text: isGemma ? `${systemPrompt}\n\n${userPrompt}` : userPrompt }];
+      if (imageBase64) {
+        parts.push({ inline_data: { mime_type: imageMime, data: imageBase64 } });
+      }
+      const genConfig: Record<string, any> = { temperature: 0.2, maxOutputTokens: 4096 };
+      if (wantsJson && !isGemma) {
+        genConfig.responseMimeType = 'application/json';
+      }
+      const bodyObj: any = {
+        contents: [{ role: 'user', parts }],
+        generationConfig: genConfig,
+      };
+      if (!isGemma) {
+        bodyObj.system_instruction = { parts: [{ text: systemPrompt }] };
+      }
+
+      const maxAttempts = idx === 0 ? 2 : 1;
+      let resp: Response | null = null;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify(bodyObj),
+        });
+        if (resp.status === 400 && genConfig.responseMimeType) {
+          const retryCfg = { ...genConfig };
+          delete retryCfg.responseMimeType;
+          resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify({ ...bodyObj, generationConfig: retryCfg }),
+          });
+        }
+        if (resp.ok) break;
+        const txt = await resp.text();
+        lastErr = `Gemini (${candModel}) HTTP ${resp.status}: ${txt.slice(0, 140)}`;
+        if (resp.status === 401 || resp.status === 403) {
+          throw new Error(lastErr);
+        }
+        if ([429, 500, 502, 503, 504].includes(resp.status) && attempt + 1 < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        break;
+      }
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        const respParts: any[] = data?.candidates?.[0]?.content?.parts || [];
+        const nonThought = respParts.filter((p) => p && typeof p.text === 'string' && !p.thought).map((p) => p.text);
+        const allTxt = nonThought.length ? nonThought : respParts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
+        const out = allTxt.join('\n').trim();
+        if (out) return out;
+        lastErr = `Gemini (${candModel}) ha restituito testo vuoto.`;
+      }
     }
-    const bodyObj: any = {
-      contents: [{ role: 'user', parts }],
-      generationConfig: genConfig,
-    };
-    if (!isGemma) {
-      bodyObj.system_instruction = { parts: [{ text: systemPrompt }] };
-    }
-    let resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(bodyObj),
-    });
-    if (resp.status === 400 && genConfig.responseMimeType) {
-      const retryCfg = { ...genConfig };
-      delete retryCfg.responseMimeType;
-      resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...bodyObj, generationConfig: retryCfg }),
-      });
-    }
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(`Gemini HTTP ${resp.status}: ${txt.slice(0, 160)}`);
-    }
-    const data = await resp.json();
-    const respParts: any[] = data?.candidates?.[0]?.content?.parts || [];
-    const nonThought = respParts.filter((p) => p && typeof p.text === 'string' && !p.thought).map((p) => p.text);
-    const allTxt = nonThought.length ? nonThought : respParts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
-    return allTxt.join('\n').trim();
+    throw new Error(lastErr);
   }
 
   if (provider === 'openrouter') {
