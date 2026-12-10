@@ -2665,46 +2665,50 @@ def _build_active_ai_prompt(
         "PRUDENTE": (
             "privilegia alta probabilità reale (stima AI >= 50%), quote contenute (~1.20–2.25) e bassa varianza; "
             "se disponibili in 'mercati' sfrutta mercati di copertura reali (DC 1X/X2, OU15 Over 1.5, DNB, OU35 Under 3.5); "
-            "evita giocate con trap_risk Alto, derby imprevedibili o partite con forti dubbi di formazione; "
-            "preferisci dichiarare PASSA (in passed_matches) sulle partite troppo incerte anziché forzare un pronostico debole"
+            "se una gara ha qualche incognita proponi comunque l'esito più prudente con confidence Basso/Medio e stake ridotto (0.5–1.0u), "
+            "riservando passed_matches (NO BET) solo a vere trappole estreme"
         ),
         "BILANCIATO": (
             "cerca il miglior equilibrio tra stima probabilistica AI, valore matematico (edge_ibrido_pct e edge_vs_sharp_pct), "
             "classifica/motivazioni, forma recente, H2H, spread tra bookmaker e movimenti quote (fascia indicativa ~1.45–3.15); "
-            "scarta in passed_matches eventuali value bet 'trappola' contraddette da mercato sharp, assenze, fatica o quota in forte rialzo"
+            "usa passed_matches (NO BET) solo per vere trappole estreme contraddette da più segnali forti (es. quota in forte rialzo + assenze pesanti confermate)"
         ),
         "AGGRESSIVO": (
             "punta su quote più alte (>= 1.90) ed edge interessanti dove almeno due segnali concreti "
-            "(forma recente, classifica, H2H, spread bookmaker / edge_vs_sharp_pct positivo, calo quota o news) "
-            "supportano uno scenario tattico credibile, accettando maggiore varianza ma evitando giocate prive di logica"
+            "(forma recente, classifica, H2H, spread bookmaker / edge_vs_sharp_pct, calo quota o news) "
+            "supportano uno scenario tattico credibile, accettando maggiore varianza; usa passed_matches solo se una gara è totalmente priva di logica"
         ),
     }[profile]
 
     if bet_mode == "MULTIPLA":
         if explicit_ids:
             selection_rule = (
-                f"Modalità MULTIPLA: analizza le {len(dossier)} partite selezionate dall'utente. "
-                f"Inserisci in 'picks' le gambe coerenti col profilo {profile} (idealmente 2–{len(dossier)} selezioni, max 1 per partita) "
-                f"ed elenca in 'passed_matches' eventuali partite troppo rischiose/trappola che consigli di togliere dalla multipla."
+                f"Modalità MULTIPLA (selezione manuale utente): l'utente ha scelto espressamente queste {len(dossier)} partite. "
+                f"Inserisci in 'picks' il miglior esito coerente col profilo {profile} (max 1 per partita) per tutte le {len(dossier)} partite scelte, "
+                f"segnalando eventuali gare più delicate tramite trap_risk e key_factors_contra; "
+                f"usa 'passed_matches' solo se una partita è una trappola estrema con segnali chiaramente contrari."
             )
         else:
             selection_rule = (
-                f"Modalità MULTIPLA: scegli autonomamente da 2 a {effective_max} selezioni coerenti dal dossier "
-                f"(massimo 1 giocata per partita, evitando gare con trap_risk Alto) per costruire una multipla sensata "
-                f"e segnala in 'passed_matches' le eventuali trappole scartate."
+                f"Modalità MULTIPLA: scegli autonomamente {effective_max} selezioni coerenti dal dossier "
+                f"(massimo 1 giocata per partita, cercando di arrivare a {effective_max} gambe solide evitando gare con trap_risk Alto). "
+                f"Usa 'passed_matches' con parsimonia solo per vere trappole estreme."
             )
     else:
         if explicit_ids:
             selection_rule = (
-                f"Analizza ESATTAMENTE le {len(dossier)} partite selezionate dall'utente (massimo 1 giocata per partita): "
-                f"per ciascuna partita scegli il mercato/esito migliore in 'picks' OPPURE, se è una trappola o troppo incerta "
-                f"per il profilo {profile}, inseriscila esplicitamente in 'passed_matches' spiegando perché conviene PASSARE (NO BET)."
+                f"Selezione manuale utente: l'utente ha scelto ESATTAMENTE queste {len(dossier)} partite perché vuole un'indicazione concreta su ciascuna. "
+                f"Inserisci in 'picks' la miglior giocata (massimo 1 per partita) per TUTTE le {len(dossier)} partite selezionate: "
+                f"se una partita è equilibrata o rischiosa NON scartarla come NO BET, ma proponi comunque l'esito più solido "
+                f"evidenziando onestamente trap_risk ('Medio' o 'Alto'), confidence ('Basso'), stake ridotto (0.5–1.0u) e rischi in key_factors_contra. "
+                f"Lascia 'passed_matches' vuoto ([]) salvo impossibilità assoluta di lettura."
             )
         else:
             selection_rule = (
-                f"Scegli autonomamente fino a {effective_max} giocate migliori dal dossier (massimo 1 per partita). "
-                f"Se alcune partite sembrano trappole o troppo incerte per il profilo {profile}, scartale e segnalale in 'passed_matches' "
-                f"(meglio qualche giocata solida in meno che forzare un pronostico poco realistico)."
+                f"Scegli autonomamente le {effective_max} migliori giocate dal dossier (massimo 1 per partita), puntando a fornire effettivamente {effective_max} proposte concrete "
+                f"(o leggermente meno solo se il dossier ha meno gare giocabili). "
+                f"Usa 'passed_matches' (NO BET) con parsimonia SOLO per vere trappole estreme, non per scartare partite semplicemente equilibrate "
+                f"(per quelle basta ridurre confidence e stake_units)."
             )
 
     available_market_codes = sorted({mkt for d in dossier for mkt in d.get("mercati", {}).keys()})
@@ -2736,8 +2740,8 @@ def _build_active_ai_prompt(
             "\n6. MODALITÀ DEDICATA MULTIGOL CONSIGLIATO: devi proporre ESCLUSIVAMENTE giocate del mercato `MULTIGOL` "
             "(Partita: MG 1-2..MG 3-6, Casa: MG Casa 1-2..MG Casa 2-4, Ospite: MG Ospite 1-2..MG Ospite 2-4) "
             "presenti in `mercati.MULTIGOL`. Usa `contesto_quote_base`, gol attesi Poisson, volatilità ultime 5 gare, "
-            "H2H, classifica e notizie per individuare la fascia Multigol più solida per il profilo richiesto, oppure "
-            "inserisci la gara in `passed_matches` (NO BET) se la partita è troppo imprevedibile sul numero di gol."
+            "H2H, classifica e notizie per individuare la fascia Multigol più solida per il profilo richiesto "
+            "(sulle partite più equilibrate o volatili preferisci fasce protettive più ampie come MG 1-4, MG 1-5 o MG 2-5 invece di dichiarare NO BET)."
         )
     elif "MULTIGOL" in available_market_codes:
         multigol_note = (
@@ -2760,7 +2764,7 @@ Modalità: {bet_mode} | Bankroll di riferimento: {bankroll}€.
 
 METODO DI RAGIONAMENTO OBBLIGATORIO (prima di emettere ogni pronostico):
 1. NON copiare ciecamente l'edge più alto di Poisson: confronta SEMPRE `prob_poisson_pct`, `prob_sharp_fair_pct` (Pinnacle/Betfair se presente), `prob_mercato_fair_pct` e `prob_ibrida_pct`.
-2. ANCORAGGIO ANTI-OVERCONFIDENCE: il consenso sharp/mercato incorpora già informazioni su rose e liquidità. NON discostare `ai_prob_pct` di oltre ±7-8 punti percentuali rispetto a `prob_sharp_fair_pct` (o `prob_mercato_fair_pct`) a meno di segnali forti e convergenti (assenze pesanti confermate, turnover netto, calo quota marcato). Diffida di edge Poisson > 15% con `edge_vs_sharp_pct` fortemente negativo (< -4%): spesso indicano un rischio trappola.
+2. ANCORAGGIO ANTI-OVERCONFIDENCE REALISTICO: il consenso sharp/mercato incorpora già informazioni su rose e liquidità, quindi NON discostare `ai_prob_pct` di oltre ±7-8 punti percentuali rispetto a `prob_sharp_fair_pct` (o `prob_mercato_fair_pct`) a meno di segnali forti e convergenti. NOTA IMPORTANTE SUI BOOKMAKER ADM: un `edge_vs_sharp_pct` leggermente negativo (tra -5% e 0%) è del tutto normale per via dell'aggio dei bookmaker europei/ADM e NON è da solo motivo per dichiarare NO BET! Segnala invece `trap_risk: Alto` (o scarta solo nei casi estremi) quando `edge_vs_sharp_pct < -8%` unito a forte rialzo quota o assenze pesanti confermate.
 3. Integra TUTTI i segnali del dossier: classifica e motivazioni, spaccato casa/trasferta, trend e volatilità ultime 5 gare, scontri diretti (H2H), calendario/riposo, flag derby, movimenti quote, notizie RSS (con data/snippet), infortuni API e (se presenti) formazioni/metriche avanzate.
 4. RAGIONA PRIMA DI DECIDERE: per ogni giocata compila PRIMA `key_factors_pro`, `key_factors_contra`, `delta_vs_poisson` e `trap_risk`, e SOLO DOPO fissa `ai_prob_pct`, `market` e `selection`.
 5. Usa ESCLUSIVAMENTE `match_id`, mercati ({markets_hint}) ed esiti ({sels_hint}) effettivamente presenti dentro "mercati" di quella partita nel dossier JSON. NON inventare mai quote, partite, mercati non quotati o assenze non presenti nei dati.{multigol_note}
@@ -2786,14 +2790,9 @@ Rispondi SOLO con un oggetto JSON valido (nessun testo extra, nessun markdown) m
       "rationale": "2 frasi concrete in italiano che sintetizzano perché hai scelto proprio questo esito rispetto alle alternative"
     }}
   ],
-  "passed_matches": [
-    {{
-      "match_id": 456,
-      "trap_risk": "Alto",
-      "reason": "1 frase concreta sul perché consigli NO BET / PASSA su questa partita"
-    }}
-  ]
-}}"""
+  "passed_matches": []
+}}
+(Compila `passed_matches` con oggetti `{{"match_id": ..., "trap_risk": "Alto", "reason": "..."}}` SOLO in caso di vere trappole estreme; altrimenti lascialo `[]`.)"""
 
 
 def _clamp_profile_stake(
