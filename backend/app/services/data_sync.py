@@ -10,14 +10,52 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import ApiCache, Match, OddsSnapshot, TeamStats, User
+from app.models import ApiCache, HistoricalMatch, Match, OddsSnapshot, TeamStats, User
 from app.services.notifications import set_active_group_odds_slot
 from app.services.poisson import (
     compute_expected_goals,
     compute_market_consensus,
     evaluate_value_bets,
+    get_league_dixon_coles_rho,
     poisson_match_probabilities,
 )
+
+# Priorità bookmaker per catturare sempre i riferimenti sharp (Pinnacle/Betfair) + ADM/EU principali
+_BOOKMAKER_PRIORITY_ORDER: tuple[str, ...] = (
+    "pinnacle",
+    "betfair_ex_eu",
+    "betfair",
+    "matchbook",
+    "marathonbet",
+    "bet365",
+    "snai",
+    "sisal",
+    "eurobet",
+    "lottomatica",
+    "goldbet",
+    "williamhill",
+    "unibet_eu",
+    "unibet",
+    "betclic",
+    "onexbet",
+    "1xbet",
+)
+
+
+def _select_prioritized_bookmakers(bookmakers: list[dict[str, Any]], max_count: int = 10) -> list[dict[str, Any]]:
+    """Ordina i bookmaker dando massima priorità agli sharp (Pinnacle, Betfair) e ai principali ADM/EU."""
+    if not bookmakers:
+        return []
+
+    def _prio(bm: dict[str, Any]) -> tuple[int, str]:
+        key = str(bm.get("key") or "").strip().lower()
+        title = str(bm.get("title") or "").strip().lower()
+        for idx, hint in enumerate(_BOOKMAKER_PRIORITY_ORDER):
+            if hint == key or hint in key or hint in title:
+                return idx, title
+        return len(_BOOKMAKER_PRIORITY_ORDER), title
+
+    return sorted(bookmakers, key=_prio)[:max_count]
 
 logger = logging.getLogger("calciolab.sync")
 
@@ -531,7 +569,7 @@ async def sync_odds_from_the_odds_api(
                 league_matches_count += 1
                 near_kickoff = timedelta(0) <= (commence_dt - now) <= timedelta(minutes=25)
 
-                for bm in ev.get("bookmakers", [])[:8]:
+                for bm in _select_prioritized_bookmakers(ev.get("bookmakers", []), max_count=10):
                     bm_title = bm.get("title", bm.get("key", "Bookmaker"))
                     for mkt in bm.get("markets", []):
                         mkey = mkt.get("key")
@@ -560,21 +598,34 @@ async def sync_odds_from_the_odds_api(
                                     )
                                 )
                                 snapshots_added += 1
-                        elif mkey == "totals":
+                        elif mkey in ("totals", "alternate_totals"):
                             for out in mkt.get("outcomes", []):
                                 point = out.get("point")
-                                if point is not None and abs(float(point) - 2.5) > 0.01:
+                                if point is None:
+                                    pt_val = 2.5
+                                else:
+                                    try:
+                                        pt_val = float(point)
+                                    except Exception:
+                                        continue
+                                if abs(pt_val - 2.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU25", "2.5"
+                                elif abs(pt_val - 1.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU15", "1.5"
+                                elif abs(pt_val - 3.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU35", "3.5"
+                                else:
                                     continue
                                 name = out.get("name", "")
                                 price = float(out.get("price", 0))
                                 if price <= 1.0:
                                     continue
-                                sel = "Over 2.5" if name.lower().startswith("over") else "Under 2.5"
+                                sel = f"Over {line_lbl}" if name.lower().startswith("over") else f"Under {line_lbl}"
                                 db.add(
                                     OddsSnapshot(
                                         match_id=match.id,
                                         bookmaker=bm_title,
-                                        market="OU25",
+                                        market=mkt_code,
                                         selection=sel,
                                         odds=round(price, 2),
                                         captured_at=now,
@@ -649,12 +700,13 @@ async def sync_btts_odds_for_matches(
     user: User | None = None,
     force: bool = False,
     cache_minutes: int | None = None,
+    include_extra_markets: bool = False,
 ) -> dict[str, Any]:
     """
-    Scarica on-demand le quote reali Gol/NoGol (BTTS) da The Odds API tramite endpoint
-    per singolo evento (/v4/sports/{sport}/events/{eventId}/odds?markets=btts) con cache
-    adattiva per partita (default 6 ore; 90 min se la partita inizia entro 2 ore).
-    Supporta failover automatico tra le chiavi del gruppo (fino a 4).
+    Scarica on-demand le quote reali Gol/NoGol (BTTS) — e opzionalmente Doppia Chance (DC),
+    Draw No Bet (DNB) e Over/Under 1.5 / 3.5 — da The Odds API tramite endpoint per singolo evento
+    con cache adattiva per partita (default 6 ore; 90 min se la partita inizia entro 2 ore).
+    Supporta failover automatico tra le chiavi del gruppo (fino a 4) e fallback sicuro a solo BTTS.
     """
     candidates, is_personal = resolve_odds_api_candidates(user)
     if not candidates:
@@ -672,6 +724,7 @@ async def sync_btts_odds_for_matches(
     to_fetch: list[tuple[Match, str, str, int]] = []
     cached_count = 0
     skipped_count = 0
+    cache_prefix = "extramkts_event_" if include_extra_markets else "btts_event_"
 
     for m in matches:
         if m.is_demo or not (m.external_id or "").startswith("oddsapi_"):
@@ -693,14 +746,14 @@ async def sync_btts_odds_for_matches(
         is_imminent = timedelta(0) <= (_to_utc(m.commence_time) - now) <= timedelta(hours=2)
         eff_match_ttl = min(base_cache_minutes, 90) if is_imminent else base_cache_minutes
 
-        cache_key = f"btts_event_{m.id}"
+        cache_key = f"{cache_prefix}{m.id}"
         if not force:
             cached_row = db.query(ApiCache).filter(ApiCache.cache_key == cache_key).first()
             if cached_row and _to_utc(cached_row.fetched_at) + timedelta(minutes=eff_match_ttl) > now:
                 cached_count += 1
                 continue
 
-        if not force:
+        if not force and not include_extra_markets:
             recent_snap = (
                 db.query(OddsSnapshot)
                 .filter(
@@ -729,6 +782,7 @@ async def sync_btts_odds_for_matches(
     sem = asyncio.Semaphore(4)
     errors: list[str] = []
     exhausted_slots: set[int] = set()
+    requested_markets = "btts,double_chance,draw_no_bet,alternate_totals" if include_extra_markets else "btts"
 
     async def _fetch_one(
         client: httpx.AsyncClient, m: Match, sport: str, event_id: str, eff_match_ttl: int
@@ -736,7 +790,7 @@ async def sync_btts_odds_for_matches(
         url = f"https://api.the-odds-api.com/v4/sports/{sport}/events/{event_id}/odds"
         params = {
             "regions": "eu",
-            "markets": "btts",
+            "markets": requested_markets,
             "oddsFormat": "decimal",
         }
         async with sem:
@@ -761,6 +815,16 @@ async def sync_btts_odds_for_matches(
                     exhausted_slots,
                     is_personal=is_personal,
                 )
+                # Se un mercato extra non è supportato su questo campionato (HTTP 422), ritenta con solo btts
+                if include_extra_markets and resp is not None and resp.status_code == 422:
+                    resp, _used_slot, rem, used, rec_slot = await request_the_odds_api_with_failover(
+                        client,
+                        url,
+                        {"regions": "eu", "markets": "btts", "oddsFormat": "decimal"},
+                        candidates,
+                        exhausted_slots,
+                        is_personal=is_personal,
+                    )
                 if resp is None or resp.status_code != 200:
                     code = resp.status_code if resp is not None else 0
                     return {
@@ -819,53 +883,145 @@ async def sync_btts_odds_for_matches(
         if row.get("recommended_slot") is not None:
             last_recommended_slot = row["recommended_slot"]
 
-        cache_key = f"btts_event_{m.id}"
+        cache_key = f"{cache_prefix}{m.id}"
         if not row["ok"]:
             errors.append(row["error"])
-            # Su 404/422 metti in cache 60 min per evitare chiamate ripetute a vuoto
             if row["status_code"] in (404, 422):
                 _set_cache(db, cache_key, "the_odds_api_btts", {"empty": True}, ttl_minutes=60)
             continue
 
-        has_existing_btts = (
-            db.query(OddsSnapshot.id)
-            .filter(OddsSnapshot.match_id == m.id, OddsSnapshot.market == "BTTS")
-            .first()
-            is not None
-        )
+        existing_mkts = {
+            r[0]
+            for r in db.query(OddsSnapshot.market)
+            .filter(OddsSnapshot.match_id == m.id)
+            .distinct()
+            .all()
+        }
         near_kickoff = timedelta(0) <= (_to_utc(m.commence_time) - now) <= timedelta(minutes=25)
         added_for_match = 0
+        ht_low = (m.home_team or "").strip().lower()
+        at_low = (m.away_team or "").strip().lower()
 
-        for bm in row["bookmakers"][:8]:
+        for bm in _select_prioritized_bookmakers(row["bookmakers"], max_count=10):
             bm_title = bm.get("title", bm.get("key", "Bookmaker"))
             for mkt in bm.get("markets", []):
-                if mkt.get("key") != "btts":
-                    continue
-                for out in mkt.get("outcomes", []):
-                    oname = (out.get("name") or "").strip().lower()
-                    price = float(out.get("price", 0) or 0)
-                    if price <= 1.0:
-                        continue
-                    if oname in ("yes", "gol", "si", "sì"):
-                        sel = "Gol"
-                    elif oname in ("no", "nogol", "no gol"):
-                        sel = "NoGol"
-                    else:
-                        continue
-                    db.add(
-                        OddsSnapshot(
-                            match_id=m.id,
-                            bookmaker=bm_title,
-                            market="BTTS",
-                            selection=sel,
-                            odds=round(price, 2),
-                            captured_at=now,
-                            is_opening=not has_existing_btts,
-                            is_closing=near_kickoff,
+                mkey = mkt.get("key")
+                if mkey == "btts":
+                    for out in mkt.get("outcomes", []):
+                        oname = (out.get("name") or "").strip().lower()
+                        price = float(out.get("price", 0) or 0)
+                        if price <= 1.0:
+                            continue
+                        if oname in ("yes", "gol", "si", "sì"):
+                            sel = "Gol"
+                        elif oname in ("no", "nogol", "no gol"):
+                            sel = "NoGol"
+                        else:
+                            continue
+                        db.add(
+                            OddsSnapshot(
+                                match_id=m.id,
+                                bookmaker=bm_title,
+                                market="BTTS",
+                                selection=sel,
+                                odds=round(price, 2),
+                                captured_at=now,
+                                is_opening="BTTS" not in existing_mkts,
+                                is_closing=near_kickoff,
+                            )
                         )
-                    )
-                    added_for_match += 1
-                    snapshots_added += 1
+                        added_for_match += 1
+                        snapshots_added += 1
+                elif mkey == "double_chance":
+                    for out in mkt.get("outcomes", []):
+                        oname = (out.get("name") or "").strip().lower()
+                        price = float(out.get("price", 0) or 0)
+                        if price <= 1.0:
+                            continue
+                        sel = None
+                        if oname in ("1x", "home/draw", "home or draw") or (ht_low and ht_low in oname and ("draw" in oname or "x" in oname)):
+                            sel = "1X"
+                        elif oname in ("x2", "draw/away", "draw or away", "away/draw") or (at_low and at_low in oname and ("draw" in oname or "x" in oname)):
+                            sel = "X2"
+                        elif oname in ("12", "home/away", "home or away") or (ht_low and at_low and ht_low in oname and at_low in oname):
+                            sel = "12"
+                        if not sel:
+                            continue
+                        db.add(
+                            OddsSnapshot(
+                                match_id=m.id,
+                                bookmaker=bm_title,
+                                market="DC",
+                                selection=sel,
+                                odds=round(price, 2),
+                                captured_at=now,
+                                is_opening="DC" not in existing_mkts,
+                                is_closing=near_kickoff,
+                            )
+                        )
+                        added_for_match += 1
+                        snapshots_added += 1
+                elif mkey == "draw_no_bet":
+                    for out in mkt.get("outcomes", []):
+                        oname = (out.get("name") or "").strip().lower()
+                        price = float(out.get("price", 0) or 0)
+                        if price <= 1.0:
+                            continue
+                        sel = None
+                        if oname in ("1", "home", "1 dnb") or (ht_low and oname == ht_low):
+                            sel = "1 DNB"
+                        elif oname in ("2", "away", "2 dnb") or (at_low and oname == at_low):
+                            sel = "2 DNB"
+                        if not sel:
+                            continue
+                        db.add(
+                            OddsSnapshot(
+                                match_id=m.id,
+                                bookmaker=bm_title,
+                                market="DNB",
+                                selection=sel,
+                                odds=round(price, 2),
+                                captured_at=now,
+                                is_opening="DNB" not in existing_mkts,
+                                is_closing=near_kickoff,
+                            )
+                        )
+                        added_for_match += 1
+                        snapshots_added += 1
+                elif mkey == "alternate_totals":
+                    for out in mkt.get("outcomes", []):
+                        point = out.get("point")
+                        if point is None:
+                            continue
+                        try:
+                            pt_val = float(point)
+                        except Exception:
+                            continue
+                        if abs(pt_val - 1.5) <= 0.01:
+                            mkt_code, line_lbl = "OU15", "1.5"
+                        elif abs(pt_val - 3.5) <= 0.01:
+                            mkt_code, line_lbl = "OU35", "3.5"
+                        else:
+                            continue
+                        oname = (out.get("name") or "").strip().lower()
+                        price = float(out.get("price", 0) or 0)
+                        if price <= 1.0:
+                            continue
+                        sel = f"Over {line_lbl}" if oname.startswith("over") else f"Under {line_lbl}"
+                        db.add(
+                            OddsSnapshot(
+                                match_id=m.id,
+                                bookmaker=bm_title,
+                                market=mkt_code,
+                                selection=sel,
+                                odds=round(price, 2),
+                                captured_at=now,
+                                is_opening=mkt_code not in existing_mkts,
+                                is_closing=near_kickoff,
+                            )
+                        )
+                        added_for_match += 1
+                        snapshots_added += 1
 
         if added_for_match > 0:
             fetched_matches += 1
@@ -878,6 +1034,16 @@ async def sync_btts_odds_for_matches(
             requests_remaining=row["remaining"],
             requests_used=row["used"],
         )
+        if include_extra_markets:
+            _set_cache(
+                db,
+                f"btts_event_{m.id}",
+                "the_odds_api_btts",
+                {"snapshots_added": added_for_match},
+                ttl_minutes=row["eff_ttl"] if added_for_match > 0 else 60,
+                requests_remaining=row["remaining"],
+                requests_used=row["used"],
+            )
 
     if snapshots_added > 0:
         db.commit()
@@ -1140,18 +1306,70 @@ def _league_goal_averages(db_stats: list[TeamStats], league_code: str) -> tuple[
     return (gfh / ph if ph else 1.50), (gfa / pa if pa else 1.18)
 
 
+def build_recent_games_index(db: Session, max_days: int = 180) -> dict[str, list[dict[str, Any]]]:
+    """
+    Costruisce un indice {team_lower: [{gf, ga, days_ago, is_home}, ...]} dalle partite
+    terminate nel DB (Match FINISHED + HistoricalMatch) per il Poisson con decadimento temporale.
+    """
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=max_days)
+    by_team: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    finished_matches = (
+        db.query(Match)
+        .filter(
+            Match.status == "FINISHED",
+            Match.home_score.isnot(None),
+            Match.away_score.isnot(None),
+        )
+        .order_by(Match.commence_time.desc())
+        .limit(600)
+        .all()
+    )
+    for m in finished_matches:
+        dt = _to_utc(m.commence_time)
+        if dt < cutoff or dt > now:
+            continue
+        days_ago = max(0.0, (now - dt).total_seconds() / 86400.0)
+        hg, ag = int(m.home_score), int(m.away_score)
+        by_team[m.home_team.strip().lower()].append({"gf": hg, "ga": ag, "days_ago": days_ago, "is_home": True})
+        by_team[m.away_team.strip().lower()].append({"gf": ag, "ga": hg, "days_ago": days_ago, "is_home": False})
+
+    hist_rows = (
+        db.query(HistoricalMatch)
+        .filter(HistoricalMatch.match_date >= cutoff)
+        .order_by(HistoricalMatch.match_date.desc())
+        .limit(800)
+        .all()
+    )
+    for h in hist_rows:
+        dt = _to_utc(h.match_date)
+        if dt > now:
+            continue
+        days_ago = max(0.0, (now - dt).total_seconds() / 86400.0)
+        hg, ag = int(h.home_goals), int(h.away_goals)
+        by_team[h.home_team.strip().lower()].append({"gf": hg, "ga": ag, "days_ago": days_ago, "is_home": True})
+        by_team[h.away_team.strip().lower()].append({"gf": ag, "ga": hg, "days_ago": days_ago, "is_home": False})
+
+    for k in by_team:
+        by_team[k].sort(key=lambda g: g["days_ago"])
+        by_team[k] = by_team[k][:12]
+    return dict(by_team)
+
+
 def build_match_analysis(
     match: Match,
     snapshots: list[OddsSnapshot],
     all_team_stats: list[TeamStats],
     min_edge_pct: float = 2.0,
+    recent_games_index: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """
     Assembla per una singola partita:
-    - Quote per bookmaker + miglior quota evidenziata
-    - Rimozione margine (de-vig) e consenso di mercato
-    - Modello Poisson (1X2, Over/Under 2.5, Gol/NoGol)
-    - Value bet + livello di fiducia
+    - Quote per bookmaker + miglior quota evidenziata + riferimento sharp (Pinnacle/Betfair)
+    - Rimozione margine (de-vig) e consenso di mercato su 1X2, OU25, BTTS, DC, OU15, OU35, DNB
+    - Modello Poisson Dixon-Coles con decadimento temporale (time-decay) e rho per campionato
+    - Value bet + probabilità ibrida + livello di fiducia
     - Movimenti delle quote (calo/rialzo rispetto all'apertura)
     """
     # Raggruppa gli snapshot per (market, bookmaker, selection) in ordine cronologico
@@ -1175,18 +1393,31 @@ def build_match_analysis(
             ts_bucket = snap.captured_at.strftime("%d/%m %H:%M")
             timeline_by_market_sel[(mkt, sel)][ts_bucket].append(snap.odds)
 
-    # Calcola consenso & de-vig per ogni mercato
+    # Calcola consenso & de-vig (sharp-weighted) per tutti i mercati supportati
     markets_odds: dict[str, Any] = {}
-    for mkt in ("1X2", "OU25", "BTTS"):
+    for mkt in ("1X2", "OU25", "BTTS", "DC", "OU15", "OU35", "DNB"):
         bm_map = dict(latest_by_market_bm.get(mkt, {}))
         markets_odds[mkt] = compute_market_consensus(bm_map)
 
-    # Calcola modello Poisson
+    # Calcola modello Poisson con time-decay e Dixon-Coles rho per campionato
     h_stats = _find_team_stats(all_team_stats, match.league_code, match.home_team)
     a_stats = _find_team_stats(all_team_stats, match.league_code, match.away_team)
     avg_h, avg_a = _league_goal_averages(all_team_stats, match.league_code)
-    lam_h, lam_a, min_sample = compute_expected_goals(h_stats, a_stats, avg_h, avg_a)
-    poisson_res = poisson_match_probabilities(lam_h, lam_a)
+    h_recent = None
+    a_recent = None
+    if recent_games_index:
+        h_recent = recent_games_index.get(match.home_team.strip().lower())
+        a_recent = recent_games_index.get(match.away_team.strip().lower())
+    lam_h, lam_a, min_sample = compute_expected_goals(
+        h_stats,
+        a_stats,
+        avg_h,
+        avg_a,
+        home_recent_games=h_recent,
+        away_recent_games=a_recent,
+    )
+    rho = get_league_dixon_coles_rho(match.league_code)
+    poisson_res = poisson_match_probabilities(lam_h, lam_a, rho=rho)
 
     # Calcola Value Bet
     value_bets = evaluate_value_bets(

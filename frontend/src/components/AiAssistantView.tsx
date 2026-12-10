@@ -33,6 +33,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Pencil,
+  BarChart3,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
@@ -49,6 +50,7 @@ import {
   User,
 } from '../types';
 import { AiCompareView } from './AiCompareView';
+import { AiPerformanceView } from './AiPerformanceView';
 import { QuickBetPrefill } from './RegisterView';
 
 interface ChatMessage {
@@ -67,7 +69,7 @@ interface Props {
   onOpenRegister?: () => void;
 }
 
-type SubTab = 'advisor' | 'compare' | 'chat' | 'history';
+type SubTab = 'advisor' | 'compare' | 'performance' | 'chat' | 'history';
 type RiskProfile = 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
 type BetMode = 'SINGOLE' | 'MULTIPLA';
 
@@ -819,6 +821,17 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
             )}
           </button>
           <button
+            onClick={() => setSubTab('performance')}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
+              subTab === 'performance'
+                ? 'bg-amber-600/25 border-amber-500/50 text-amber-200 shadow-sm'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4" />
+            Performance AI
+          </button>
+          <button
             onClick={() => setSubTab('chat')}
             className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition ${
               subTab === 'chat'
@@ -1113,8 +1126,8 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                     onChange={(e) => setIncludeBtts(e.target.checked)}
                     className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
                   />
-                  <span className="font-semibold">Includi quote reali Gol / NoGol (BTTS)</span>
-                  <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
+                  <span className="font-semibold">Includi quote reali BTTS e mercati extra (DC, DNB, O/U 1.5/3.5)</span>
+                  <span className="text-[10px] text-slate-400">(on-demand • cache adattiva)</span>
                 </label>
                 <p className="text-[11px] text-slate-400">
                   Lo stake suggerito in € e unità viene calcolato con <strong className="text-slate-200">Kelly frazionario (1/4)</strong> tarato sul profilo scelto.
@@ -1265,6 +1278,26 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                 {recResult.context_signals && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                     <span className="text-slate-400 font-semibold">Segnali dossier:</span>
+                    {(recResult.context_signals.sharp_matches ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-200">
+                        Sharp / Pinnacle ({recResult.context_signals.sharp_matches})
+                      </span>
+                    )}
+                    {recResult.context_signals.time_decay_active && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-emerald-300">
+                        Poisson Time-Decay
+                      </span>
+                    )}
+                    {(recResult.context_signals.extra_markets_quoted?.length ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-indigo-200">
+                        Mercati extra: {recResult.context_signals.extra_markets_quoted?.join(', ')}
+                      </span>
+                    )}
+                    {recResult.context_signals.pre_filtered_from && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+                        Pre-filtro top {recResult.context_signals.matches_in_dossier}/{recResult.context_signals.pre_filtered_from}
+                      </span>
+                    )}
                     {recResult.context_signals.standings_used && (
                       <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
                         Classifica &amp; Motivazioni
@@ -1278,6 +1311,16 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                     {recResult.context_signals.injuries_api_used && (
                       <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-sky-300">
                         Infortuni API
+                      </span>
+                    )}
+                    {recResult.context_signals.advanced_stats_used && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-purple-300">
+                        Metriche API
+                      </span>
+                    )}
+                    {recResult.context_signals.lineups_used && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-emerald-300">
+                        Formazioni API
                       </span>
                     )}
                     {(recResult.context_signals.h2h_matches ?? 0) > 0 && (
@@ -1606,6 +1649,24 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                           </div>
                         )}
 
+                        {(pick.sharp_fair_prob_pct != null || pick.hybrid_prob_pct != null) && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-num">
+                            {pick.sharp_fair_prob_pct != null && (
+                              <span className="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-cyan-200">
+                                {pick.sharp_bookmaker || 'Sharp'} Fair: {pick.sharp_fair_prob_pct}%
+                                {pick.edge_vs_sharp_pct != null && (
+                                  <> ({pick.edge_vs_sharp_pct >= 0 ? '+' : ''}{pick.edge_vs_sharp_pct}%)</>
+                                )}
+                              </span>
+                            )}
+                            {pick.hybrid_prob_pct != null && (
+                              <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+                                Prob. Ibrida: {pick.hybrid_prob_pct}%
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {/* Movimento quote se rilevante */}
                         {pick.movement && Math.abs(pick.movement.pct_change) >= 1.5 && (
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-300">
@@ -1751,6 +1812,9 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
           )}
         </div>
       )}
+
+      {/* ==================== TAB 1C: PERFORMANCE AI ==================== */}
+      {subTab === 'performance' && <AiPerformanceView />}
 
       {/* ==================== TAB 1B: CONFRONTA AI (ARENA MULTI-AI) ==================== */}
       {subTab === 'compare' && (

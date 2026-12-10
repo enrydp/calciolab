@@ -46,6 +46,12 @@ export interface MarketConsensusItem {
   fair_prob: number;
   fair_prob_pct: number;
   fair_odds: number;
+  sharp_fair_prob?: number | null;
+  sharp_fair_prob_pct?: number | null;
+  sharp_fair_odds?: number | null;
+  sharp_bookmaker?: string | null;
+  edge_vs_sharp_pct?: number | null;
+  has_sharp?: boolean;
   avg_odds?: number;
   odds_spread_pct?: number;
   best_odds: number;
@@ -70,6 +76,8 @@ export interface BookmakerDevig {
 
 export interface MarketOddsData {
   avg_margin_pct: number;
+  has_sharp?: boolean;
+  sharp_bookmaker?: string | null;
   consensus: Record<string, MarketConsensusItem>;
   per_bookmaker: Record<string, BookmakerDevig>;
   best_odds: Record<string, { odds: number; bookmaker: string }>;
@@ -82,6 +90,10 @@ export interface ValueBet {
   model_fair_odds: number;
   market_fair_prob_pct: number;
   market_fair_odds: number;
+  sharp_fair_prob_pct?: number | null;
+  edge_vs_sharp_pct?: number | null;
+  hybrid_prob_pct?: number | null;
+  hybrid_edge_pct?: number | null;
   best_odds: number;
   best_bookmaker: string;
   ev_product: number;
@@ -141,6 +153,10 @@ export interface MatchAnalysis {
     '1X2': MarketOddsData;
     OU25: MarketOddsData;
     BTTS: MarketOddsData;
+    DC?: MarketOddsData;
+    OU15?: MarketOddsData;
+    OU35?: MarketOddsData;
+    DNB?: MarketOddsData;
   };
   value_bets: ValueBet[];
   movements: OddsMovement[];
@@ -398,8 +414,14 @@ export interface AiContextSignals {
   h2h_matches?: number;
   fatigue_matches?: number;
   derbies_detected?: number;
+  sharp_matches?: number;
+  extra_markets_quoted?: string[];
+  time_decay_active?: boolean;
   rss_matches?: number;
   injuries_api_used?: boolean;
+  advanced_stats_used?: boolean;
+  lineups_used?: boolean;
+  pre_filtered_from?: number;
 }
 
 export interface AiRecommendedPick {
@@ -414,6 +436,11 @@ export interface AiRecommendedPick {
   model_prob_pct: number;
   model_fair_odds: number;
   market_fair_prob_pct: number;
+  sharp_fair_prob_pct?: number | null;
+  sharp_bookmaker?: string | null;
+  edge_vs_sharp_pct?: number | null;
+  hybrid_prob_pct?: number | null;
+  hybrid_edge_pct?: number | null;
   edge_pct: number;
   confidence: 'Alto' | 'Medio' | 'Basso';
   confidence_score: number;
@@ -550,6 +577,68 @@ export interface AiCompareChatResponse {
   created_at?: string;
   requested_by?: AiRequestAuthor;
   quota?: AiQuotaStatus;
+}
+
+export interface AiPerformanceMetrics {
+  total_picks: number;
+  settled_picks: number;
+  pending_picks: number;
+  won: number;
+  lost: number;
+  void: number;
+  hit_rate_pct: number;
+  avg_odds: number;
+  profit_units_flat: number;
+  roi_flat_pct: number;
+  profit_units_staked: number;
+  roi_staked_pct: number;
+  brier_ai: number | null;
+  brier_poisson: number | null;
+  avg_clv_pct: number | null;
+  beat_clv_pct: number | null;
+  clv_tracked: number;
+}
+
+export interface AiPerformanceProviderRow extends AiPerformanceMetrics {
+  provider: string;
+  label: string;
+  models: string[];
+}
+
+export interface AiPerformanceMarketRow extends AiPerformanceMetrics {
+  market: string;
+}
+
+export interface AiPerformancePickRow {
+  id: number;
+  provider: string;
+  label: string;
+  model_name: string;
+  match_id: number | null;
+  match_label: string;
+  league_name: string;
+  risk_profile: string;
+  market: string;
+  selection: string;
+  odds: number;
+  stake_units: number;
+  ai_prob_pct: number | null;
+  model_prob_pct: number | null;
+  sharp_fair_prob_pct: number | null;
+  trap_risk: string | null;
+  status: 'PENDING' | 'WON' | 'LOST' | 'VOID';
+  score: string | null;
+  profit_units_flat: number;
+  clv_pct: number | null;
+  created_at: string;
+}
+
+export interface AiPerformanceResponse {
+  overall: AiPerformanceMetrics;
+  newly_settled: number;
+  by_provider: AiPerformanceProviderRow[];
+  by_market: AiPerformanceMarketRow[];
+  recent_picks: AiPerformancePickRow[];
 }
 
 export interface BacktestResult {

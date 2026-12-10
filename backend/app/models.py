@@ -272,6 +272,45 @@ class AiUsageLog(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
 
 
+class AiPickEvaluation(Base):
+    __tablename__ = "ai_pick_evaluations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    history_id = Column(Integer, ForeignKey("ai_request_history.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    match_id = Column(Integer, ForeignKey("matches.id", ondelete="SET NULL"), nullable=True, index=True)
+    match_label = Column(String(200), nullable=False)
+    league_name = Column(String(80), default="", nullable=False)
+    commence_time = Column(DateTime(timezone=True), nullable=True)
+    source_kind = Column(String(30), default="RECOMMENDATIONS", nullable=False)
+    provider = Column(String(40), index=True, nullable=False)  # gemini, openrouter, deepseek, openai, poisson
+    model_name = Column(String(120), default="", nullable=False)
+    risk_profile = Column(String(20), default="BILANCIATO", nullable=False)
+    market = Column(String(30), nullable=False)
+    selection = Column(String(60), nullable=False)
+    odds = Column(Float, nullable=False)
+    stake_units = Column(Float, default=1.0, nullable=False)
+    ai_prob_pct = Column(Float, nullable=True)
+    model_prob_pct = Column(Float, nullable=True)
+    market_fair_prob_pct = Column(Float, nullable=True)
+    sharp_fair_prob_pct = Column(Float, nullable=True)
+    trap_risk = Column(String(20), nullable=True)
+    status = Column(String(20), default="PENDING", nullable=False, index=True)  # PENDING, WON, LOST, VOID
+    profit_units_flat = Column(Float, default=0.0, nullable=False)
+    profit_units_staked = Column(Float, default=0.0, nullable=False)
+    closing_odds = Column(Float, nullable=True)
+    closing_fair_odds = Column(Float, nullable=True)
+    clv_pct = Column(Float, nullable=True)
+    home_score = Column(Integer, nullable=True)
+    away_score = Column(Integer, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+    settled_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_ai_pick_eval_provider_status", "provider", "status"),
+    )
+
+
 class GroupSettings(Base):
     __tablename__ = "group_settings"
 

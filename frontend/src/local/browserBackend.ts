@@ -3410,6 +3410,35 @@ export async function handleLocalApi<T = any>(
     return getAiQuota(db, currentUser) as T;
   }
 
+  if ((path === '/api/ai/performance' && method === 'GET') || (path === '/api/ai/performance/settle' && method === 'POST')) {
+    const emptyBucket = {
+      total_picks: 0,
+      settled_picks: 0,
+      pending_picks: 0,
+      won: 0,
+      lost: 0,
+      void: 0,
+      hit_rate_pct: 0,
+      avg_odds: 0,
+      profit_units_flat: 0,
+      roi_flat_pct: 0,
+      profit_units_staked: 0,
+      roi_staked_pct: 0,
+      brier_ai: null,
+      brier_poisson: null,
+      avg_clv_pct: null,
+      beat_clv_pct: null,
+      clv_tracked: 0,
+    };
+    return {
+      overall: emptyBucket,
+      newly_settled: 0,
+      by_provider: [],
+      by_market: [],
+      recent_picks: [],
+    } as T;
+  }
+
   if (path === '/api/ai/history' && method === 'GET') {
     const kindParam = (qp.get('kind') || '').trim().toUpperCase();
     const scopeParam = (qp.get('scope') || 'all').trim().toLowerCase();

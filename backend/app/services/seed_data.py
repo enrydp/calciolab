@@ -79,7 +79,7 @@ BUNDESLIGA_TEAMS = [
     ("Stoccarda", 1.92, 1.15, 1.55, 1.26, 22, "WDLWW"),
 ]
 
-BOOKMAKERS_ADM = ["Snai", "Sisal", "Bet365", "Eurobet", "Lottomatica"]
+BOOKMAKERS_ADM = ["Pinnacle", "Snai", "Sisal", "Bet365", "Eurobet", "Lottomatica"]
 
 
 def _poisson_sample(rng: random.Random, lam: float) -> int:
@@ -255,7 +255,7 @@ def seed_demo_matches(db: Session) -> list[Match]:
             team_lookup.get((lg_code, away)),
         )
         pois = poisson_match_probabilities(lam_h, lam_a)
-        mkts = pois["markets"]
+        mkts = {**pois["markets"], **pois["derived_markets"]}
 
         # Piccolo bias di mercato intenzionale su alcune partite per generare value bet realistiche (4%-11% edge)
         value_boost_sel = None
@@ -270,24 +270,26 @@ def seed_demo_matches(db: Session) -> list[Match]:
         ]
 
         for bm_idx, bm in enumerate(BOOKMAKERS_ADM):
-            bm_margin = 1.045 + bm_idx * 0.005  # 4.5% - 6.5% aggio
+            # Pinnacle ha aggio sharp (~2.2%), i bookmaker ADM ~4.5% - 6.5%
+            bm_margin = 1.022 if bm == "Pinnacle" else (1.045 + bm_idx * 0.004)
             for mkt_code, sels in mkts.items():
                 for sel, info in sels.items():
                     base_fair = float(info["fair_odds"])
-                    # Rumore bookmaker-specifico
-                    bm_var = rng.uniform(-0.04, 0.05)
-                    # Su 1-2 bookmaker crea un'inefficienza di mercato realistica (value bet)
+                    # Rumore bookmaker-specifico (più contenuto su Pinnacle)
+                    bm_var = rng.uniform(-0.015, 0.015) if bm == "Pinnacle" else rng.uniform(-0.04, 0.05)
+                    # Su 1-2 bookmaker soft crea un'inefficienza di mercato realistica (value bet)
                     boost = 0.0
-                    if value_boost_sel == sel and bm_idx in (0, 2):
-                        boost = rng.uniform(0.10, 0.16)
-                    elif value_boost_sel == sel:
-                        boost = rng.uniform(0.05, 0.09)
+                    if bm != "Pinnacle":
+                        if value_boost_sel == sel and bm_idx in (1, 3):
+                            boost = rng.uniform(0.10, 0.16)
+                        elif value_boost_sel == sel:
+                            boost = rng.uniform(0.05, 0.09)
 
                     # Calcola quota di apertura e drift fino ad ora
                     drift_total = drifts.get(sel, rng.uniform(-0.04, 0.04))
-                    current_odd = max(1.12, round((base_fair / bm_margin) * (1.0 + bm_var + boost), 2))
-                    open_odd = max(1.12, round(current_odd * (1.0 - drift_total), 2))
-                    mid_odd = max(1.12, round((open_odd + current_odd) / 2.0, 2))
+                    current_odd = max(1.06, round((base_fair / bm_margin) * (1.0 + bm_var + boost), 2))
+                    open_odd = max(1.06, round(current_odd * (1.0 - drift_total), 2))
+                    mid_odd = max(1.06, round((open_odd + current_odd) / 2.0, 2))
 
                     for (ts, is_open), odd_val in zip(timestamps, [open_odd, mid_odd, current_odd]):
                         db.add(

@@ -8,6 +8,7 @@ from app.config import settings
 from app.database import Base, SessionLocal, engine, ensure_schema_columns
 from app.models import Match, OddsSnapshot, TeamStats
 from app.routers import ai, auth, bets, group, matches
+from app.services.ai_performance import settle_pending_ai_picks
 from app.services.bet_settlement import auto_settle_pending_bets
 from app.services.data_sync import (
     build_match_analysis,
@@ -53,7 +54,7 @@ async def _background_sync_loop():
                     for m in all_matches
                 ]
                 await notify_new_value_bets(db, analyzed)
-                # Verifica automatica esiti giocate PENDING su partite terminate
+                # Verifica automatica esiti giocate PENDING e pronostici AI su partite terminate
                 try:
                     settle_res = await auto_settle_pending_bets(db, scope="all")
                     if settle_res.get("settled_count", 0) > 0:
@@ -62,6 +63,9 @@ async def _background_sync_loop():
                             settle_res["settled_count"],
                             ", ".join(settle_res.get("sources_used", [])),
                         )
+                    ai_settle = settle_pending_ai_picks(db)
+                    if ai_settle.get("settled", 0) > 0:
+                        logger.info("Auto-settlement pronostici AI: %s pick valutati.", ai_settle["settled"])
                 except Exception as settle_exc:
                     logger.warning("Errore nella verifica automatica esiti giocate: %s", settle_exc)
             finally:

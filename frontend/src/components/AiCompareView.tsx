@@ -780,7 +780,7 @@ export const AiCompareView: React.FC<Props> = ({
                     onChange={(e) => setIncludeBtts(e.target.checked)}
                     className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
                   />
-                  <span className="font-semibold">Includi quote reali Gol / NoGol (BTTS)</span>
+                  <span className="font-semibold">Includi quote reali BTTS e mercati extra (DC, DNB, O/U 1.5/3.5)</span>
                   <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
                 </label>
                 <p className="text-[11px] text-slate-400">

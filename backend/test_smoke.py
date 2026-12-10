@@ -838,9 +838,84 @@ def run_tests():
                 assert len(act["picks"][0]["key_factors_pro"]) == 2
                 assert len(act["passed_matches"]) == 1 and act["passed_matches"][0]["match_id"] == m_pass["id"]
                 assert act["context_signals"]["standings_used"] is True
+                assert act["context_signals"]["time_decay_active"] is True
+                assert act["context_signals"]["sharp_matches"] >= 1
+                assert len(act["context_signals"]["extra_markets_quoted"]) >= 1
                 assert captured_prompts and "top_risultati_esatti" in captured_prompts[0]
                 assert "mercati_copertura_poisson" in captured_prompts[0]
                 assert "classifica" in captured_prompts[0]
+                assert "prob_sharp_fair_pct" in captured_prompts[0]
+                assert "prob_ibrida_pct" in captured_prompts[0]
+                assert "ANCORAGGIO ANTI-OVERCONFIDENCE" in captured_prompts[0]
+                # Verifica ordine CoT nel template JSON: fattori pro/contro PRIMA della scelta selection
+                tpl_slice = captured_prompts[0].split("mantenendo esattamente quest'ordine", 1)[1]
+                assert tpl_slice.index('"key_factors_pro"') < tpl_slice.index('"selection"')
+
+                # 14. Verifica word-boundary RSS (no falsi match su 'intervista'/'realtà'), normalizzazione mercati extra (DC/OU15/DNB) e pre-ranking
+                inter_pats = ai_mod._build_team_rss_patterns("Inter")
+                assert ai_mod._team_matches_rss("infortunio inter: lautaro in dubbio", inter_pats) is True
+                assert ai_mod._team_matches_rss("intervista esclusiva sul calcio interno", inter_pats) is False
+                rm_pats = ai_mod._build_team_rss_patterns("Real Madrid")
+                assert ai_mod._team_matches_rss("real madrid: vinicius recuperato", rm_pats) is True
+                assert ai_mod._team_matches_rss("la realtà del campionato spagnolo", rm_pats) is False
+
+                assert ai_mod._normalize_market_selection("DC", "1X") == ("DC", "1X")
+                assert ai_mod._normalize_market_selection("OU15", "Over 1.5") == ("OU15", "Over 1.5")
+                assert ai_mod._normalize_market_selection("DNB", "1 DNB") == ("DNB", "1 DNB")
+
+                # Verifica pre-ranking automatico (riduce >8 match a 8 quando match_ids è omesso)
+                captured_prompts.clear()
+                r_auto = client.post(
+                    "/api/ai/recommendations",
+                    headers=headers,
+                    json={
+                        "risk_profile": "BILANCIATO",
+                        "bet_mode": "SINGOLE",
+                        "max_picks": 3,
+                        "bankroll": 100.0,
+                        "include_btts": False,
+                    },
+                )
+                assert r_auto.status_code == 200, r_auto.text
+                auto_sig = r_auto.json().get("context_signals") or {}
+                assert auto_sig.get("matches_in_dossier", 0) <= 8
+
+                # 15. Verifica Tracking Performance AI (GET /api/ai/performance + settlement post-partita con ROI, Brier e CLV)
+                r_perf0 = client.get("/api/ai/performance", headers=headers)
+                assert r_perf0.status_code == 200, r_perf0.text
+                perf0 = r_perf0.json()
+                assert perf0["overall"]["total_picks"] >= 1
+
+                # Simula conclusione del match pronosticato (2-0 -> '1' WON) e verifica auto-settlement AI performance
+                db_perf = SessionLocal()
+                try:
+                    m_done = db_perf.query(Match).filter(Match.id == m_pick["id"]).first()
+                    assert m_done is not None
+                    m_done.status = "FINISHED"
+                    m_done.home_score = 2
+                    m_done.away_score = 0
+                    db_perf.commit()
+                finally:
+                    db_perf.close()
+
+                r_perf1 = client.get("/api/ai/performance", headers=headers)
+                assert r_perf1.status_code == 200, r_perf1.text
+                perf1 = r_perf1.json()
+                assert perf1["overall"]["settled_picks"] >= 1
+                assert perf1["overall"]["won"] >= 1
+                gem_row = next((x for x in perf1["by_provider"] if x["provider"] == "gemini"), None)
+                assert gem_row is not None and gem_row["won"] >= 1 and gem_row["brier_ai"] is not None
+
+                # 16. Verifica contesto Chat AI allineato al dossier arricchito
+                captured_prompts.clear()
+                r_chat_ai = client.post(
+                    "/api/ai/chat",
+                    headers=headers,
+                    json={"message": f"Analizza {m_pass['home_team']} vs {m_pass['away_team']}"},
+                )
+                assert r_chat_ai.status_code == 200, r_chat_ai.text
+                assert captured_prompts and "dossier_partite_principali" in captured_prompts[0]
+                assert "prob_sharp_fair_pct" in captured_prompts[0]
             finally:
                 ai_mod._call_llm_with_fallback = orig_call_llm
                 ai_mod._enrich_news_and_injuries_for_matches = orig_enrich

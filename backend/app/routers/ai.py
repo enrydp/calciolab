@@ -29,6 +29,10 @@ from app.services.ai_assistant import (
     parse_bet_slip_text,
     verify_ai_keys_live,
 )
+from app.services.ai_performance import (
+    get_ai_performance_summary,
+    settle_pending_ai_picks_with_remote_scores,
+)
 from app.services.data_sync import verify_live_data_keys
 from app.services.notifications import mask_secret
 
@@ -188,6 +192,29 @@ def ai_history_delete(
             raise HTTPException(status_code=403, detail="Puoi eliminare solo le tue richieste AI (o essere Admin).")
         raise HTTPException(status_code=404, detail="Elemento di storico AI non trovato.")
     return {"ok": True, "deleted_id": item_id}
+
+
+@router.get("/performance")
+def ai_performance(
+    risk_profile: str | None = Query(default=None),
+    market: str | None = Query(default=None),
+    days: int | None = Query(default=None, ge=1, le=365),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    return get_ai_performance_summary(db, risk_profile=risk_profile, market=market, days=days)
+
+
+@router.post("/performance/settle")
+async def ai_performance_settle(
+    risk_profile: str | None = Query(default=None),
+    market: str | None = Query(default=None),
+    days: int | None = Query(default=None, ge=1, le=365),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    await settle_pending_ai_picks_with_remote_scores(db)
+    return get_ai_performance_summary(db, risk_profile=risk_profile, market=market, days=days)
 
 
 @router.get("/news/{match_id}")

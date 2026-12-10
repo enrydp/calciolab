@@ -9,6 +9,7 @@ from app.schemas import BacktestRequest
 from app.services.data_sync import (
     _to_utc,
     build_match_analysis,
+    build_recent_games_index,
     get_sync_status,
     is_match_played_or_started,
     sync_btts_odds_for_matches,
@@ -49,10 +50,13 @@ def list_matches(
     played_matches.sort(key=lambda m: _to_utc(m.commence_time), reverse=True)
     selected_matches = upcoming_matches + played_matches if include_played else upcoming_matches
 
+    recent_idx = build_recent_games_index(db)
     results = []
     for m in selected_matches:
         snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == m.id).all()
-        analysis = build_match_analysis(m, snaps, all_stats, min_edge_pct=min_edge_pct)
+        analysis = build_match_analysis(
+            m, snaps, all_stats, min_edge_pct=min_edge_pct, recent_games_index=recent_idx
+        )
         if only_value_bets and not analysis["value_bets"]:
             continue
         results.append(analysis)
@@ -219,4 +223,5 @@ def get_match_detail(
         raise HTTPException(status_code=404, detail="Partita non trovata.")
     snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
     all_stats = db.query(TeamStats).all()
-    return build_match_analysis(match, snaps, all_stats, min_edge_pct=1.0)
+    recent_idx = build_recent_games_index(db)
+    return build_match_analysis(match, snaps, all_stats, min_edge_pct=1.0, recent_games_index=recent_idx)

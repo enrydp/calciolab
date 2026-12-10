@@ -7,6 +7,75 @@ from typing import Any
 MAX_GOALS = 7
 DIXON_COLES_RHO = -0.06
 
+# Parametro rho Dixon-Coles calibrato per campionato (campionati più chiusi hanno correlazione 0-0/1-1 più forte)
+LEAGUE_DIXON_COLES_RHO: dict[str, float] = {
+    "SA": -0.075,
+    "SB": -0.085,
+    "PL": -0.050,
+    "PD": -0.070,
+    "BL1": -0.040,
+    "FL1": -0.070,
+    "CL": -0.055,
+    "EL": -0.055,
+    "ECL": -0.055,
+}
+
+# Bookmaker "sharp" (alta liquidità / basso aggio): usati come riferimento di mercato reale
+SHARP_BOOKMAKER_WEIGHTS: dict[str, float] = {
+    "pinnacle": 3.5,
+    "betfair": 2.8,
+    "betfair exchange": 2.8,
+    "betfair_ex_eu": 2.8,
+    "matchbook": 2.5,
+    "marathonbet": 2.0,
+    "1xbet": 1.6,
+    "bet365": 1.4,
+}
+
+
+def get_league_dixon_coles_rho(league_code: str | None) -> float:
+    if not league_code:
+        return DIXON_COLES_RHO
+    return LEAGUE_DIXON_COLES_RHO.get(league_code.strip().upper(), DIXON_COLES_RHO)
+
+
+def _bookmaker_weight_and_sharp(name: str) -> tuple[float, bool]:
+    low = (name or "").strip().lower()
+    if not low:
+        return 1.0, False
+    for key, w in SHARP_BOOKMAKER_WEIGHTS.items():
+        if key in low:
+            is_sharp = key in ("pinnacle", "betfair", "betfair exchange", "betfair_ex_eu", "matchbook", "marathonbet")
+            return w, is_sharp
+    return 1.0, False
+
+
+def compute_hybrid_probability(
+    poisson_prob: float,
+    market_fair_prob: float,
+    sharp_fair_prob: float | None = None,
+    sample_games: int = 8,
+) -> float:
+    """
+    Combina in modo bayesiano la probabilità del modello Poisson con l'ancora di mercato
+    (Pinnacle/sharp se disponibile, altrimenti consenso no-vig).
+    Quando il campione partite è piccolo, pesa di più il mercato; con Pinnacle presente
+    riduce i falsi edge dovuti a variazioni di rosa/forma non catturate dai soli gol.
+    """
+    p_mod = max(0.01, min(0.99, float(poisson_prob)))
+    anchor = float(sharp_fair_prob) if sharp_fair_prob is not None else float(market_fair_prob)
+    anchor = max(0.01, min(0.99, anchor))
+
+    has_sharp = sharp_fair_prob is not None
+    if sample_games <= 4:
+        w_market = 0.74 if has_sharp else 0.64
+    elif sample_games <= 8:
+        w_market = 0.62 if has_sharp else 0.52
+    else:
+        w_market = 0.55 if has_sharp else 0.45
+
+    return round(w_market * anchor + (1.0 - w_market) * p_mod, 4)
+
 
 def _poisson_pmf(k: int, lam: float) -> float:
     if lam <= 0:
@@ -26,15 +95,54 @@ def _dixon_coles_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float = DI
     return 1.0
 
 
+def _compute_decayed_rates(
+    recent_games: list[dict[str, Any]] | None,
+    prefer_home: bool,
+    prior_gf: float,
+    prior_ga: float,
+    half_life_days: float = 45.0,
+) -> tuple[float, float, float]:
+    """
+    Calcola media gol fatti/subiti pesata con decadimento esponenziale Dixon-Coles
+    sulle partite recenti (più peso alle gare degli ultimi 30-45 giorni e allo stesso fattore campo).
+    Ritorna (decayed_gf, decayed_ga, effective_weight).
+    """
+    if not recent_games:
+        return prior_gf, prior_ga, 0.0
+    decay_k = math.log(2.0) / max(10.0, half_life_days)
+    w_sum = 0.0
+    gf_sum = 0.0
+    ga_sum = 0.0
+    for g in recent_games[:12]:
+        days_ago = max(0.0, float(g.get("days_ago", 14.0)))
+        same_venue = bool(g.get("is_home")) == prefer_home
+        w = math.exp(-decay_k * days_ago) * (1.25 if same_venue else 0.85)
+        w_sum += w
+        gf_sum += w * float(g.get("gf", 0.0))
+        ga_sum += w * float(g.get("ga", 0.0))
+    if w_sum <= 0.1:
+        return prior_gf, prior_ga, 0.0
+    # Leggero shrinkage bayesiano sui dati recenti
+    prior_w = 1.5
+    d_gf = (gf_sum + prior_w * prior_gf) / (w_sum + prior_w)
+    d_ga = (ga_sum + prior_w * prior_ga) / (w_sum + prior_w)
+    return d_gf, d_ga, w_sum
+
+
 def compute_expected_goals(
     home_stats: dict[str, Any] | None,
     away_stats: dict[str, Any] | None,
     league_avg_home: float = 1.50,
     league_avg_away: float = 1.18,
+    home_recent_games: list[dict[str, Any]] | None = None,
+    away_recent_games: list[dict[str, Any]] | None = None,
+    half_life_days: float = 45.0,
 ) -> tuple[float, float, int]:
     """
-    Calcola i gol attesi (lambda casa e trasferta) con smoothing bayesiano
-    per stabilizzare le stime quando il campione di partite è ridotto.
+    Calcola i gol attesi (lambda casa e trasferta) combinando:
+    - medie stagionali casa/trasferta con smoothing bayesiano;
+    - decadimento temporale esponenziale (time-decay Dixon-Coles) sulle gare recenti,
+      se disponibili, così la forma attuale pesa di più rispetto a inizio stagione.
     Ritorna (lambda_home, lambda_away, min_sample_games).
     """
     prior_games = 5.0
@@ -60,6 +168,19 @@ def compute_expected_goals(
         pa = 0
         a_gf, a_ga = avg_a, avg_h
 
+    # Integra decadimento temporale sulle gare recenti (fino al 38% di peso quando ci sono dati freschi)
+    if home_recent_games:
+        dh_gf, dh_ga, hw = _compute_decayed_rates(home_recent_games, True, h_gf, h_ga, half_life_days=half_life_days)
+        alpha_h = min(0.38, hw / (hw + 4.5))
+        h_gf = (1.0 - alpha_h) * h_gf + alpha_h * dh_gf
+        h_ga = (1.0 - alpha_h) * h_ga + alpha_h * dh_ga
+
+    if away_recent_games:
+        da_gf, da_ga, aw = _compute_decayed_rates(away_recent_games, False, a_gf, a_ga, half_life_days=half_life_days)
+        alpha_a = min(0.38, aw / (aw + 4.5))
+        a_gf = (1.0 - alpha_a) * a_gf + alpha_a * da_gf
+        a_ga = (1.0 - alpha_a) * a_ga + alpha_a * da_ga
+
     home_attack = h_gf / avg_h
     away_defense = a_ga / avg_h
     away_attack = a_gf / avg_a
@@ -70,10 +191,14 @@ def compute_expected_goals(
     return round(lam_h, 3), round(lam_a, 3), min(ph, pa)
 
 
-def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
+def poisson_match_probabilities(
+    lam_h: float,
+    lam_a: float,
+    rho: float = DIXON_COLES_RHO,
+) -> dict[str, Any]:
     """
     Calcola la matrice dei punteggi esatti (0..7 x 0..7) con correzione
-    Dixon-Coles e deriva probabilità per 1X2, Over/Under 2.5 e Gol/NoGol.
+    Dixon-Coles e deriva probabilità per 1X2, Over/Under 2.5, Gol/NoGol e mercati derivati.
     """
     matrix: list[list[float]] = []
     total = 0.0
@@ -81,7 +206,7 @@ def poisson_match_probabilities(lam_h: float, lam_a: float) -> dict[str, Any]:
         row = []
         p_h = _poisson_pmf(h, lam_h)
         for a in range(MAX_GOALS + 1):
-            p = p_h * _poisson_pmf(a, lam_a) * _dixon_coles_tau(h, a, lam_h, lam_a)
+            p = p_h * _poisson_pmf(a, lam_a) * _dixon_coles_tau(h, a, lam_h, lam_a, rho=rho)
             row.append(p)
             total += p
         matrix.append(row)
@@ -214,50 +339,95 @@ def remove_bookmaker_margin(odds_by_selection: dict[str, float]) -> dict[str, An
 def compute_market_consensus(bookmaker_odds: dict[str, dict[str, float]]) -> dict[str, Any]:
     """
     Dato un dict {bookmaker: {selection: odds}}, rimuove il margine di ciascun
-    bookmaker e calcola il consenso fair di mercato + miglior quota per selezione.
+    bookmaker e calcola:
+    - consenso fair di mercato pesato (più peso ai bookmaker sharp come Pinnacle/Betfair);
+    - riferimento sharp dedicato (Pinnacle prioritario, altrimenti media sharp) + edge_vs_sharp_pct;
+    - miglior quota per selezione.
     """
     per_bookmaker: dict[str, Any] = {}
-    fair_prob_lists: dict[str, list[float]] = defaultdict(list)
+    fair_prob_weighted: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    sharp_prob_lists: dict[str, list[tuple[int, str, float]]] = defaultdict(list)
     raw_odds_lists: dict[str, list[float]] = defaultdict(list)
     best_odds: dict[str, dict[str, Any]] = {}
     margins: list[float] = []
+    sharp_names_seen: list[str] = []
 
     for bm, sel_odds in bookmaker_odds.items():
         if not sel_odds:
             continue
         devig = remove_bookmaker_margin(sel_odds)
+        weight, is_sharp = _bookmaker_weight_and_sharp(bm)
+        devig["is_sharp"] = is_sharp
         per_bookmaker[bm] = devig
         if devig["margin_pct"] > 0:
             margins.append(devig["margin_pct"])
+        if is_sharp and bm not in sharp_names_seen:
+            sharp_names_seen.append(bm)
+
+        # Priorità Pinnacle > Betfair > altri sharp
+        bm_low = (bm or "").lower()
+        sharp_prio = 0 if "pinnacle" in bm_low else (1 if "betfair" in bm_low else 2)
 
         for sel, odd in sel_odds.items():
             if odd and float(odd) > 1.0:
                 raw_odds_lists[sel].append(float(odd))
             if sel in devig["selections"]:
-                fair_prob_lists[sel].append(devig["selections"][sel]["fair_prob"])
+                fp = float(devig["selections"][sel]["fair_prob"])
+                fair_prob_weighted[sel].append((fp, weight))
+                if is_sharp:
+                    sharp_prob_lists[sel].append((sharp_prio, bm, fp))
             if sel not in best_odds or odd > best_odds[sel]["odds"]:
                 best_odds[sel] = {"odds": round(float(odd), 2), "bookmaker": bm}
 
     consensus: dict[str, Any] = {}
-    for sel, probs in fair_prob_lists.items():
-        avg_p = sum(probs) / len(probs)
+    primary_sharp_bm: str | None = None
+    if sharp_names_seen:
+        sharp_names_seen.sort(key=lambda n: (0 if "pinnacle" in n.lower() else (1 if "betfair" in n.lower() else 2), n))
+        primary_sharp_bm = sharp_names_seen[0]
+
+    for sel, weighted_probs in fair_prob_weighted.items():
+        w_tot = sum(w for _, w in weighted_probs) or 1.0
+        avg_p = sum(p * w for p, w in weighted_probs) / w_tot
         raw_list = raw_odds_lists.get(sel, [])
         avg_odd = round(sum(raw_list) / len(raw_list), 2) if raw_list else best_odds[sel]["odds"]
         best_o = best_odds[sel]["odds"]
         spread_pct = round(((best_o - avg_odd) / avg_odd) * 100.0, 2) if avg_odd > 0 else 0.0
+
+        sharp_entries = sharp_prob_lists.get(sel, [])
+        sharp_p: float | None = None
+        sharp_bm: str | None = None
+        if sharp_entries:
+            sharp_entries.sort(key=lambda x: x[0])
+            best_prio = sharp_entries[0][0]
+            top_sharps = [x for x in sharp_entries if x[0] == best_prio]
+            sharp_p = sum(x[2] for x in top_sharps) / len(top_sharps)
+            sharp_bm = top_sharps[0][1]
+
+        edge_vs_sharp = (
+            round((sharp_p * best_o - 1.0) * 100.0, 2) if sharp_p is not None else None
+        )
+
         consensus[sel] = {
             "fair_prob": round(avg_p, 4),
             "fair_prob_pct": round(avg_p * 100.0, 2),
             "fair_odds": round(1.0 / avg_p, 3) if avg_p > 0 else 99.0,
+            "sharp_fair_prob": round(sharp_p, 4) if sharp_p is not None else None,
+            "sharp_fair_prob_pct": round(sharp_p * 100.0, 2) if sharp_p is not None else None,
+            "sharp_fair_odds": (round(1.0 / sharp_p, 3) if sharp_p and sharp_p > 0 else None),
+            "sharp_bookmaker": sharp_bm,
+            "edge_vs_sharp_pct": edge_vs_sharp,
+            "has_sharp": sharp_p is not None,
             "avg_odds": avg_odd,
             "odds_spread_pct": spread_pct,
             "best_odds": best_o,
             "best_bookmaker": best_odds[sel]["bookmaker"],
-            "bookmaker_count": len(probs),
+            "bookmaker_count": len(weighted_probs),
         }
 
     return {
         "avg_margin_pct": round(sum(margins) / len(margins), 2) if margins else 0.0,
+        "has_sharp": bool(sharp_names_seen),
+        "sharp_bookmaker": primary_sharp_bm,
         "consensus": consensus,
         "per_bookmaker": per_bookmaker,
         "best_odds": best_odds,
@@ -271,14 +441,19 @@ def evaluate_value_bets(
     min_edge_pct: float = 2.0,
 ) -> list[dict[str, Any]]:
     """
-    Identifica le value bet: probabilità_modello × miglior_quota > 1.
-    Assegna un livello di fiducia (Alto, Medio, Basso) trasparente.
+    Identifica le value bet su tutti i mercati quotati (1X2, OU25, BTTS, DC, OU15, OU35, DNB):
+    probabilità_modello × miglior_quota > 1.
+    Calcola anche probabilità/edge ibridi (Poisson + Mercato Sharp) e livello di fiducia trasparente.
     """
     value_bets: list[dict[str, Any]] = []
-    markets = poisson_result.get("markets", {})
+    all_model_markets: dict[str, dict[str, Any]] = {}
+    all_model_markets.update(poisson_result.get("markets", {}))
+    all_model_markets.update(poisson_result.get("derived_markets", {}))
 
-    for market_code, selections in markets.items():
+    for market_code, selections in all_model_markets.items():
         mkt_cons = market_consensus_map.get(market_code, {}).get("consensus", {})
+        if not mkt_cons:
+            continue
         for sel, mod_info in selections.items():
             if sel not in mkt_cons:
                 continue
@@ -287,7 +462,17 @@ def evaluate_value_bets(
             best_bm = cons["best_bookmaker"]
             model_prob = float(mod_info["prob"])
             market_fair_prob = float(cons["fair_prob"])
+            sharp_fair_prob = cons.get("sharp_fair_prob")
+            edge_vs_sharp = cons.get("edge_vs_sharp_pct")
             bm_count = int(cons["bookmaker_count"])
+
+            hybrid_prob = compute_hybrid_probability(
+                model_prob,
+                market_fair_prob,
+                sharp_fair_prob=sharp_fair_prob,
+                sample_games=sample_games,
+            )
+            hybrid_edge_pct = round((hybrid_prob * best_odd - 1.0) * 100.0, 2)
 
             ev_product = model_prob * best_odd
             edge_pct = (ev_product - 1.0) * 100.0
@@ -313,8 +498,9 @@ def evaluate_value_bets(
                 else:
                     score += 10
 
-                # 3) Allineamento con il consenso no-vig di mercato
-                market_ev = market_fair_prob * best_odd
+                # 3) Allineamento con il consenso no-vig / sharp di mercato
+                ref_prob = float(sharp_fair_prob) if sharp_fair_prob is not None else market_fair_prob
+                market_ev = ref_prob * best_odd
                 if market_ev >= 1.0:
                     score += 25
                 elif market_ev >= 0.97:
@@ -322,11 +508,19 @@ def evaluate_value_bets(
                 else:
                     score += 5
 
+                if edge_vs_sharp is not None:
+                    if edge_vs_sharp >= 0.5:
+                        score += 8
+                    elif edge_vs_sharp <= -5.0:
+                        score -= 10
+
                 # 4) Profondità confronto bookmaker
                 if bm_count >= 4:
                     score += 10
                 elif bm_count >= 2:
                     score += 6
+
+                score = max(10, min(100, score))
 
                 if score >= 75:
                     confidence = "Alto"
@@ -335,8 +529,9 @@ def evaluate_value_bets(
                 else:
                     confidence = "Basso"
 
-                # Kelly frazionario 1/4 a solo scopo analitico
-                kelly_full = ((best_odd - 1.0) * model_prob - (1.0 - model_prob)) / max(best_odd - 1.0, 0.01)
+                # Kelly frazionario 1/4 basato sulla probabilità ibrida più prudente
+                kelly_prob = min(model_prob, hybrid_prob) if sharp_fair_prob is not None else model_prob
+                kelly_full = ((best_odd - 1.0) * kelly_prob - (1.0 - kelly_prob)) / max(best_odd - 1.0, 0.01)
                 kelly_quarter_pct = round(max(0.0, kelly_full * 0.25) * 100.0, 2)
 
                 value_bets.append({
@@ -346,6 +541,10 @@ def evaluate_value_bets(
                     "model_fair_odds": mod_info["fair_odds"],
                     "market_fair_prob_pct": round(market_fair_prob * 100.0, 2),
                     "market_fair_odds": cons["fair_odds"],
+                    "sharp_fair_prob_pct": cons.get("sharp_fair_prob_pct"),
+                    "edge_vs_sharp_pct": edge_vs_sharp,
+                    "hybrid_prob_pct": round(hybrid_prob * 100.0, 2),
+                    "hybrid_edge_pct": hybrid_edge_pct,
                     "best_odds": best_odd,
                     "best_bookmaker": best_bm,
                     "ev_product": round(ev_product, 4),

@@ -859,6 +859,11 @@ async def auto_settle_pending_bets(
         m.home_score is not None for m in linked_matches.values()
     ):
         db.commit()
+        try:
+            from app.services.ai_performance import settle_pending_ai_picks
+            settle_pending_ai_picks(db)
+        except Exception as ai_exc:
+            logger.debug("Settlement AI picks collegato saltato: %s", ai_exc)
 
     pending_remaining = len(pending_bets) - len(settled_bets)
     if settled_bets:
