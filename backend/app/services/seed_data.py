@@ -213,8 +213,11 @@ def seed_demo_matches(db: Session) -> list[Match]:
         ("PD", "La Liga", "Real Madrid", "Atletico Madrid", 12, {"X": -0.10, "Under 2.5": -0.08}),
         ("PD", "La Liga", "Barcelona", "Villarreal", 36, {"Over 2.5": -0.10, "1": -0.06}),
         ("BL1", "Bundesliga", "Bayern Monaco", "Bayer Leverkusen", 29, {"Gol": -0.09, "Over 2.5": -0.12}),
+        ("EL", "Europa League", "Roma", "Athletic Club", 14, {"1": -0.08, "Gol": -0.07}),
+        ("EL", "Europa League", "Lazio", "Tottenham", 38, {"Over 2.5": -0.10, "Gol": -0.08}),
     ]
 
+    all_ts = db.query(TeamStats).all()
     team_lookup = {
         (t.league_code, t.team_name): {
             "played_home": t.played_home,
@@ -224,8 +227,9 @@ def seed_demo_matches(db: Session) -> list[Match]:
             "goals_for_away": t.goals_for_away,
             "goals_against_away": t.goals_against_away,
         }
-        for t in db.query(TeamStats).all()
+        for t in all_ts
     }
+    team_lookup_any = {t.team_name: team_lookup[(t.league_code, t.team_name)] for t in all_ts}
 
     created_matches: list[Match] = []
     for idx, (lg_code, lg_name, home, away, hours_ahead, drifts) in enumerate(fixtures, start=1):
@@ -251,8 +255,8 @@ def seed_demo_matches(db: Session) -> list[Match]:
 
         # Calcola quote fair Poisson di base, aggiungi margine ADM (~4.5-6%) e variazioni realistiche tra bookmaker
         lam_h, lam_a, _ = compute_expected_goals(
-            team_lookup.get((lg_code, home)),
-            team_lookup.get((lg_code, away)),
+            team_lookup.get((lg_code, home)) or team_lookup_any.get(home),
+            team_lookup.get((lg_code, away)) or team_lookup_any.get(away),
         )
         pois = poisson_match_probabilities(lam_h, lam_a)
         mkts = {**pois["markets"], **pois["derived_markets"]}

@@ -322,6 +322,9 @@ def run_tests():
             r_sb = client.get("/api/matches?league=SB", headers=headers)
             assert r_sb.status_code == 200 and len(r_sb.json()["matches"]) >= 1
             assert all(m["league_code"] == "SB" for m in r_sb.json()["matches"])
+            r_el = client.get("/api/matches?league=EL", headers=headers)
+            assert r_el.status_code == 200 and len(r_el.json()["matches"]) >= 1
+            assert all(m["league_code"] == "EL" for m in r_el.json()["matches"])
             m0 = matches[-1]
             assert "1X2" in m0["poisson"]["markets"]
             assert "OU25" in m0["poisson"]["markets"]

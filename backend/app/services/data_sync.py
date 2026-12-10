@@ -89,6 +89,7 @@ LEAGUES = [
     {"code": "PD", "name": "La Liga", "odds_sport": "soccer_spain_la_liga", "fd_code": "PD", "apif_id": 140},
     {"code": "BL1", "name": "Bundesliga", "odds_sport": "soccer_germany_bundesliga", "fd_code": "BL1", "apif_id": 78},
     {"code": "CL", "name": "Champions League", "odds_sport": "soccer_uefa_champs_league", "fd_code": "CL", "apif_id": 2},
+    {"code": "EL", "name": "Europa League", "odds_sport": "soccer_uefa_europa_league", "fd_code": "EL", "apif_id": 3},
 ]
 
 
@@ -1109,7 +1110,7 @@ async def sync_stats_from_football_api(
         headers = {"X-Auth-Token": fd_key}
         async with httpx.AsyncClient(timeout=18.0, headers=headers) as client:
             for lg in LEAGUES:
-                if lg["code"] == "CL":
+                if lg["code"] in ("CL", "EL"):
                     continue
                 url = f"https://api.football-data.org/v4/competitions/{lg['fd_code']}/standings"
                 try:
@@ -1194,7 +1195,7 @@ async def sync_stats_from_football_api(
         season_year = now.year if now.month >= 7 else now.year - 1
         async with httpx.AsyncClient(timeout=18.0, headers=headers) as client:
             for lg in LEAGUES:
-                if lg["code"] == "CL":
+                if lg["code"] in ("CL", "EL"):
                     continue
                 url = "https://v3.football.api-sports.io/standings"
                 try:

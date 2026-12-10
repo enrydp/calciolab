@@ -51,6 +51,7 @@ const LEAGUES = [
   { code: 'PD', name: 'La Liga', odds_sport: 'soccer_spain_la_liga', fd_code: 'PD', apif_id: 140 },
   { code: 'BL1', name: 'Bundesliga', odds_sport: 'soccer_germany_bundesliga', fd_code: 'BL1', apif_id: 78 },
   { code: 'CL', name: 'Champions League', odds_sport: 'soccer_uefa_champs_league', fd_code: 'CL', apif_id: 2 },
+  { code: 'EL', name: 'Europa League', odds_sport: 'soccer_uefa_europa_league', fd_code: 'EL', apif_id: 3 },
 ];
 
 const SERIE_A_TEAMS: [string, number, number, number, number, number, string][] = [
@@ -314,10 +315,16 @@ function seedDemoMatches(teamStats: TeamStatRow[], startId: number): {
     ['PD', 'La Liga', 'Real Madrid', 'Atletico Madrid', 12, { X: -0.1, 'Under 2.5': -0.08 }],
     ['PD', 'La Liga', 'Barcelona', 'Villarreal', 36, { 'Over 2.5': -0.1, '1': -0.06 }],
     ['BL1', 'Bundesliga', 'Bayern Monaco', 'Bayer Leverkusen', 29, { Gol: -0.09, 'Over 2.5': -0.12 }],
+    ['EL', 'Europa League', 'Roma', 'Athletic Club', 14, { '1': -0.08, Gol: -0.07 }],
+    ['EL', 'Europa League', 'Lazio', 'Tottenham', 38, { 'Over 2.5': -0.1, Gol: -0.08 }],
   ];
 
   const statsMap = new Map<string, TeamStatRow>();
-  for (const ts of teamStats) statsMap.set(`${ts.league_code}::${ts.team_name}`, ts);
+  const statsByTeam = new Map<string, TeamStatRow>();
+  for (const ts of teamStats) {
+    statsMap.set(`${ts.league_code}::${ts.team_name}`, ts);
+    statsByTeam.set(ts.team_name, ts);
+  }
 
   const matches: StoredMatch[] = [];
   const snapshots: StoredSnapshot[] = [];
@@ -344,8 +351,8 @@ function seedDemoMatches(teamStats: TeamStatRow[], startId: number): {
     });
 
     const [lamH, lamA] = computeExpectedGoals(
-      statsMap.get(`${lgCode}::${home}`),
-      statsMap.get(`${lgCode}::${away}`)
+      statsMap.get(`${lgCode}::${home}`) || statsByTeam.get(home),
+      statsMap.get(`${lgCode}::${away}`) || statsByTeam.get(away)
     );
     const pois = poissonMatchProbabilities(lamH, lamA);
     const boostIndices = [1, 2, 4, 7, 9, 12];
@@ -1909,7 +1916,7 @@ async function syncStatsFromBrowser(db: BrowserDb): Promise<any> {
   if (apifKey) {
     const seasonYear = now.getUTCMonth() >= 6 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
     for (const lg of LEAGUES) {
-      if (lg.code === 'CL') continue;
+      if (lg.code === 'CL' || lg.code === 'EL') continue;
       try {
         const resp = await fetch(
           `https://v3.football.api-sports.io/standings?league=${lg.apif_id}&season=${seasonYear}`,
@@ -1949,7 +1956,7 @@ async function syncStatsFromBrowser(db: BrowserDb): Promise<any> {
     }
   } else if (fdKey) {
     for (const lg of LEAGUES) {
-      if (lg.code === 'CL') continue;
+      if (lg.code === 'CL' || lg.code === 'EL') continue;
       try {
         const resp = await fetch(`https://api.football-data.org/v4/competitions/${lg.fd_code}/standings`, {
           headers: { 'X-Auth-Token': fdKey },
@@ -2525,7 +2532,7 @@ export async function handleLocalApi<T = any>(
     }
 
     if (!leaguesNeeded.size) {
-      ['SA', 'SB', 'PL', 'PD', 'BL1', 'CL'].forEach((c) => leaguesNeeded.add(c));
+      ['SA', 'SB', 'PL', 'PD', 'BL1', 'CL', 'EL'].forEach((c) => leaguesNeeded.add(c));
     }
 
     type RemoteScore = {

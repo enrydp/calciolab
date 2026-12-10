@@ -319,7 +319,7 @@ async def _fetch_scores_football_data(
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     headers = {"X-Auth-Token": fd_key}
-    fd_supported = {lg["code"]: lg["fd_code"] for lg in LEAGUES if lg["code"] != "SB"}
+    fd_supported = {lg["code"]: lg["fd_code"] for lg in LEAGUES if lg["code"] not in ("SB", "EL")}
     for code in sorted(league_codes):
         fd_code = fd_supported.get(code)
         if not fd_code:
@@ -675,7 +675,7 @@ async def auto_settle_pending_bets(
 
     # Se non siamo riusciti a mappare alcun campionato specifico, controlla i campionati principali
     if not leagues_needed:
-        leagues_needed = {"SA", "SB", "PL", "PD", "BL1", "CL"}
+        leagues_needed = {"SA", "SB", "PL", "PD", "BL1", "CL", "EL"}
 
     # Raccogli risultati dalle fonti reali (solo per le giocate non già risolte in DB)
     needs_remote = any(

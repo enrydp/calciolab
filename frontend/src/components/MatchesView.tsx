@@ -37,6 +37,7 @@ const LEAGUES = [
   { code: 'PD', label: 'La Liga' },
   { code: 'BL1', label: 'Bundesliga' },
   { code: 'CL', label: 'Champions League' },
+  { code: 'EL', label: 'Europa League' },
   { code: 'ALL', label: 'Tutti i Campionati' },
 ];
 
