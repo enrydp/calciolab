@@ -2197,6 +2197,7 @@ def _build_rich_match_dossier(
     effective_max: int,
     advanced_by_mid: dict[int, dict[str, Any]] | None = None,
     include_multigol: bool = False,
+    only_multigol: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     dict[int, dict[str, Any]],
@@ -2206,9 +2207,11 @@ def _build_rich_match_dossier(
 ]:
     """
     Costruisce il dossier arricchito per l'AI, il lookup delle opzioni reali quotate
-    (inclusi mercati extra DC/OU15/OU35/DNB se quotati, MULTIGOL se abilitato, e riferimento sharp Pinnacle/Betfair)
+    (inclusi mercati extra DC/OU15/OU35/DNB se quotati, MULTIGOL se abilitato/dedicato, e riferimento sharp Pinnacle/Betfair)
     e la baseline deterministica Poisson/Ibrida.
     """
+    if only_multigol:
+        include_multigol = True
     all_team_stats = db.query(TeamStats).all()
     standings_by_league = _compute_league_standings_index(all_team_stats)
     h2h_by_mid, recent_by_mid_side, fatigue_by_mid = _compute_h2h_and_recent_trends(db, analyzed)
@@ -2328,7 +2331,8 @@ def _build_rich_match_dossier(
                     ),
                     "cached_news": news_map.get(mid),
                 }
-                option_lookup[(mid, mkt_code, sel)] = opt_info
+                if not only_multigol:
+                    option_lookup[(mid, mkt_code, sel)] = opt_info
                 row_mkt: dict[str, Any] = {
                     "esito": sel,
                     "prob_poisson_pct": prob_pct,
@@ -2349,27 +2353,28 @@ def _build_rich_match_dossier(
                     row_mkt["edge_vs_sharp_pct"] = edge_vs_sharp
                 mkt_rows.append(row_mkt)
 
-                # Ranking per baseline Poisson/Ibrida (fallback locale + confronto)
-                if profile == "PRUDENTE":
-                    in_band = 1.20 <= best_odd <= 2.25 and hybrid_prob_pct >= 46.0 and hybrid_edge_pct >= -1.0
-                    score = (hybrid_prob_pct * 1.2) + (conf_score * 0.85) + (hybrid_edge_pct * 2.5) - max(0.0, best_odd - 2.2) * 18.0
-                elif profile == "AGGRESSIVO":
-                    in_band = best_odd >= 1.95 and edge_pct >= 3.0
-                    score = (hybrid_edge_pct * 3.8) + (best_odd * 11.0) + (conf_score * 0.4)
-                else:
-                    in_band = 1.45 <= best_odd <= 3.15 and hybrid_edge_pct >= 1.0
-                    score = (hybrid_edge_pct * 3.0) + (conf_score * 0.85) + (hybrid_prob_pct * 0.55)
-                if in_band:
-                    score += 25.0
-                if edge_vs_sharp is not None and edge_vs_sharp >= 0.0:
-                    score += 7.0
-                if mv and mv.get("direction") == "CALO":
-                    score += 6.0
-                if vb_match or explicit_ids or (hybrid_prob >= 0.45 and hybrid_edge_pct >= -2.5):
-                    poisson_candidates.append({**opt_info, "_score": score, "_in_band": in_band})
+                # Ranking per baseline Poisson/Ibrida (solo quando non siamo in modalità dedicata solo Multigol)
+                if not only_multigol:
+                    if profile == "PRUDENTE":
+                        in_band = 1.20 <= best_odd <= 2.25 and hybrid_prob_pct >= 46.0 and hybrid_edge_pct >= -1.0
+                        score = (hybrid_prob_pct * 1.2) + (conf_score * 0.85) + (hybrid_edge_pct * 2.5) - max(0.0, best_odd - 2.2) * 18.0
+                    elif profile == "AGGRESSIVO":
+                        in_band = best_odd >= 1.95 and edge_pct >= 3.0
+                        score = (hybrid_edge_pct * 3.8) + (best_odd * 11.0) + (conf_score * 0.4)
+                    else:
+                        in_band = 1.45 <= best_odd <= 3.15 and hybrid_edge_pct >= 1.0
+                        score = (hybrid_edge_pct * 3.0) + (conf_score * 0.85) + (hybrid_prob_pct * 0.55)
+                    if in_band:
+                        score += 25.0
+                    if edge_vs_sharp is not None and edge_vs_sharp >= 0.0:
+                        score += 7.0
+                    if mv and mv.get("direction") == "CALO":
+                        score += 6.0
+                    if vb_match or explicit_ids or (hybrid_prob >= 0.45 and hybrid_edge_pct >= -2.5):
+                        poisson_candidates.append({**opt_info, "_score": score, "_in_band": in_band})
             if mkt_rows:
                 markets_dossier[mkt_code] = mkt_rows
-                if mkt_code in ("DC", "OU15", "OU35", "DNB"):
+                if mkt_code in ("DC", "OU15", "OU35", "DNB") and not only_multigol:
                     extra_markets_set.add(mkt_code)
 
         if match_has_sharp:
@@ -2456,9 +2461,32 @@ def _build_rich_match_dossier(
                     row_mg["prob_ibrida_pct"] = hybrid_prob_pct
                     row_mg["edge_vs_totals_pct"] = round((prob * float(mkt_der["market_fair_odds"]) - 1.0) * 100.0, 2)
                 mg_rows.append(row_mg)
+
+                # In modalità dedicata Multigol Consigliato, popola anche la baseline/fallback locale
+                if only_multigol:
+                    if profile == "PRUDENTE":
+                        mg_in_band = 1.20 <= ref_odd <= 1.75 and hybrid_prob_pct >= 62.0
+                        mg_score = (hybrid_prob_pct * 1.4) + (12.0 if mkt_der else 0.0) - abs(ref_odd - 1.45) * 20.0
+                    elif profile == "AGGRESSIVO":
+                        mg_in_band = 1.75 <= ref_odd <= 2.90 and hybrid_prob_pct >= 36.0
+                        mg_score = (hybrid_prob_pct * 0.8) + (ref_odd * 14.0) + (10.0 if mkt_der else 0.0)
+                    else:
+                        mg_in_band = 1.38 <= ref_odd <= 2.15 and hybrid_prob_pct >= 50.0
+                        mg_score = (hybrid_prob_pct * 1.15) + (12.0 if mkt_der else 0.0) - abs(ref_odd - 1.65) * 16.0
+                    if mg_in_band:
+                        mg_score += 25.0
+                    poisson_candidates.append({**opt_mg, "_score": mg_score, "_in_band": mg_in_band})
             if mg_rows:
-                markets_dossier["MULTIGOL"] = mg_rows
+                if only_multigol:
+                    # Sposta le quote classiche in contesto sola-lettura e lascia SOLO MULTIGOL selezionabile in mercati
+                    base_context_markets = {k: v for k, v in markets_dossier.items() if k in ("1X2", "OU25")}
+                    markets_dossier = {"MULTIGOL": mg_rows}
+                else:
+                    base_context_markets = None
+                    markets_dossier["MULTIGOL"] = mg_rows
                 extra_markets_set.add("MULTIGOL")
+        else:
+            base_context_markets = None
 
         # Classifica e motivazioni
         h_stand = _find_standing_entry(standings_by_league, a["league_code"], a["home_team"])
@@ -2555,6 +2583,11 @@ def _build_rich_match_dossier(
             "mercati_copertura_poisson": coverage_probs,
             "multigol_riferimento": mg_summary,
             "mercati": markets_dossier,
+            **(
+                {"contesto_quote_base": base_context_markets}
+                if base_context_markets
+                else {}
+            ),
             "movimenti_quote": [
                 {
                     "mercato": mv["market"],
@@ -2609,6 +2642,7 @@ def _build_rich_match_dossier(
         "sharp_matches": sharp_hits,
         "extra_markets_quoted": sorted(extra_markets_set),
         "multigol_enabled": include_multigol,
+        "only_multigol": only_multigol,
         "multigol_market_derived_matches": mg_derived_hits,
         "time_decay_active": True,
     }
@@ -2624,6 +2658,7 @@ def _build_active_ai_prompt(
     explicit_ids: list[int],
     bet_mode: str = "SINGOLE",
     include_risk_warning: bool = True,
+    only_multigol: bool = False,
 ) -> str:
     """Costruisce il prompt strutturato (con CoT ordinato e regola anti-overconfidence) per Consigli AI e Confronta AI."""
     profile_rules = {
@@ -2696,11 +2731,20 @@ def _build_active_ai_prompt(
             "MG Ospite 1-2", "MG Ospite 1-3", "MG Ospite 1-4", "MG Ospite 2-4",
         ])
     sels_hint = " | ".join(allowed_sels) if allowed_sels else "1 | X | 2 | Over 2.5 | Under 2.5"
-    multigol_note = (
-        "\n6. MERCATO MULTIGOL ABILITATO: dentro `mercati.MULTIGOL` hai tutte le fasce partita, casa e ospite con `quota_rif_adm` (stimata da linee alternate_totals o Poisson fair con aggio ~5.5%). Puoi scegliere MULTIGOL quando la distribuzione gol attesi e la volatilità delle ultime 5 gare rendono la fascia più solida di 1X2/O/U (es. MG 1-3, MG 2-4, MG 2-5, MG Casa 1-3, MG Ospite 1-2)."
-        if "MULTIGOL" in available_market_codes
-        else ""
-    )
+    if only_multigol:
+        multigol_note = (
+            "\n6. MODALITÀ DEDICATA MULTIGOL CONSIGLIATO: devi proporre ESCLUSIVAMENTE giocate del mercato `MULTIGOL` "
+            "(Partita: MG 1-2..MG 3-6, Casa: MG Casa 1-2..MG Casa 2-4, Ospite: MG Ospite 1-2..MG Ospite 2-4) "
+            "presenti in `mercati.MULTIGOL`. Usa `contesto_quote_base`, gol attesi Poisson, volatilità ultime 5 gare, "
+            "H2H, classifica e notizie per individuare la fascia Multigol più solida per il profilo richiesto, oppure "
+            "inserisci la gara in `passed_matches` (NO BET) se la partita è troppo imprevedibile sul numero di gol."
+        )
+    elif "MULTIGOL" in available_market_codes:
+        multigol_note = (
+            "\n6. MERCATO MULTIGOL ABILITATO: dentro `mercati.MULTIGOL` hai tutte le fasce partita, casa e ospite con `quota_rif_adm` (stimata da linee alternate_totals o Poisson fair con aggio ~5.5%). Puoi scegliere MULTIGOL quando la distribuzione gol attesi e la volatilità delle ultime 5 gare rendono la fascia più solida di 1X2/O/U (es. MG 1-3, MG 2-4, MG 2-5, MG Casa 1-3, MG Ospite 1-2)."
+        )
+    else:
+        multigol_note = ""
 
     summary_key = "strategy_summary" if include_risk_warning else "overall_view"
     risk_line = (
@@ -3027,7 +3071,10 @@ async def generate_bet_recommendations(
     provider_override: str | None = None,
     include_btts: bool = True,
     include_multigol: bool = False,
+    only_multigol: bool = False,
 ) -> dict[str, Any]:
+    if only_multigol:
+        include_multigol = True
     profile = risk_profile.strip().upper()
     if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
         profile = "BILANCIATO"
@@ -3095,6 +3142,7 @@ async def generate_bet_recommendations(
         effective_max=effective_max,
         advanced_by_mid=advanced_by_mid,
         include_multigol=include_multigol,
+        only_multigol=only_multigol,
     )
     context_signals = {**dossier_signals, **news_signals}
     if pre_filtered_from is not None:
@@ -3132,6 +3180,7 @@ async def generate_bet_recommendations(
             explicit_ids=explicit_ids,
             bet_mode=mode,
             include_risk_warning=True,
+            only_multigol=only_multigol,
         )
         try:
             raw, used_label = await _call_llm_with_fallback(
@@ -3211,11 +3260,12 @@ async def generate_bet_recommendations(
     }
     picks_word = "giocata" if len(selected) == 1 else "giocate"
     lg_suffix = f" • {league_name}" if league_name and league_name.upper() != "ALL" else ""
+    title_prefix = "Multigol Consigliato" if only_multigol else "Consigli"
     hist = save_ai_history(
         db=db,
         user=user,
         kind="RECOMMENDATIONS",
-        title=f"Consigli {profile} • {mode} ({len(selected)} {picks_word}){lg_suffix}",
+        title=f"{title_prefix} {profile} • {mode} ({len(selected)} {picks_word}){lg_suffix}",
         request_data={
             "risk_profile": profile,
             "bet_mode": mode,
@@ -4014,7 +4064,10 @@ async def compare_ai_predictions(
     providers: list[str] | None = None,
     include_btts: bool = True,
     include_multigol: bool = False,
+    only_multigol: bool = False,
 ) -> dict[str, Any]:
+    if only_multigol:
+        include_multigol = True
     """
     Interroga IN PARALLELO tutti i provider AI configurati (o il sottoinsieme scelto)
     lasciando a ciascuna AI la scelta autonoma di partite, mercati, esiti, fiducia e stake
@@ -4090,6 +4143,7 @@ async def compare_ai_predictions(
         effective_max=effective_max,
         advanced_by_mid=advanced_by_mid,
         include_multigol=include_multigol,
+        only_multigol=only_multigol,
     )
     poisson_baseline = [
         {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
@@ -4112,6 +4166,7 @@ async def compare_ai_predictions(
         explicit_ids=explicit_ids,
         bet_mode="SINGOLE",
         include_risk_warning=False,
+        only_multigol=only_multigol,
     )
 
     async def _run_one(entry: dict[str, str]) -> dict[str, Any]:
@@ -4324,11 +4379,12 @@ async def compare_ai_predictions(
     hist_id = None
     hist_created_at = _iso_utc(datetime.now(timezone.utc))
     if any(r["status"] == "ok" for r in results):
+        cmp_prefix = "Confronto Multigol" if only_multigol else "Confronto"
         hist = save_ai_history(
             db=db,
             user=user,
             kind="COMPARE_PREDICTIONS",
-            title=f"Confronto {len(results)} AI • {profile}{scope_label}",
+            title=f"{cmp_prefix} {len(results)} AI • {profile}{scope_label}",
             request_data={
                 "risk_profile": profile,
                 "max_picks": effective_max,

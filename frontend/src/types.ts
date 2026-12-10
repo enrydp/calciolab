@@ -439,6 +439,7 @@ export interface AiContextSignals {
   sharp_matches?: number;
   extra_markets_quoted?: string[];
   multigol_enabled?: boolean;
+  only_multigol?: boolean;
   multigol_market_derived_matches?: number;
   time_decay_active?: boolean;
   rss_matches?: number;

@@ -450,6 +450,27 @@ def run_tests():
             got_ids = {p["match_id"] for p in r_rec_sel.json()["picks"]}
             assert got_ids == set(picked_ids), f"Expected {picked_ids}, got {got_ids}"
 
+            # Test modalità dedicata Solo Multigol (pulsante "Multigol Consigliato")
+            r_rec_mg = client.post(
+                "/api/ai/recommendations",
+                headers=headers,
+                json={
+                    "risk_profile": "BILANCIATO",
+                    "bet_mode": "SINGOLE",
+                    "bankroll": 100.0,
+                    "match_ids": picked_ids,
+                    "only_multigol": True,
+                },
+            )
+            assert r_rec_mg.status_code == 200, r_rec_mg.text
+            rec_mg = r_rec_mg.json()
+            assert len(rec_mg["picks"]) == len(picked_ids)
+            assert all(pk["market"] == "MULTIGOL" for pk in rec_mg["picks"]), rec_mg["picks"]
+            assert all(pk["selection"].startswith("MG ") for pk in rec_mg["picks"]), rec_mg["picks"]
+            assert all(pk.get("is_estimated_odds") is True for pk in rec_mg["picks"])
+            assert rec_mg["context_signals"].get("only_multigol") is True
+            assert rec_mg["context_signals"].get("multigol_enabled") is True
+
             r_parse = client.post(
                 "/api/ai/parse-slip/text",
                 headers=headers,
@@ -489,8 +510,9 @@ def run_tests():
 
             r_hist_rec = client.get("/api/ai/history?kind=RECOMMENDATIONS", headers=headers)
             assert r_hist_rec.status_code == 200
-            assert len(r_hist_rec.json()["items"]) == 3
+            assert len(r_hist_rec.json()["items"]) == 4
             assert all(it["kind"] == "RECOMMENDATIONS" for it in r_hist_rec.json()["items"])
+            assert any("Multigol Consigliato" in it["title"] for it in r_hist_rec.json()["items"])
 
             # Amico1 NON può cancellare una voce di Enrico, ma può cancellare la propria
             enrico_item_id = r_hist_rec.json()["items"][0]["id"]

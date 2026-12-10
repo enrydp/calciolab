@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookmarkPlus,
@@ -18,6 +18,7 @@ import {
   Send,
   Shield,
   Sparkles,
+  Target,
   TrendingDown,
   TrendingUp,
   X,
@@ -40,9 +41,6 @@ type RiskProfile = 'PRUDENTE' | 'BILANCIATO' | 'AGGRESSIVO';
 
 interface Props {
   availableProviders: AiConfiguredProvider[];
-  allMatches: MatchAnalysis[];
-  availableLeagues: string[];
-  matchesLoading: boolean;
   onQuotaUpdate: (q: AiQuotaStatus) => void;
   onHistoryRefresh: () => void;
   onQuickRegister?: (prefill: QuickBetPrefill) => void;
@@ -51,6 +49,17 @@ interface Props {
   initialChatResult?: AiCompareChatResponse | null;
   initialMode?: CompareMode;
 }
+
+const COMPARE_LEAGUE_OPTIONS: { code: string; name: string }[] = [
+  { code: 'SA', name: 'Serie A' },
+  { code: 'SB', name: 'Serie B' },
+  { code: 'PL', name: 'Premier League' },
+  { code: 'PD', name: 'La Liga' },
+  { code: 'BL1', name: 'Bundesliga' },
+  { code: 'CL', name: 'Champions League' },
+  { code: 'EL', name: 'Europa League' },
+  { code: 'ALL', name: 'Tutti i campionati' },
+];
 
 const PROVIDER_STYLES: Record<
   AiProviderId,
@@ -143,9 +152,6 @@ function formatLatency(ms: number): string {
 
 export const AiCompareView: React.FC<Props> = ({
   availableProviders,
-  allMatches,
-  availableLeagues,
-  matchesLoading,
   onQuotaUpdate,
   onHistoryRefresh,
   onQuickRegister,
@@ -159,16 +165,25 @@ export const AiCompareView: React.FC<Props> = ({
     availableProviders.map((p) => p.provider)
   );
 
-  // Stato confronto pronostici
+  // Stato confronto pronostici (scelta campionato -> caricamento partite on-demand)
   const [riskProfile, setRiskProfile] = useState<RiskProfile>('BILANCIATO');
   const [maxPicks, setMaxPicks] = useState<number>(3);
   const [bankroll, setBankroll] = useState<string>('100');
-  const [leagueFilter, setLeagueFilter] = useState<string>('ALL');
+  const [selectedLeagueCode, setSelectedLeagueCode] = useState<string>('');
+  const [leagueMatches, setLeagueMatches] = useState<MatchAnalysis[]>([]);
+  const [leagueMatchesLoading, setLeagueMatchesLoading] = useState<boolean>(false);
+  const [leagueMatchesError, setLeagueMatchesError] = useState<string | null>(null);
+  const leagueReqIdRef = useRef<number>(0);
+
+  // Partite complete caricate lazy solo per la modalità Domanda Libera
+  const [chatMatches, setChatMatches] = useState<MatchAnalysis[]>([]);
+  const [chatMatchesLoaded, setChatMatchesLoaded] = useState<boolean>(false);
+
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
   const [includeBtts, setIncludeBtts] = useState<boolean>(true);
-  const [includeMultigol, setIncludeMultigol] = useState<boolean>(true);
-  const [predLoading, setPredLoading] = useState(false);
+  const [predLoadingMode, setPredLoadingMode] = useState<'standard' | 'multigol' | null>(null);
+  const predLoading = predLoadingMode !== null;
   const [predError, setPredError] = useState<string | null>(null);
   const [predResult, setPredResult] = useState<AiComparePredictionsResponse | null>(initialPredResult);
 
@@ -224,6 +239,58 @@ export const AiCompareView: React.FC<Props> = ({
     });
   };
 
+  useEffect(() => {
+    if (mode === 'chat' && !chatMatchesLoaded) {
+      apiFetch<{ matches: MatchAnalysis[] }>('/api/matches')
+        .then((res) => {
+          setChatMatches(res.matches || []);
+          setChatMatchesLoaded(true);
+        })
+        .catch(console.error);
+    }
+  }, [mode, chatMatchesLoaded]);
+
+  const loadMatchesForLeague = async (code: string) => {
+    if (!code) {
+      setSelectedLeagueCode('');
+      setLeagueMatches([]);
+      setSelectedMatchIds([]);
+      setTeamSearch('');
+      setLeagueMatchesError(null);
+      return;
+    }
+    const reqId = ++leagueReqIdRef.current;
+    setSelectedLeagueCode(code);
+    setSelectedMatchIds([]);
+    setTeamSearch('');
+    setLeagueMatchesError(null);
+    setLeagueMatchesLoading(true);
+    try {
+      const url = code === 'ALL' ? '/api/matches' : `/api/matches?league=${encodeURIComponent(code)}`;
+      const res = await apiFetch<{ matches: MatchAnalysis[] }>(url);
+      if (reqId !== leagueReqIdRef.current) return;
+      const list = res.matches || [];
+      setLeagueMatches(list);
+      if (code === 'ALL') {
+        setChatMatches(list);
+        setChatMatchesLoaded(true);
+      }
+    } catch (err: any) {
+      if (reqId !== leagueReqIdRef.current) return;
+      setLeagueMatches([]);
+      setLeagueMatchesError(err.message || 'Errore nel caricamento delle partite.');
+    } finally {
+      if (reqId === leagueReqIdRef.current) {
+        setLeagueMatchesLoading(false);
+      }
+    }
+  };
+
+  const selectedLeagueName = useMemo(
+    () => COMPARE_LEAGUE_OPTIONS.find((l) => l.code === selectedLeagueCode)?.name || '',
+    [selectedLeagueCode]
+  );
+
   const toggleMatch = (id: number) => {
     setSelectedMatchIds((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id);
@@ -233,25 +300,23 @@ export const AiCompareView: React.FC<Props> = ({
   };
 
   const filteredMatches = useMemo(() => {
-    return allMatches.filter((m) => {
-      if (leagueFilter !== 'ALL' && m.league_name.toLowerCase() !== leagueFilter.toLowerCase()) {
-        return false;
-      }
-      if (teamSearch.trim()) {
-        const q = teamSearch.trim().toLowerCase();
-        return (
-          m.home_team.toLowerCase().includes(q) ||
-          m.away_team.toLowerCase().includes(q) ||
-          m.league_name.toLowerCase().includes(q)
-        );
-      }
-      return true;
-    });
-  }, [allMatches, leagueFilter, teamSearch]);
+    if (!teamSearch.trim()) return leagueMatches;
+    const q = teamSearch.trim().toLowerCase();
+    return leagueMatches.filter(
+      (m) =>
+        m.home_team.toLowerCase().includes(q) ||
+        m.away_team.toLowerCase().includes(q) ||
+        m.league_name.toLowerCase().includes(q)
+    );
+  }, [leagueMatches, teamSearch]);
 
-  const runComparePredictions = async () => {
+  const runComparePredictions = async (onlyMultigol = false) => {
     if (!selectedProviders.length) return;
-    setPredLoading(true);
+    if (!selectedLeagueCode) {
+      setPredError('Seleziona prima un campionato per caricare le partite.');
+      return;
+    }
+    setPredLoadingMode(onlyMultigol ? 'multigol' : 'standard');
     setPredError(null);
     try {
       const res = await apiFetch<AiComparePredictionsResponse>('/api/ai/compare/predictions', {
@@ -260,11 +325,12 @@ export const AiCompareView: React.FC<Props> = ({
           risk_profile: riskProfile,
           max_picks: selectedMatchIds.length > 0 ? selectedMatchIds.length : maxPicks,
           bankroll: Math.max(5, Number(bankroll) || 100),
-          league_name: leagueFilter === 'ALL' ? null : leagueFilter,
+          league_name: selectedLeagueCode === 'ALL' ? null : selectedLeagueName || null,
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
           providers: selectedProviders,
           include_btts: includeBtts,
-          include_multigol: includeMultigol,
+          include_multigol: onlyMultigol,
+          only_multigol: onlyMultigol,
         }),
       });
       setPredResult(res);
@@ -273,7 +339,7 @@ export const AiCompareView: React.FC<Props> = ({
     } catch (err: any) {
       setPredError(err.message || 'Errore durante il confronto Multi-AI.');
     } finally {
-      setPredLoading(false);
+      setPredLoadingMode(null);
     }
   };
 
@@ -634,27 +700,149 @@ export const AiCompareView: React.FC<Props> = ({
               })}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
-                  Pronostici per AI (1–6)
+            {/* 1. Scegli prima il Campionato */}
+            <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Scegli prima il campionato per caricare le partite
                 </label>
-                <div className="grid grid-cols-6 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
-                  {[1, 2, 3, 4, 5, 6].map((n) => (
+                {selectedLeagueCode && (
+                  <button
+                    type="button"
+                    disabled={leagueMatchesLoading}
+                    onClick={() => loadMatchesForLeague(selectedLeagueCode)}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-emerald-300 transition disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${leagueMatchesLoading ? 'animate-spin' : ''}`} />
+                    Ricarica {selectedLeagueName}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {COMPARE_LEAGUE_OPTIONS.map((lg) => {
+                  const active = selectedLeagueCode === lg.code;
+                  return (
                     <button
-                      key={n}
+                      key={lg.code}
                       type="button"
-                      onClick={() => setMaxPicks(n)}
-                      className={`py-1 rounded-lg text-xs font-bold font-mono-num transition ${
-                        maxPicks === n ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                      onClick={() => loadMatchesForLeague(lg.code)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                        active
+                          ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200 shadow-sm'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
                       }`}
                     >
-                      {n}
+                      {lg.name}
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 2. Selezione opzionale partite specifiche (max 6) */}
+            <div className="pt-2 border-t border-slate-800/80 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Scegli partite specifiche da sottoporre a tutte le AI{' '}
+                  {selectedLeagueName ? `(${selectedLeagueName})` : ''}{' '}
+                  <span className="normal-case font-normal text-slate-500">— opzionale, max 6</span>
+                </label>
+                {selectedLeagueCode && (
+                  selectedMatchIds.length > 0 ? (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
+                        {selectedMatchIds.length}/6 selezionate
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMatchIds([])}
+                        className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300 transition"
+                      >
+                        <X className="w-3 h-3" />
+                        Deseleziona tutte
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">
+                      Se non selezioni nulla, ogni AI sceglie liberamente le migliori {maxPicks} partite
+                    </span>
+                  )
+                )}
               </div>
 
+              {!selectedLeagueCode ? (
+                <div className="py-4 px-4 rounded-xl border border-dashed border-slate-800 bg-slate-950/40 text-center text-xs text-slate-400">
+                  Seleziona prima un campionato qui sopra per caricare le partite disponibili.
+                </div>
+              ) : (
+                <>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={teamSearch}
+                      onChange={(e) => setTeamSearch(e.target.value)}
+                      placeholder={`Filtra per squadra in ${selectedLeagueName}...`}
+                      className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pr-1">
+                    {leagueMatchesLoading ? (
+                      <div className="col-span-full text-center py-3 text-xs text-slate-400 inline-flex items-center justify-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                        Caricamento partite di {selectedLeagueName}...
+                      </div>
+                    ) : leagueMatchesError ? (
+                      <div className="col-span-full text-center py-3 text-xs text-rose-300">
+                        {leagueMatchesError}
+                      </div>
+                    ) : filteredMatches.length === 0 ? (
+                      <div className="col-span-full text-center py-3 text-xs text-slate-500">
+                        Nessuna partita disponibile per questo filtro.
+                      </div>
+                    ) : (
+                      filteredMatches.map((m) => {
+                        const isSel = selectedMatchIds.includes(m.id);
+                        const disabled = !isSel && selectedMatchIds.length >= 6;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => toggleMatch(m.id)}
+                            className={`text-left px-3 py-2 rounded-xl border text-xs transition flex items-center justify-between gap-2 ${
+                              isSel
+                                ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
+                                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 disabled:opacity-40'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-semibold truncate">
+                                {m.home_team} - {m.away_team}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {m.league_name} • {formatKickoff(m.commence_time)}
+                              </div>
+                            </div>
+                            <span
+                              className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+                                isSel ? 'bg-emerald-500 border-emerald-400 text-white' : 'border-slate-700'
+                              }`}
+                            >
+                              {isSel && <Check className="w-3 h-3" />}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* 3. Bankroll e Numero pronostici (solo se scelta automatica) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
               <div>
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
                   Bankroll (€)
@@ -670,105 +858,45 @@ export const AiCompareView: React.FC<Props> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
-                  Campionato
-                </label>
-                <select
-                  value={leagueFilter}
-                  onChange={(e) => setLeagueFilter(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
-                >
-                  <option value="ALL">Tutti i campionati</option>
-                  {availableLeagues.map((lg) => (
-                    <option key={lg} value={lg}>
-                      {lg}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Selezione opzionale partite specifiche (max 6) */}
-            <div className="pt-2 border-t border-slate-800/80 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  Scegli partite specifiche da sottoporre a tutte le AI (opzionale, max 6)
-                </label>
-                {selectedMatchIds.length > 0 ? (
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold">
-                      {selectedMatchIds.length}/6 selezionate
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedMatchIds([])}
-                      className="inline-flex items-center gap-1 text-slate-400 hover:text-rose-300 transition"
-                    >
-                      <X className="w-3 h-3" />
-                      Lascia scegliere alle AI
-                    </button>
-                  </div>
-                ) : (
-                  <span className="text-[11px] text-slate-500">
-                    Se non selezioni nulla, ogni AI sceglie liberamente le migliori {maxPicks} partite
-                  </span>
-                )}
-              </div>
-
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
-                <input
-                  type="text"
-                  value={teamSearch}
-                  onChange={(e) => setTeamSearch(e.target.value)}
-                  placeholder="Filtra per squadra o campionato..."
-                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pr-1">
-                {matchesLoading ? (
-                  <div className="col-span-full text-center py-3 text-xs text-slate-400">
-                    Caricamento partite...
-                  </div>
-                ) : filteredMatches.length === 0 ? (
-                  <div className="col-span-full text-center py-3 text-xs text-slate-500">
-                    Nessuna partita disponibile per questo filtro.
-                  </div>
-                ) : (
-                  filteredMatches.map((m) => {
-                    const isSel = selectedMatchIds.includes(m.id);
-                    const disabled = !isSel && selectedMatchIds.length >= 6;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => toggleMatch(m.id)}
-                        className={`text-left px-3 py-2 rounded-xl border text-xs transition flex items-center justify-between gap-2 ${
-                          isSel
-                            ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
-                            : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 disabled:opacity-40'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold truncate">
-                            {m.home_team} - {m.away_team}
-                          </div>
-                          <div className="text-[10px] text-slate-400 truncate">
-                            {m.league_name} • {formatKickoff(m.commence_time)}
-                          </div>
-                        </div>
-                        <span
-                          className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
-                            isSel ? 'bg-emerald-500 border-emerald-400 text-white' : 'border-slate-700'
+                {selectedMatchIds.length === 0 ? (
+                  <>
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Pronostici automatici per AI (1–6)
+                    </label>
+                    <div className="grid grid-cols-6 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                      {[1, 2, 3, 4, 5, 6].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setMaxPicks(n)}
+                          className={`py-1 rounded-lg text-xs font-bold font-mono-num transition ${
+                            maxPicks === n ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          {isSel && <Check className="w-3 h-3" />}
-                        </span>
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Partite da analizzare
+                    </label>
+                    <div className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Analisi manuale: {selectedMatchIds.length}{' '}
+                        {selectedMatchIds.length === 1 ? 'partita scelta' : 'partite scelte'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMatchIds([])}
+                        className="text-[11px] underline text-emerald-300 hover:text-white shrink-0"
+                      >
+                        Auto
                       </button>
-                    );
-                  })
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -785,39 +913,62 @@ export const AiCompareView: React.FC<Props> = ({
                   <span className="font-semibold">Includi quote reali BTTS e mercati extra (DC, DNB, O/U 1.5/3.5)</span>
                   <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
                 </label>
-                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={includeMultigol}
-                    onChange={(e) => setIncludeMultigol(e.target.checked)}
-                    className="rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
-                  />
-                  <span className="font-semibold">Consenti Multigol (tutte le 18 fasce Partita/Casa/Ospite)</span>
-                  <span className="text-[10px] text-amber-300/90">(quota rif. ADM da Totals/Poisson)</span>
-                </label>
                 <p className="text-[11px] text-slate-400">
                   Suggerimento: seleziona 2–4 partite precise per forzare tutte le AI a pronunciarsi{' '}
                   <strong className="text-slate-200">sulle stesse partite</strong> e vedere subito le divergenze.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={runComparePredictions}
-                disabled={predLoading || matchesLoading || allMatches.length === 0 || selectedProviders.length === 0}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-2 transition shadow"
-              >
-                {predLoading ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    Interrogazione parallela di {selectedProviders.length} AI...
-                  </>
-                ) : (
-                  <>
-                    <GitCompareArrows className="w-4 h-4" />
-                    Confronta {selectedProviders.length} AI ora
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => runComparePredictions(false)}
+                  disabled={
+                    predLoading ||
+                    !selectedLeagueCode ||
+                    leagueMatchesLoading ||
+                    leagueMatches.length === 0 ||
+                    selectedProviders.length === 0
+                  }
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-2 transition shadow"
+                >
+                  {predLoadingMode === 'standard' ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      Interrogazione di {selectedProviders.length} AI...
+                    </>
+                  ) : (
+                    <>
+                      <GitCompareArrows className="w-4 h-4" />
+                      Confronta {selectedProviders.length} AI ora
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => runComparePredictions(true)}
+                  disabled={
+                    predLoading ||
+                    !selectedLeagueCode ||
+                    leagueMatchesLoading ||
+                    leagueMatches.length === 0 ||
+                    selectedProviders.length === 0
+                  }
+                  title="Confronta tutte le AI chiedendo esclusivamente il miglior Multigol (18 fasce Partita/Casa/Ospite)"
+                  className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-2 transition shadow"
+                >
+                  {predLoadingMode === 'multigol' ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      Confronto Multigol...
+                    </>
+                  ) : (
+                    <>
+                      <Target className="w-4 h-4" />
+                      Multigol Consigliato
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -835,9 +986,14 @@ export const AiCompareView: React.FC<Props> = ({
                 <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                      <h4 className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
                         <Scale className="w-4 h-4 text-emerald-400" />
                         Matrice Consenso &amp; Divergenze ({predResult.consensus_by_match.length} partite)
+                        {predResult.context_signals?.only_multigol && (
+                          <span className="px-2 py-0.5 rounded-md bg-sky-500/25 border border-sky-400/60 text-sky-200 text-[10px] font-bold uppercase tracking-wide">
+                            Solo Multigol (18 fasce)
+                          </span>
+                        )}
                       </h4>
                       <p className="text-[11px] text-slate-400">
                         Confronto diretto tra il modello matematico <strong>Poisson</strong> e le scelte autonome di ogni AI.
@@ -1324,7 +1480,7 @@ export const AiCompareView: React.FC<Props> = ({
       {mode === 'chat' && (
         <div className="space-y-4">
           <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-4 space-y-3">
-            {allMatches.length > 0 && (
+            {chatMatches.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] text-slate-400 font-semibold shrink-0">
                   Confronta tutte le AI su una partita:
@@ -1335,7 +1491,7 @@ export const AiCompareView: React.FC<Props> = ({
                   className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-emerald-500"
                 >
                   <option value="">Seleziona partita...</option>
-                  {allMatches.map((m) => (
+                  {chatMatches.map((m) => (
                     <option key={m.id} value={String(m.id)}>
                       {m.home_team} - {m.away_team} ({m.league_name})
                     </option>
@@ -1345,7 +1501,7 @@ export const AiCompareView: React.FC<Props> = ({
                   type="button"
                   disabled={!chatMatchId || chatLoading || selectedProviders.length === 0}
                   onClick={() => {
-                    const found = allMatches.find((m) => String(m.id) === chatMatchId);
+                    const found = chatMatches.find((m) => String(m.id) === chatMatchId);
                     if (found) {
                       const q = `Analizza ${found.home_team} - ${found.away_team} (${found.league_name}) e dimmi qual è la tua giocata migliore tra 1X2, Over/Under 2.5 e Gol/NoGol con pro, rischi e stake.`;
                       setChatPrompt(q);
