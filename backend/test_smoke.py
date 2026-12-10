@@ -919,6 +919,86 @@ def run_tests():
                 assert r_chat_ai.status_code == 200, r_chat_ai.text
                 assert captured_prompts and "dossier_partite_principali" in captured_prompts[0]
                 assert "prob_sharp_fair_pct" in captured_prompts[0]
+
+                # 17. Verifica Multigol completo (18 fasce Poisson, auto-settlement, parser schedina, AI include_multigol)
+                from app.services.bet_settlement import evaluate_bet_outcome
+                from app.services.poisson import derive_multigol_market_from_totals
+
+                mg_block = m0["poisson"]["multigol"]
+                assert len(mg_block["total"]) == 10
+                assert len(mg_block["home"]) == 4
+                assert len(mg_block["away"]) == 4
+                assert "MG 2-4" in mg_block["total"] and "MG Casa 1-3" in mg_block["home"] and "MG Ospite 1-2" in mg_block["away"]
+
+                # Derivazione esatta da alternate_totals
+                mg_der = derive_multigol_market_from_totals({0.5: 0.92, 1.5: 0.74, 2.5: 0.52, 3.5: 0.28, 4.5: 0.14, 5.5: 0.05})
+                assert "MG 2-4" in mg_der and abs(mg_der["MG 2-4"]["market_fair_prob"] - 0.60) < 0.01
+
+                # Auto-settlement Multigol (partita, casa, ospite, combo)
+                assert evaluate_bet_outcome("MULTIGOL", "MG 1-3", 2, 1) == "WON"
+                assert evaluate_bet_outcome("MULTIGOL", "MG 1-3", 3, 1) == "LOST"
+                assert evaluate_bet_outcome("MULTIGOL", "MG Casa 1-3", 2, 4) == "WON"
+                assert evaluate_bet_outcome("MULTIGOL", "MG Ospite 1-2", 2, 0) == "LOST"
+                assert evaluate_bet_outcome("Combo", "1X + MG 1-4", 2, 1) == "WON"
+                assert evaluate_bet_outcome("Combo", "1X + MG 1-4", 0, 2) == "LOST"
+
+                # Parser testo schedina Multigol + normalizzatore AI
+                p_mg = ai_mod._regex_parse_slip_text("Inter - Milan, Multigol 2-4 a 1.62 su Snai, 20€")
+                assert p_mg["market"] == "MULTIGOL" and p_mg["selection"] == "MG 2-4" and p_mg["odds"] == 1.62
+                assert ai_mod._normalize_market_selection("MULTIGOL", "Multigol 2-4") == ("MULTIGOL", "MG 2-4")
+                assert ai_mod._normalize_market_selection("MULTIGOL", "MG Casa 1-3") == ("MULTIGOL", "MG Casa 1-3")
+                assert ai_mod._normalize_market_selection("MULTIGOL", "Multigol Ospite 1-2") == ("MULTIGOL", "MG Ospite 1-2")
+
+                # Consigli AI con include_multigol=True -> accetta pick MULTIGOL con is_estimated_odds=True
+                async def _fake_call_llm_mg(system_prompt, user_prompt, image_bytes=None, image_mime="image/jpeg", user=None, provider_override=None, expect_json=False):
+                    captured_prompts.append(user_prompt)
+                    return (
+                        _json.dumps({
+                            "strategy_summary": "Selezionato Multigol 2-4 per alta coerenza con la distribuzione gol attesi.",
+                            "risk_warning": "Verifica sempre la quota reale sul bookmaker ADM.",
+                            "picks": [
+                                {
+                                    "match_id": m_pass["id"],
+                                    "key_factors_pro": ["Distribuzione gol centrata su 2-4 reti"],
+                                    "key_factors_contra": ["Possibile partita bloccata"],
+                                    "delta_vs_poisson": "Allineato a Poisson",
+                                    "trap_risk": "Basso",
+                                    "ai_prob_pct": 66.0,
+                                    "market": "MULTIGOL",
+                                    "selection": "MG 2-4",
+                                    "confidence": "Alto",
+                                    "stake_units": 1.5,
+                                    "rationale": "Fascia MG 2-4 copre i risultati esatti più probabili.",
+                                }
+                            ],
+                            "passed_matches": [],
+                        }, ensure_ascii=False),
+                        "gemini / gemini-2.5-flash (gruppo)",
+                    )
+
+                captured_prompts.clear()
+                ai_mod._call_llm_with_fallback = _fake_call_llm_mg
+                r_mg_rec = client.post(
+                    "/api/ai/recommendations",
+                    headers=headers,
+                    json={
+                        "risk_profile": "PRUDENTE",
+                        "bet_mode": "SINGOLE",
+                        "bankroll": 100.0,
+                        "match_ids": [m_pass["id"]],
+                        "include_btts": False,
+                        "include_multigol": True,
+                    },
+                )
+                assert r_mg_rec.status_code == 200, r_mg_rec.text
+                mg_res = r_mg_rec.json()
+                assert mg_res["selection_mode"] == "ai_active"
+                assert mg_res["context_signals"]["multigol_enabled"] is True
+                assert len(mg_res["picks"]) == 1
+                assert mg_res["picks"][0]["market"] == "MULTIGOL"
+                assert mg_res["picks"][0]["selection"] == "MG 2-4"
+                assert mg_res["picks"][0]["is_estimated_odds"] is True
+                assert captured_prompts and "MERCATO MULTIGOL ABILITATO" in captured_prompts[0]
             finally:
                 ai_mod._call_llm_with_fallback = orig_call_llm
                 ai_mod._enrich_news_and_injuries_for_matches = orig_enrich

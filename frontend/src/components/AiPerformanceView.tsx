@@ -137,6 +137,7 @@ export const AiPerformanceView: React.FC = () => {
             <option value="OU15">Over/Under 1.5</option>
             <option value="OU35">Over/Under 3.5</option>
             <option value="DNB">Draw No Bet (DNB)</option>
+            <option value="MULTIGOL">Multigol (MG)</option>
           </select>
           <select
             value={daysFilter}

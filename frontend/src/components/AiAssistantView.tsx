@@ -267,6 +267,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
   const [includeBtts, setIncludeBtts] = useState<boolean>(true);
+  const [includeMultigol, setIncludeMultigol] = useState<boolean>(true);
   const [chatSelectedMatchId, setChatSelectedMatchId] = useState<string>('');
   const [recLoading, setRecLoading] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
@@ -490,6 +491,7 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
           provider_override: providerOverride === 'auto' ? null : providerOverride,
           include_btts: includeBtts,
+          include_multigol: includeMultigol,
         }),
       });
       setRecResult(res);
@@ -1129,6 +1131,16 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                   <span className="font-semibold">Includi quote reali BTTS e mercati extra (DC, DNB, O/U 1.5/3.5)</span>
                   <span className="text-[10px] text-slate-400">(on-demand • cache adattiva)</span>
                 </label>
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeMultigol}
+                    onChange={(e) => setIncludeMultigol(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+                  />
+                  <span className="font-semibold">Consenti Multigol (tutte le 18 fasce Partita/Casa/Ospite)</span>
+                  <span className="text-[10px] text-amber-300/90">(quota rif. ADM da Totals/Poisson)</span>
+                </label>
                 <p className="text-[11px] text-slate-400">
                   Lo stake suggerito in € e unità viene calcolato con <strong className="text-slate-200">Kelly frazionario (1/4)</strong> tarato sul profilo scelto.
                 </p>
@@ -1291,6 +1303,11 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                     {(recResult.context_signals.extra_markets_quoted?.length ?? 0) > 0 && (
                       <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-indigo-200">
                         Mercati extra: {recResult.context_signals.extra_markets_quoted?.join(', ')}
+                      </span>
+                    )}
+                    {recResult.context_signals.multigol_enabled && (
+                      <span className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-200">
+                        Multigol (18 fasce)
                       </span>
                     )}
                     {recResult.context_signals.pre_filtered_from && (
@@ -1594,10 +1611,17 @@ export const AiAssistantView: React.FC<Props> = ({ currentUser, onQuickRegister,
                             </div>
                           </div>
                           <div className="text-right">
-                            <div className="text-[10px] text-slate-400">Miglior quota ({pick.best_bookmaker})</div>
-                            <div className="text-lg font-extrabold text-white font-mono-num">
-                              @ {pick.best_odds.toFixed(2)}
+                            <div className="text-[10px] text-slate-400">
+                              {pick.is_estimated_odds ? 'Quota rif. ADM' : `Miglior quota (${pick.best_bookmaker})`}
                             </div>
+                            <div className="text-lg font-extrabold text-white font-mono-num">
+                              {pick.is_estimated_odds ? '~' : ''}@ {pick.best_odds.toFixed(2)}
+                            </div>
+                            {pick.is_estimated_odds && (
+                              <div className="text-[9px] text-amber-300">
+                                Verifica quota sul tuo bookmaker
+                              </div>
+                            )}
                           </div>
                         </div>
 

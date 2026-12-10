@@ -15,6 +15,7 @@ from app.services.notifications import set_active_group_odds_slot
 from app.services.poisson import (
     compute_expected_goals,
     compute_market_consensus,
+    derive_multigol_market_from_totals,
     evaluate_value_bets,
     get_league_dixon_coles_rho,
     poisson_match_probabilities,
@@ -615,6 +616,12 @@ async def sync_odds_from_the_odds_api(
                                     mkt_code, line_lbl = "OU15", "1.5"
                                 elif abs(pt_val - 3.5) <= 0.01:
                                     mkt_code, line_lbl = "OU35", "3.5"
+                                elif abs(pt_val - 0.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU05", "0.5"
+                                elif abs(pt_val - 4.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU45", "4.5"
+                                elif abs(pt_val - 5.5) <= 0.01:
+                                    mkt_code, line_lbl = "OU55", "5.5"
                                 else:
                                     continue
                                 name = out.get("name", "")
@@ -1002,6 +1009,12 @@ async def sync_btts_odds_for_matches(
                             mkt_code, line_lbl = "OU15", "1.5"
                         elif abs(pt_val - 3.5) <= 0.01:
                             mkt_code, line_lbl = "OU35", "3.5"
+                        elif abs(pt_val - 0.5) <= 0.01:
+                            mkt_code, line_lbl = "OU05", "0.5"
+                        elif abs(pt_val - 4.5) <= 0.01:
+                            mkt_code, line_lbl = "OU45", "4.5"
+                        elif abs(pt_val - 5.5) <= 0.01:
+                            mkt_code, line_lbl = "OU55", "5.5"
                         else:
                             continue
                         oname = (out.get("name") or "").strip().lower()
@@ -1400,6 +1413,26 @@ def build_match_analysis(
         bm_map = dict(latest_by_market_bm.get(mkt, {}))
         markets_odds[mkt] = compute_market_consensus(bm_map)
 
+    # Deriva probabilità di mercato Multigol da linee alternate_totals (0.5..5.5) se presenti
+    over_line_probs: dict[float, float] = {}
+    for mkt_k, line_val, ov_sel in (
+        ("OU05", 0.5, "Over 0.5"),
+        ("OU15", 1.5, "Over 1.5"),
+        ("OU25", 2.5, "Over 2.5"),
+        ("OU35", 3.5, "Over 3.5"),
+        ("OU45", 4.5, "Over 4.5"),
+        ("OU55", 5.5, "Over 5.5"),
+    ):
+        if mkt_k in markets_odds:
+            c_ov = markets_odds[mkt_k].get("consensus", {}).get(ov_sel)
+        else:
+            c_ov = compute_market_consensus(dict(latest_by_market_bm.get(mkt_k, {}))).get("consensus", {}).get(ov_sel)
+        if c_ov:
+            ref_p = c_ov.get("sharp_fair_prob") if c_ov.get("sharp_fair_prob") is not None else c_ov.get("fair_prob")
+            if ref_p is not None:
+                over_line_probs[line_val] = float(ref_p)
+    multigol_market = derive_multigol_market_from_totals(over_line_probs)
+
     # Calcola modello Poisson con time-decay e Dixon-Coles rho per campionato
     h_stats = _find_team_stats(all_team_stats, match.league_code, match.home_team)
     a_stats = _find_team_stats(all_team_stats, match.league_code, match.away_team)
@@ -1487,6 +1520,7 @@ def build_match_analysis(
         "sample_games": min_sample,
         "poisson": poisson_res,
         "markets": markets_odds,
+        "multigol_market": multigol_market,
         "value_bets": value_bets,
         "movements": movements,
     }

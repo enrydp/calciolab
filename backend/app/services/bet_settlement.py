@@ -211,6 +211,27 @@ def _evaluate_single_condition(market_raw: str, selection_raw: str, hg: int, ag:
     sel_compact = re.sub(r"\s+", " ", sel).strip()
     total = hg + ag
 
+    # 0. Multigol (Partita / Casa / Ospite: es. "MG 1-3", "Multigol 2-4", "MG Casa 1-3", "MG Ospite 1-2")
+    is_mg_ctx = any(k in mkt for k in ("multigol", "multi gol", "multigoal", "mg")) or bool(
+        re.search(r"\b(multigol|multi\s*gol|multigoal|mg)\b", sel_compact)
+    )
+    if is_mg_ctx:
+        mg_side = "total"
+        if any(w in sel_compact or w in mkt for w in ("casa", "home", "sq1", "squadra 1")):
+            mg_side = "home"
+        elif any(w in sel_compact or w in mkt for w in ("ospite", "trasferta", "away", "sq2", "squadra 2")):
+            mg_side = "away"
+        val_goals = hg if mg_side == "home" else (ag if mg_side == "away" else total)
+        mg_range = re.search(r"(\d+)\s*[-/–]\s*(\d+)", sel_compact)
+        if mg_range:
+            lo, hi = int(mg_range.group(1)), int(mg_range.group(2))
+            if lo <= hi:
+                return "WON" if (lo <= val_goals <= hi) else "LOST"
+        mg_plus = re.search(r"(\d+)\s*\+", sel_compact)
+        if mg_plus:
+            lo = int(mg_plus.group(1))
+            return "WON" if val_goals >= lo else "LOST"
+
     # 1. Risultato esatto (es. "2-1", "0:0")
     exact_m = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", sel_compact)
     if exact_m:

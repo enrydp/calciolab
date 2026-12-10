@@ -7,6 +7,36 @@ from typing import Any
 MAX_GOALS = 7
 DIXON_COLES_RHO = -0.06
 
+# Fasce Multigol complete (Partita, Casa, Ospite) calcolate dalla matrice Dixon-Coles
+MULTIGOL_TOTAL_BANDS: tuple[tuple[str, int, int], ...] = (
+    ("MG 1-2", 1, 2),
+    ("MG 1-3", 1, 3),
+    ("MG 1-4", 1, 4),
+    ("MG 1-5", 1, 5),
+    ("MG 2-3", 2, 3),
+    ("MG 2-4", 2, 4),
+    ("MG 2-5", 2, 5),
+    ("MG 2-6", 2, 6),
+    ("MG 3-5", 3, 5),
+    ("MG 3-6", 3, 6),
+)
+
+MULTIGOL_HOME_BANDS: tuple[tuple[str, int, int], ...] = (
+    ("MG Casa 1-2", 1, 2),
+    ("MG Casa 1-3", 1, 3),
+    ("MG Casa 1-4", 1, 4),
+    ("MG Casa 2-4", 2, 4),
+)
+
+MULTIGOL_AWAY_BANDS: tuple[tuple[str, int, int], ...] = (
+    ("MG Ospite 1-2", 1, 2),
+    ("MG Ospite 1-3", 1, 3),
+    ("MG Ospite 1-4", 1, 4),
+    ("MG Ospite 2-4", 2, 4),
+)
+
+DEFAULT_ADM_MULTIGOL_MARGIN = 1.055  # ~5.5% aggio indicativo ADM per stima quota di riferimento
+
 # Parametro rho Dixon-Coles calibrato per campionato (campionati più chiusi hanno correlazione 0-0/1-1 più forte)
 LEAGUE_DIXON_COLES_RHO: dict[str, float] = {
     "SA": -0.075,
@@ -221,11 +251,15 @@ def poisson_match_probabilities(
     p_over25 = 0.0
     p_over35 = 0.0
     p_btts_yes = 0.0
+    mg_total_probs: dict[str, float] = {lbl: 0.0 for lbl, _, _ in MULTIGOL_TOTAL_BANDS}
+    mg_home_probs: dict[str, float] = {lbl: 0.0 for lbl, _, _ in MULTIGOL_HOME_BANDS}
+    mg_away_probs: dict[str, float] = {lbl: 0.0 for lbl, _, _ in MULTIGOL_AWAY_BANDS}
     exact_scores: list[tuple[str, float]] = []
 
     for h in range(MAX_GOALS + 1):
         for a in range(MAX_GOALS + 1):
             p = matrix[h][a] / total
+            tot_g = h + a
             if h > a:
                 p_home += p
             elif h == a:
@@ -233,14 +267,24 @@ def poisson_match_probabilities(
             else:
                 p_away += p
 
-            if h + a >= 2:
+            if tot_g >= 2:
                 p_over15 += p
-            if h + a >= 3:
+            if tot_g >= 3:
                 p_over25 += p
-            if h + a >= 4:
+            if tot_g >= 4:
                 p_over35 += p
             if h >= 1 and a >= 1:
                 p_btts_yes += p
+
+            for lbl, lo, hi in MULTIGOL_TOTAL_BANDS:
+                if lo <= tot_g <= hi:
+                    mg_total_probs[lbl] += p
+            for lbl, lo, hi in MULTIGOL_HOME_BANDS:
+                if lo <= h <= hi:
+                    mg_home_probs[lbl] += p
+            for lbl, lo, hi in MULTIGOL_AWAY_BANDS:
+                if lo <= a <= hi:
+                    mg_away_probs[lbl] += p
 
             exact_scores.append((f"{h}-{a}", p))
 
@@ -263,6 +307,33 @@ def poisson_match_probabilities(
 
     def safe_fair(p: float) -> float:
         return round(1.0 / max(p, 0.005), 2)
+
+    def _mg_entry(p: float, scope: str, lo: int, hi: int) -> dict[str, Any]:
+        fair_o = safe_fair(p)
+        est_adm = round(max(1.04, fair_o / DEFAULT_ADM_MULTIGOL_MARGIN), 2)
+        return {
+            "prob": round(p, 4),
+            "prob_pct": round(p * 100.0, 2),
+            "fair_odds": fair_o,
+            "est_adm_odds": est_adm,
+            "scope": scope,
+            "min_goals": lo,
+            "max_goals": hi,
+        }
+
+    mg_total_dict = {
+        lbl: _mg_entry(mg_total_probs[lbl], "total", lo, hi)
+        for lbl, lo, hi in MULTIGOL_TOTAL_BANDS
+    }
+    mg_home_dict = {
+        lbl: _mg_entry(mg_home_probs[lbl], "home", lo, hi)
+        for lbl, lo, hi in MULTIGOL_HOME_BANDS
+    }
+    mg_away_dict = {
+        lbl: _mg_entry(mg_away_probs[lbl], "away", lo, hi)
+        for lbl, lo, hi in MULTIGOL_AWAY_BANDS
+    }
+    mg_all_dict = {**mg_total_dict, **mg_home_dict, **mg_away_dict}
 
     return {
         "lambda_home": round(lam_h, 3),
@@ -300,9 +371,43 @@ def poisson_match_probabilities(
                 "1 DNB": {"prob": round(p_dnb_1, 4), "prob_pct": round(p_dnb_1 * 100, 2), "fair_odds": safe_fair(p_dnb_1)},
                 "2 DNB": {"prob": round(p_dnb_2, 4), "prob_pct": round(p_dnb_2 * 100, 2), "fair_odds": safe_fair(p_dnb_2)},
             },
+            "MULTIGOL": mg_all_dict,
+        },
+        "multigol": {
+            "total": mg_total_dict,
+            "home": mg_home_dict,
+            "away": mg_away_dict,
         },
         "top_scores": top_scores,
     }
+
+
+def derive_multigol_market_from_totals(
+    over_line_probs: dict[float, float],
+    margin: float = DEFAULT_ADM_MULTIGOL_MARGIN,
+) -> dict[str, dict[str, Any]]:
+    """
+    Deriva la probabilità fair di mercato per le fasce Multigol partita a partire dalle linee
+    Over/Under reali (es. Over 0.5, 1.5, 2.5, 3.5, 4.5, 5.5) usando l'identità esatta:
+        P(MG a-b) = P(Over (a - 0.5)) - P(Over (b + 0.5))
+    Restituisce solo le fasce per cui entrambe le linee di bordo esistono realmente.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for lbl, lo, hi in MULTIGOL_TOTAL_BANDS:
+        low_line = lo - 0.5
+        high_line = hi + 0.5
+        if low_line in over_line_probs and high_line in over_line_probs:
+            p_band = max(0.01, min(0.98, float(over_line_probs[low_line]) - float(over_line_probs[high_line])))
+            fair_o = round(1.0 / p_band, 2)
+            est_adm = round(max(1.04, fair_o / margin), 2)
+            out[lbl] = {
+                "market_fair_prob": round(p_band, 4),
+                "market_fair_prob_pct": round(p_band * 100.0, 2),
+                "market_fair_odds": fair_o,
+                "est_adm_odds": est_adm,
+                "source": "derived_from_totals",
+            }
+    return out
 
 
 def remove_bookmaker_margin(odds_by_selection: dict[str, float]) -> dict[str, Any]:

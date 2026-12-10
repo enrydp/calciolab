@@ -42,6 +42,7 @@ const MARKET_LABELS: Record<string, string> = {
   '1X2': 'Esito Finale 1X2',
   OU25: 'Under / Over 2.5',
   BTTS: 'Gol / NoGol (BTTS)',
+  MULTIGOL: 'Multigol (Tutte le fasce)',
 };
 
 const MARKET_SELECTIONS: Record<string, string[]> = {
@@ -52,7 +53,8 @@ const MARKET_SELECTIONS: Record<string, string[]> = {
 
 export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose, onQuickRegister }) => {
   const [match, setMatch] = useState<MatchAnalysis>(initialMatch);
-  const [activeMarket, setActiveMarket] = useState<'1X2' | 'OU25' | 'BTTS'>('1X2');
+  const [activeMarket, setActiveMarket] = useState<'1X2' | 'OU25' | 'BTTS' | 'MULTIGOL'>('1X2');
+  const [mgScope, setMgScope] = useState<'total' | 'home' | 'away'>('total');
   const [news, setNews] = useState<AiNewsSummary | null>(null);
   const [loadingNews, setLoadingNews] = useState(false);
   const [newsError, setNewsError] = useState<string | null>(null);
@@ -108,10 +110,12 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
     loadNews(false);
   }, [match.id]);
 
-  const mktData = match.markets[activeMarket];
-  const selections = MARKET_SELECTIONS[activeMarket];
+  const mktData = activeMarket !== 'MULTIGOL' ? match.markets[activeMarket] : undefined;
+  const selections = activeMarket !== 'MULTIGOL' ? MARKET_SELECTIONS[activeMarket] : [];
   const bookmakers = Object.keys(mktData?.per_bookmaker || {});
-  const poissonMkt = match.poisson.markets[activeMarket];
+  const poissonMkt = activeMarket !== 'MULTIGOL' ? match.poisson.markets[activeMarket] : undefined;
+  const mgGroup = match.poisson.multigol?.[mgScope] || {};
+  const mgEntries = Object.entries(mgGroup);
   const activeMove = match.movements[selectedMoveIdx] || null;
 
   return (
@@ -162,18 +166,20 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 mb-3">
-                {(['1X2', 'OU25', 'BTTS'] as const).map((mk) => (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3">
+                {(['1X2', 'OU25', 'BTTS', 'MULTIGOL'] as const).map((mk) => (
                   <button
                     key={mk}
                     onClick={() => setActiveMarket(mk)}
-                    className={`py-2 px-3 rounded-lg text-xs font-semibold transition border ${
+                    className={`py-2 px-2.5 rounded-lg text-xs font-semibold transition border ${
                       activeMarket === mk
-                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                        ? mk === 'MULTIGOL'
+                          ? 'bg-sky-600/20 border-sky-500 text-sky-200'
+                          : 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    {MARKET_LABELS[mk]}
+                    {mk === 'MULTIGOL' ? 'Multigol' : MARKET_LABELS[mk]}
                   </button>
                 ))}
               </div>
@@ -207,6 +213,113 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
                 </div>
               )}
 
+              {activeMarket === 'MULTIGOL' ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+                      {(
+                        [
+                          ['total', 'Partita (10 fasce)'],
+                          ['home', `Casa • ${match.home_team}`],
+                          ['away', `Ospite • ${match.away_team}`],
+                        ] as const
+                      ).map(([sc, lbl]) => (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() => setMgScope(sc)}
+                          className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                            mgScope === sc
+                              ? 'bg-sky-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[10px] text-amber-300/90">
+                      Quota rif. ADM (da Totals o Poisson ~5.5%): verifica la quota sul tuo bookmaker
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="text-slate-400 border-b border-slate-800 text-left">
+                          <th className="py-2">Fascia Multigol</th>
+                          <th className="py-2">Prob. Poisson</th>
+                          <th className="py-2 text-right">Quota Fair</th>
+                          <th className="py-2 text-right">Quota Rif. ADM</th>
+                          <th className="py-2 text-right">Azione</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60">
+                        {mgEntries.map(([lbl, info]) => {
+                          const mktDer = match.multigol_market?.[lbl];
+                          const refOdd = mktDer ? mktDer.est_adm_odds : info.est_adm_odds;
+                          const strong = info.prob_pct >= 65;
+                          return (
+                            <tr key={lbl} className={strong ? 'bg-sky-500/5' : ''}>
+                              <td className="py-2 font-semibold text-white">
+                                {lbl}
+                                {mktDer && (
+                                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[9px] text-cyan-200 font-normal">
+                                    da Totals ({mktDer.market_fair_prob_pct}%)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2">
+                                <div className="flex items-center gap-2">
+                                  <div className="w-20 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        strong ? 'bg-emerald-400' : 'bg-sky-400'
+                                      }`}
+                                      style={{ width: `${Math.min(100, Math.max(4, info.prob_pct))}%` }}
+                                    />
+                                  </div>
+                                  <span className="font-mono-num text-slate-200 font-semibold">
+                                    {info.prob_pct.toFixed(1)}%
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-2 text-right font-mono-num text-slate-300">
+                                {info.fair_odds.toFixed(2)}
+                              </td>
+                              <td className="py-2 text-right font-mono-num font-bold text-amber-300">
+                                ~{refOdd.toFixed(2)}
+                              </td>
+                              <td className="py-2 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onQuickRegister({
+                                      match_id: match.id,
+                                      league_name: match.league_name,
+                                      match_label: `${match.home_team} - ${match.away_team}`,
+                                      commence_time: match.commence_time,
+                                      market: 'MULTIGOL',
+                                      selection: lbl,
+                                      odds: refOdd,
+                                      bookmaker: 'Snai',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-sky-600 text-slate-200 hover:text-white transition text-[11px]"
+                                  title="Precompila nel registro personale (adatta la quota ADM)"
+                                >
+                                  <PlusCircle className="w-3 h-3" />
+                                  Registra
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
@@ -294,6 +407,7 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
 
             {/* Risultati esatti & Value bet */}
@@ -369,6 +483,7 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
           </div>
 
           {/* Riga 2: Confronto multi-bookmaker + Rimozione Margine */}
+          {activeMarket !== 'MULTIGOL' && mktData && (
           <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div>
@@ -438,6 +553,7 @@ export const MatchDetailModal: React.FC<Props> = ({ match: initialMatch, onClose
               </div>
             )}
           </div>
+          )}
 
           {/* Riga 3: Movimento Quote + Notizie Pre-Partita AI/RSS */}
           <div className="grid lg:grid-cols-12 gap-4">

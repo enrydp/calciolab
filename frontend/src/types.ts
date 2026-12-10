@@ -42,6 +42,21 @@ export interface PoissonSelection {
   fair_odds: number;
 }
 
+export interface MultigolBandItem extends PoissonSelection {
+  est_adm_odds: number;
+  scope: 'total' | 'home' | 'away';
+  min_goals: number;
+  max_goals: number;
+}
+
+export interface MultigolMarketItem {
+  market_fair_prob: number;
+  market_fair_prob_pct: number;
+  market_fair_odds: number;
+  est_adm_odds: number;
+  source: string;
+}
+
 export interface MarketConsensusItem {
   fair_prob: number;
   fair_prob_pct: number;
@@ -146,6 +161,12 @@ export interface MatchAnalysis {
       OU15: Record<string, PoissonSelection>;
       OU35: Record<string, PoissonSelection>;
       DNB: Record<string, PoissonSelection>;
+      MULTIGOL?: Record<string, MultigolBandItem>;
+    };
+    multigol?: {
+      total: Record<string, MultigolBandItem>;
+      home: Record<string, MultigolBandItem>;
+      away: Record<string, MultigolBandItem>;
     };
     top_scores: { score: string; probability: number; fair_odds: number }[];
   };
@@ -158,6 +179,7 @@ export interface MatchAnalysis {
     OU35?: MarketOddsData;
     DNB?: MarketOddsData;
   };
+  multigol_market?: Record<string, MultigolMarketItem>;
   value_bets: ValueBet[];
   movements: OddsMovement[];
 }
@@ -416,6 +438,8 @@ export interface AiContextSignals {
   derbies_detected?: number;
   sharp_matches?: number;
   extra_markets_quoted?: string[];
+  multigol_enabled?: boolean;
+  multigol_market_derived_matches?: number;
   time_decay_active?: boolean;
   rss_matches?: number;
   injuries_api_used?: boolean;
@@ -433,6 +457,7 @@ export interface AiRecommendedPick {
   selection: string;
   best_odds: number;
   best_bookmaker: string;
+  is_estimated_odds?: boolean;
   model_prob_pct: number;
   model_fair_odds: number;
   market_fair_prob_pct: number;

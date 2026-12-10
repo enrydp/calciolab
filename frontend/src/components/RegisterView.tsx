@@ -48,7 +48,7 @@ interface Props {
 }
 
 const BOOKMAKERS = ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica', 'GoldBet', 'Betflag', 'Altro ADM'];
-const MARKETS = ['1X2', 'OU25', 'BTTS', 'Doppia Chance', 'Altro'];
+const MARKETS = ['1X2', 'OU25', 'BTTS', 'DC', 'DNB', 'MULTIGOL', 'Altro'];
 
 export const RegisterView: React.FC<Props> = ({ prefill, onPrefillConsumed }) => {
   const [bets, setBets] = useState<Bet[]>([]);

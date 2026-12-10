@@ -143,6 +143,7 @@ class AiRecommendationsRequest(BaseModel):
     match_ids: list[int] | None = Field(default=None, max_length=10)
     provider_override: str | None = Field(default=None, max_length=30)
     include_btts: bool = Field(default=True)
+    include_multigol: bool = Field(default=False)
 
 
 class AiComparePredictionsRequest(BaseModel):
@@ -153,6 +154,7 @@ class AiComparePredictionsRequest(BaseModel):
     match_ids: list[int] | None = Field(default=None, max_length=6)
     providers: list[str] | None = Field(default=None, max_length=6)
     include_btts: bool = Field(default=True)
+    include_multigol: bool = Field(default=False)
 
 
 class AiCompareChatRequest(BaseModel):

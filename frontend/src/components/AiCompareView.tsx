@@ -167,6 +167,7 @@ export const AiCompareView: React.FC<Props> = ({
   const [selectedMatchIds, setSelectedMatchIds] = useState<number[]>([]);
   const [teamSearch, setTeamSearch] = useState<string>('');
   const [includeBtts, setIncludeBtts] = useState<boolean>(true);
+  const [includeMultigol, setIncludeMultigol] = useState<boolean>(true);
   const [predLoading, setPredLoading] = useState(false);
   const [predError, setPredError] = useState<string | null>(null);
   const [predResult, setPredResult] = useState<AiComparePredictionsResponse | null>(initialPredResult);
@@ -263,6 +264,7 @@ export const AiCompareView: React.FC<Props> = ({
           match_ids: selectedMatchIds.length > 0 ? selectedMatchIds : null,
           providers: selectedProviders,
           include_btts: includeBtts,
+          include_multigol: includeMultigol,
         }),
       });
       setPredResult(res);
@@ -782,6 +784,16 @@ export const AiCompareView: React.FC<Props> = ({
                   />
                   <span className="font-semibold">Includi quote reali BTTS e mercati extra (DC, DNB, O/U 1.5/3.5)</span>
                   <span className="text-[10px] text-slate-400">(1 credito/partita • cache 2h)</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeMultigol}
+                    onChange={(e) => setIncludeMultigol(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+                  />
+                  <span className="font-semibold">Consenti Multigol (tutte le 18 fasce Partita/Casa/Ospite)</span>
+                  <span className="text-[10px] text-amber-300/90">(quota rif. ADM da Totals/Poisson)</span>
                 </label>
                 <p className="text-[11px] text-slate-400">
                   Suggerimento: seleziona 2–4 partite precise per forzare tutte le AI a pronunciarsi{' '}

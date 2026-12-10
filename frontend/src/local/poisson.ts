@@ -3,6 +3,7 @@ import {
   BookmakerDevig,
   MarketConsensusItem,
   MarketOddsData,
+  MultigolBandItem,
   PoissonSelection,
   ValueBet,
 } from '../types';
@@ -109,9 +110,42 @@ export interface PoissonResult {
     OU15: Record<string, PoissonSelection>;
     OU35: Record<string, PoissonSelection>;
     DNB: Record<string, PoissonSelection>;
+    MULTIGOL?: Record<string, MultigolBandItem>;
+  };
+  multigol?: {
+    total: Record<string, MultigolBandItem>;
+    home: Record<string, MultigolBandItem>;
+    away: Record<string, MultigolBandItem>;
   };
   top_scores: { score: string; probability: number; fair_odds: number }[];
 }
+
+const MULTIGOL_TOTAL_BANDS: [string, number, number][] = [
+  ['MG 1-2', 1, 2],
+  ['MG 1-3', 1, 3],
+  ['MG 1-4', 1, 4],
+  ['MG 1-5', 1, 5],
+  ['MG 2-3', 2, 3],
+  ['MG 2-4', 2, 4],
+  ['MG 2-5', 2, 5],
+  ['MG 2-6', 2, 6],
+  ['MG 3-5', 3, 5],
+  ['MG 3-6', 3, 6],
+];
+
+const MULTIGOL_HOME_BANDS: [string, number, number][] = [
+  ['MG Casa 1-2', 1, 2],
+  ['MG Casa 1-3', 1, 3],
+  ['MG Casa 1-4', 1, 4],
+  ['MG Casa 2-4', 2, 4],
+];
+
+const MULTIGOL_AWAY_BANDS: [string, number, number][] = [
+  ['MG Ospite 1-2', 1, 2],
+  ['MG Ospite 1-3', 1, 3],
+  ['MG Ospite 1-4', 1, 4],
+  ['MG Ospite 2-4', 2, 4],
+];
 
 export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonResult {
   const matrix: number[][] = [];
@@ -135,18 +169,31 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
   let pOver25 = 0;
   let pOver35 = 0;
   let pBttsYes = 0;
+  const mgTotalProbs: Record<string, number> = Object.fromEntries(MULTIGOL_TOTAL_BANDS.map(([l]) => [l, 0]));
+  const mgHomeProbs: Record<string, number> = Object.fromEntries(MULTIGOL_HOME_BANDS.map(([l]) => [l, 0]));
+  const mgAwayProbs: Record<string, number> = Object.fromEntries(MULTIGOL_AWAY_BANDS.map(([l]) => [l, 0]));
   const exactScores: [string, number][] = [];
 
   for (let h = 0; h <= MAX_GOALS; h++) {
     for (let a = 0; a <= MAX_GOALS; a++) {
       const p = matrix[h][a] / total;
+      const totG = h + a;
       if (h > a) pHome += p;
       else if (h === a) pDraw += p;
       else pAway += p;
-      if (h + a >= 2) pOver15 += p;
-      if (h + a >= 3) pOver25 += p;
-      if (h + a >= 4) pOver35 += p;
+      if (totG >= 2) pOver15 += p;
+      if (totG >= 3) pOver25 += p;
+      if (totG >= 4) pOver35 += p;
       if (h >= 1 && a >= 1) pBttsYes += p;
+      for (const [lbl, lo, hi] of MULTIGOL_TOTAL_BANDS) {
+        if (totG >= lo && totG <= hi) mgTotalProbs[lbl] += p;
+      }
+      for (const [lbl, lo, hi] of MULTIGOL_HOME_BANDS) {
+        if (h >= lo && h <= hi) mgHomeProbs[lbl] += p;
+      }
+      for (const [lbl, lo, hi] of MULTIGOL_AWAY_BANDS) {
+        if (a >= lo && a <= hi) mgAwayProbs[lbl] += p;
+      }
       exactScores.push([`${h}-${a}`, p]);
     }
   }
@@ -169,6 +216,22 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
   const pDnb1 = pHome / pHa;
   const pDnb2 = pAway / pHa;
   const safeFair = (p: number) => round(1 / Math.max(p, 0.005), 2);
+  const mkMg = (p: number, scope: 'total' | 'home' | 'away', lo: number, hi: number): MultigolBandItem => {
+    const fair = safeFair(p);
+    return {
+      prob: round(p, 4),
+      prob_pct: round(p * 100, 2),
+      fair_odds: fair,
+      est_adm_odds: round(Math.max(1.04, fair / 1.055), 2),
+      scope,
+      min_goals: lo,
+      max_goals: hi,
+    };
+  };
+  const mgTotal = Object.fromEntries(MULTIGOL_TOTAL_BANDS.map(([l, lo, hi]) => [l, mkMg(mgTotalProbs[l], 'total', lo, hi)]));
+  const mgHome = Object.fromEntries(MULTIGOL_HOME_BANDS.map(([l, lo, hi]) => [l, mkMg(mgHomeProbs[l], 'home', lo, hi)]));
+  const mgAway = Object.fromEntries(MULTIGOL_AWAY_BANDS.map(([l, lo, hi]) => [l, mkMg(mgAwayProbs[l], 'away', lo, hi)]));
+  const mgAll = { ...mgTotal, ...mgHome, ...mgAway };
 
   return {
     lambda_home: round(lamH, 3),
@@ -206,6 +269,12 @@ export function poissonMatchProbabilities(lamH: number, lamA: number): PoissonRe
         '1 DNB': { prob: round(pDnb1, 4), prob_pct: round(pDnb1 * 100, 2), fair_odds: safeFair(pDnb1) },
         '2 DNB': { prob: round(pDnb2, 4), prob_pct: round(pDnb2 * 100, 2), fair_odds: safeFair(pDnb2) },
       },
+      MULTIGOL: mgAll,
+    },
+    multigol: {
+      total: mgTotal,
+      home: mgHome,
+      away: mgAway,
     },
     top_scores,
   };

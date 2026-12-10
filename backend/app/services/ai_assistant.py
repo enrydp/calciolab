@@ -2113,6 +2113,7 @@ def _build_rich_match_dossier(
     explicit_ids: list[int],
     effective_max: int,
     advanced_by_mid: dict[int, dict[str, Any]] | None = None,
+    include_multigol: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     dict[int, dict[str, Any]],
@@ -2122,7 +2123,7 @@ def _build_rich_match_dossier(
 ]:
     """
     Costruisce il dossier arricchito per l'AI, il lookup delle opzioni reali quotate
-    (inclusi mercati extra DC/OU15/OU35/DNB se quotati e riferimento sharp Pinnacle/Betfair)
+    (inclusi mercati extra DC/OU15/OU35/DNB se quotati, MULTIGOL se abilitato, e riferimento sharp Pinnacle/Betfair)
     e la baseline deterministica Poisson/Ibrida.
     """
     all_team_stats = db.query(TeamStats).all()
@@ -2140,6 +2141,7 @@ def _build_rich_match_dossier(
     fatigue_hits = 0
     derby_hits = 0
     sharp_hits = 0
+    mg_derived_hits = 0
     extra_markets_set: set[str] = set()
 
     for a in analyzed:
@@ -2290,6 +2292,91 @@ def _build_rich_match_dossier(
         if match_has_sharp:
             sharp_hits += 1
 
+        # Mercato MULTIGOL (tutte le 18 fasce: Partita, Casa, Ospite)
+        mg_poisson_all = (a["poisson"].get("derived_markets") or {}).get("MULTIGOL") or {}
+        mg_mkt_derived = a.get("multigol_market") or {}
+        if mg_mkt_derived:
+            mg_derived_hits += 1
+        if include_multigol and mg_poisson_all:
+            mg_rows: list[dict[str, Any]] = []
+            for sel, p_info in mg_poisson_all.items():
+                prob = float(p_info["prob"])
+                prob_pct = round(prob * 100.0, 2)
+                mkt_der = mg_mkt_derived.get(sel)
+                if mkt_der:
+                    mkt_fair_prob = float(mkt_der["market_fair_prob"])
+                    mkt_fair_prob_pct = float(mkt_der["market_fair_prob_pct"])
+                    ref_odd = float(mkt_der["est_adm_odds"])
+                    bm_label = "Stima ADM (da Totals)"
+                    source_tag = "derived_from_totals"
+                else:
+                    mkt_fair_prob = prob
+                    mkt_fair_prob_pct = prob_pct
+                    ref_odd = float(p_info["est_adm_odds"])
+                    bm_label = "Quota rif. ADM (Poisson)"
+                    source_tag = "poisson_ref"
+
+                hybrid_prob = compute_hybrid_probability(
+                    prob,
+                    mkt_fair_prob,
+                    sharp_fair_prob=mkt_fair_prob if mkt_der else None,
+                    sample_games=sample_g if sample_g > 0 else 8,
+                )
+                hybrid_prob_pct = round(hybrid_prob * 100.0, 2)
+                edge_pct = round((prob * ref_odd - 1.0) * 100.0, 2)
+                hybrid_edge_pct = round((hybrid_prob * ref_odd - 1.0) * 100.0, 2)
+                kelly_full = ((ref_odd - 1.0) * hybrid_prob - (1.0 - hybrid_prob)) / max(ref_odd - 1.0, 0.01)
+                kelly_q_pct = round(max(0.0, kelly_full * 0.25) * 100.0, 2)
+                conf_score = int(min(92, max(35, round(hybrid_prob_pct * 0.8 + max(0.0, hybrid_edge_pct) * 2.5 + 10))))
+                conf_label = "Alto" if hybrid_prob_pct >= 68.0 else ("Medio" if hybrid_prob_pct >= 50.0 else "Basso")
+                stake_pct, stake_units, stake_amount = _compute_stake_sizing(kelly_q_pct, profile, bankroll)
+
+                opt_mg = {
+                    "match_id": mid,
+                    "league_name": a["league_name"],
+                    "match_label": match_label,
+                    "commence_time": a["commence_time"],
+                    "market": "MULTIGOL",
+                    "selection": sel,
+                    "best_odds": ref_odd,
+                    "best_bookmaker": bm_label,
+                    "is_estimated_odds": True,
+                    "model_prob_pct": prob_pct,
+                    "model_fair_odds": p_info["fair_odds"],
+                    "market_fair_prob_pct": mkt_fair_prob_pct,
+                    "sharp_fair_prob_pct": mkt_fair_prob_pct if mkt_der else None,
+                    "sharp_bookmaker": "Totals De-Vig" if mkt_der else None,
+                    "edge_vs_sharp_pct": None,
+                    "hybrid_prob_pct": hybrid_prob_pct,
+                    "hybrid_edge_pct": hybrid_edge_pct,
+                    "edge_pct": edge_pct,
+                    "confidence": conf_label,
+                    "confidence_score": conf_score,
+                    "kelly_quarter_pct": kelly_q_pct,
+                    "suggested_stake_pct": stake_pct,
+                    "suggested_stake_units": stake_units,
+                    "suggested_stake_amount": stake_amount,
+                    "movement": None,
+                    "cached_news": news_map.get(mid),
+                }
+                option_lookup[(mid, "MULTIGOL", sel)] = opt_mg
+                row_mg: dict[str, Any] = {
+                    "esito": sel,
+                    "prob_poisson_pct": prob_pct,
+                    "quota_fair_poisson": p_info["fair_odds"],
+                    "quota_rif_adm": ref_odd,
+                    "quota_stimata": True,
+                    "fonte_quota": source_tag,
+                }
+                if mkt_der:
+                    row_mg["prob_mercato_totals_pct"] = mkt_fair_prob_pct
+                    row_mg["prob_ibrida_pct"] = hybrid_prob_pct
+                    row_mg["edge_vs_totals_pct"] = round((prob * float(mkt_der["market_fair_odds"]) - 1.0) * 100.0, 2)
+                mg_rows.append(row_mg)
+            if mg_rows:
+                markets_dossier["MULTIGOL"] = mg_rows
+                extra_markets_set.add("MULTIGOL")
+
         # Classifica e motivazioni
         h_stand = _find_standing_entry(standings_by_league, a["league_code"], a["home_team"])
         a_stand = _find_standing_entry(standings_by_league, a["league_code"], a["away_team"])
@@ -2357,6 +2444,16 @@ def _build_rich_match_dossier(
         if r_home or r_away:
             recent_block = {"casa": r_home, "trasferta": r_away}
 
+        # Sintesi compatta Multigol (sempre presente come supporto tattico anche se il mercato MULTIGOL non è giocabile)
+        mg_summary = {
+            lbl: {
+                "prob_pct": mg_poisson_all[lbl]["prob_pct"],
+                "fair": mg_poisson_all[lbl]["fair_odds"],
+            }
+            for lbl in ("MG 1-3", "MG 1-4", "MG 2-4", "MG 2-5", "MG Casa 1-3", "MG Ospite 1-2")
+            if lbl in mg_poisson_all
+        }
+
         entry_dossier: dict[str, Any] = {
             "match_id": mid,
             "partita": match_label,
@@ -2373,6 +2470,7 @@ def _build_rich_match_dossier(
                 f"{ts['score']} ({ts['probability']}%)" for ts in (a["poisson"].get("top_scores") or [])[:4]
             ],
             "mercati_copertura_poisson": coverage_probs,
+            "multigol_riferimento": mg_summary,
             "mercati": markets_dossier,
             "movimenti_quote": [
                 {
@@ -2427,6 +2525,8 @@ def _build_rich_match_dossier(
         "derbies_detected": derby_hits,
         "sharp_matches": sharp_hits,
         "extra_markets_quoted": sorted(extra_markets_set),
+        "multigol_enabled": include_multigol,
+        "multigol_market_derived_matches": mg_derived_hits,
         "time_decay_active": True,
     }
     return dossier, match_by_id, option_lookup, poisson_baseline, context_signals
@@ -2506,7 +2606,18 @@ def _build_active_ai_prompt(
         allowed_sels.extend(["Over 3.5", "Under 3.5"])
     if "DNB" in available_market_codes:
         allowed_sels.extend(["1 DNB", "2 DNB"])
+    if "MULTIGOL" in available_market_codes:
+        allowed_sels.extend([
+            "MG 1-2", "MG 1-3", "MG 1-4", "MG 1-5", "MG 2-3", "MG 2-4", "MG 2-5", "MG 2-6", "MG 3-5", "MG 3-6",
+            "MG Casa 1-2", "MG Casa 1-3", "MG Casa 1-4", "MG Casa 2-4",
+            "MG Ospite 1-2", "MG Ospite 1-3", "MG Ospite 1-4", "MG Ospite 2-4",
+        ])
     sels_hint = " | ".join(allowed_sels) if allowed_sels else "1 | X | 2 | Over 2.5 | Under 2.5"
+    multigol_note = (
+        "\n6. MERCATO MULTIGOL ABILITATO: dentro `mercati.MULTIGOL` hai tutte le fasce partita, casa e ospite con `quota_rif_adm` (stimata da linee alternate_totals o Poisson fair con aggio ~5.5%). Puoi scegliere MULTIGOL quando la distribuzione gol attesi e la volatilità delle ultime 5 gare rendono la fascia più solida di 1X2/O/U (es. MG 1-3, MG 2-4, MG 2-5, MG Casa 1-3, MG Ospite 1-2)."
+        if "MULTIGOL" in available_market_codes
+        else ""
+    )
 
     summary_key = "strategy_summary" if include_risk_warning else "overall_view"
     risk_line = (
@@ -2525,7 +2636,7 @@ METODO DI RAGIONAMENTO OBBLIGATORIO (prima di emettere ogni pronostico):
 2. ANCORAGGIO ANTI-OVERCONFIDENCE: il consenso sharp/mercato incorpora già informazioni su rose e liquidità. NON discostare `ai_prob_pct` di oltre ±7-8 punti percentuali rispetto a `prob_sharp_fair_pct` (o `prob_mercato_fair_pct`) a meno di segnali forti e convergenti (assenze pesanti confermate, turnover netto, calo quota marcato). Diffida di edge Poisson > 15% con `edge_vs_sharp_pct` fortemente negativo (< -4%): spesso indicano un rischio trappola.
 3. Integra TUTTI i segnali del dossier: classifica e motivazioni, spaccato casa/trasferta, trend e volatilità ultime 5 gare, scontri diretti (H2H), calendario/riposo, flag derby, movimenti quote, notizie RSS (con data/snippet), infortuni API e (se presenti) formazioni/metriche avanzate.
 4. RAGIONA PRIMA DI DECIDERE: per ogni giocata compila PRIMA `key_factors_pro`, `key_factors_contra`, `delta_vs_poisson` e `trap_risk`, e SOLO DOPO fissa `ai_prob_pct`, `market` e `selection`.
-5. Usa ESCLUSIVAMENTE `match_id`, mercati ({markets_hint}) ed esiti ({sels_hint}) effettivamente presenti dentro "mercati" di quella partita nel dossier JSON. NON inventare mai quote, partite, mercati non quotati o assenze non presenti nei dati.
+5. Usa ESCLUSIVAMENTE `match_id`, mercati ({markets_hint}) ed esiti ({sels_hint}) effettivamente presenti dentro "mercati" di quella partita nel dossier JSON. NON inventare mai quote, partite, mercati non quotati o assenze non presenti nei dati.{multigol_note}
 
 DOSSIER PARTITE ARRICCHITO (JSON):
 {json.dumps(dossier, ensure_ascii=False)}
@@ -2832,6 +2943,7 @@ async def generate_bet_recommendations(
     match_ids: list[int] | None = None,
     provider_override: str | None = None,
     include_btts: bool = True,
+    include_multigol: bool = False,
 ) -> dict[str, Any]:
     profile = risk_profile.strip().upper()
     if profile not in ("PRUDENTE", "BILANCIATO", "AGGRESSIVO"):
@@ -2854,14 +2966,14 @@ async def generate_bet_recommendations(
             lbl = PROVIDER_DISPLAY_LABELS.get(forced_prov, forced_prov)
             raise RuntimeError(f"Il provider '{lbl}' non è configurato nelle Impostazioni.")
 
-    if include_btts:
+    if include_btts or include_multigol:
         await _ensure_btts_for_ai_scope(
             db,
             user=user,
             league_name=league_name,
             explicit_ids=explicit_ids,
             max_auto=max(effective_max, 5),
-            include_extra_markets=(profile == "PRUDENTE" or bool(explicit_ids)),
+            include_extra_markets=(profile == "PRUDENTE" or bool(explicit_ids) or include_multigol),
         )
 
     fetch_limit = 20 if avail_providers else 30
@@ -2899,6 +3011,7 @@ async def generate_bet_recommendations(
         explicit_ids=explicit_ids,
         effective_max=effective_max,
         advanced_by_mid=advanced_by_mid,
+        include_multigol=include_multigol,
     )
     context_signals = {**dossier_signals, **news_signals}
     if pre_filtered_from is not None:
@@ -3119,6 +3232,7 @@ async def _build_enriched_chat_context(
         explicit_ids=[int(a["id"]) for a in focus_matches],
         effective_max=len(focus_matches) or 3,
         advanced_by_mid=advanced_by_mid,
+        include_multigol=True,
     )
 
     user_stats = compute_user_stats(user.bets)
@@ -3416,7 +3530,7 @@ def _regex_parse_slip_text(text: str) -> dict[str, Any]:
         h = match_re.group(1).strip(" ,;:-")
         a = re.split(r"[,;\n|@]", match_re.group(2))[0].strip(" ,;:-")
         # Rimuovi eventuali parole di mercato rimaste attaccate
-        a = re.split(r"\b(over|under|gol|nogol|quota|stake|su|snai|sisal|bet365|eurobet|lottomatica|1x2)\b", a, flags=re.I)[0].strip()
+        a = re.split(r"\b(multigol|multi\s*gol|mg|over|under|gol|nogol|quota|stake|su|snai|sisal|bet365|eurobet|lottomatica|1x2)\b", a, flags=re.I)[0].strip()
         match_label = f"{h} - {a}"
     else:
         match_label = raw.splitlines()[0][:80]
@@ -3432,7 +3546,17 @@ def _regex_parse_slip_text(text: str) -> dict[str, Any]:
     low = raw.lower()
     market = "1X2"
     selection = "1"
-    if "over 2.5" in low or "over 2,5" in low or "o2.5" in low:
+    m_mg = re.search(r"\b(?:multigol|multi\s*gol|multigoal|mg)\s*(casa|home|ospite|trasferta|away)?\s*(\d+)\s*[-/]\s*(\d+)\b", low)
+    if m_mg:
+        side_raw = (m_mg.group(1) or "").strip()
+        lo, hi = m_mg.group(2), m_mg.group(3)
+        if side_raw in ("casa", "home"):
+            market, selection = "MULTIGOL", f"MG Casa {lo}-{hi}"
+        elif side_raw in ("ospite", "trasferta", "away"):
+            market, selection = "MULTIGOL", f"MG Ospite {lo}-{hi}"
+        else:
+            market, selection = "MULTIGOL", f"MG {lo}-{hi}"
+    elif "over 2.5" in low or "over 2,5" in low or "o2.5" in low:
         market, selection = "OU25", "Over 2.5"
     elif "under 2.5" in low or "under 2,5" in low or "u2.5" in low:
         market, selection = "OU25", "Under 2.5"
@@ -3501,8 +3625,8 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
 {{
   "match_label": "Squadra Casa - Squadra Trasferta",
   "league_name": "Serie A",
-  "market": "1X2 | OU25 | BTTS | Doppia Chance | Altro",
-  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | altro",
+  "market": "1X2 | OU25 | BTTS | DC | DNB | MULTIGOL | Altro",
+  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | 1X | MG 1-3 | MG 2-4 | MG Casa 1-3 | altro",
   "odds": 1.85,
   "stake": 20.0,
   "bookmaker": "Snai",
@@ -3567,8 +3691,8 @@ Rispondi SOLO con un oggetto JSON valido con queste chiavi esatte:
 {
   "match_label": "Squadra Casa - Squadra Trasferta",
   "league_name": "Serie A",
-  "market": "1X2 | OU25 | BTTS | Doppia Chance | Altro",
-  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | altro",
+  "market": "1X2 | OU25 | BTTS | DC | DNB | MULTIGOL | Altro",
+  "selection": "1 | X | 2 | Over 2.5 | Under 2.5 | Gol | NoGol | 1X | MG 1-3 | MG 2-4 | MG Casa 1-3 | altro",
   "odds": 1.85,
   "stake": 20.0,
   "bookmaker": "Snai",
@@ -3696,6 +3820,30 @@ def _normalize_market_selection(
         mkt = "DC"
     elif mkt in ("DNB", "DRAWNOBET", "DRAW_NO_BET", "RIMBORSOPAREGGIO"):
         mkt = "DNB"
+    elif mkt in ("MULTIGOL", "MULTIGOAL", "MG", "MULTIGOLPARTITA", "MULTIGOLCASA", "MULTIGOLOSPITE", "MULTIGOLTRASFERTA"):
+        mkt = "MULTIGOL"
+
+    # Multigol (Partita / Casa / Ospite: es. "MG 1-3", "Multigol 2-4", "MG Casa 1-3", "MG Ospite 1-2")
+    mg_m = re.search(
+        r"(?:multigol|multi\s*gol|multigoal|mg)?\s*(casa|home|ospite|trasferta|away)?\s*(\d+)\s*[-/–]\s*(\d+)",
+        sel_low,
+    )
+    if mg_m and (
+        mkt == "MULTIGOL"
+        or bool(re.search(r"\b(multigol|multi\s*gol|multigoal|mg)\b", sel_low))
+    ):
+        side_tok = (mg_m.group(1) or "").strip()
+        lo, hi = mg_m.group(2), mg_m.group(3)
+        if not side_tok:
+            if "casa" in sel_low or "home" in sel_low or "CASA" in (market_raw or "").upper():
+                side_tok = "casa"
+            elif "ospite" in sel_low or "trasferta" in sel_low or "away" in sel_low or "OSPITE" in (market_raw or "").upper():
+                side_tok = "ospite"
+        if side_tok in ("casa", "home"):
+            return "MULTIGOL", f"MG Casa {lo}-{hi}"
+        if side_tok in ("ospite", "trasferta", "away"):
+            return "MULTIGOL", f"MG Ospite {lo}-{hi}"
+        return "MULTIGOL", f"MG {lo}-{hi}"
 
     # Doppia Chance (1X, X2, 12)
     if sel_compact in ("1x", "x1", "casa/pareggio", "home/draw"):
@@ -3782,6 +3930,7 @@ async def compare_ai_predictions(
     match_ids: list[int] | None = None,
     providers: list[str] | None = None,
     include_btts: bool = True,
+    include_multigol: bool = False,
 ) -> dict[str, Any]:
     """
     Interroga IN PARALLELO tutti i provider AI configurati (o il sottoinsieme scelto)
@@ -3796,14 +3945,14 @@ async def compare_ai_predictions(
     explicit_ids = [int(mid) for mid in (match_ids or [])][:6]
     effective_max = len(explicit_ids) if explicit_ids else max(1, min(6, max_picks))
 
-    if include_btts:
+    if include_btts or include_multigol:
         await _ensure_btts_for_ai_scope(
             db,
             user=user,
             league_name=league_name,
             explicit_ids=explicit_ids,
             max_auto=max(effective_max, 5),
-            include_extra_markets=(profile == "PRUDENTE" or bool(explicit_ids)),
+            include_extra_markets=(profile == "PRUDENTE" or bool(explicit_ids) or include_multigol),
         )
 
     analyzed_all, news_map, available_leagues = _collect_upcoming_analyses(
@@ -3857,6 +4006,7 @@ async def compare_ai_predictions(
         explicit_ids=explicit_ids,
         effective_max=effective_max,
         advanced_by_mid=advanced_by_mid,
+        include_multigol=include_multigol,
     )
     poisson_baseline = [
         {k: v for k, v in p.items() if not k.startswith("_") and k != "cached_news"}
