@@ -16,6 +16,8 @@ import {
   Settings,
   Sun,
   Moon,
+  BookOpen,
+  FileDown,
 } from 'lucide-react';
 import { apiFetch, getToken, setToken } from './api';
 import { applyTheme, AppTheme, getSavedTheme } from './theme';
@@ -29,6 +31,8 @@ import { GroupView } from './components/GroupView';
 import { AiAssistantView } from './components/AiAssistantView';
 
 type TabId = 'matches' | 'movements' | 'backtest' | 'register' | 'group' | 'ai';
+
+const MANUAL_PDF_URL = `${import.meta.env.BASE_URL}Manuale_Calcio_Lab.pdf`;
 
 const NAV_ITEMS: { id: TabId; label: string; icon: React.ComponentType<any> }[] = [
   { id: 'matches', label: 'Partite & Quote', icon: BarChart3 },
@@ -201,6 +205,16 @@ export default function App() {
 
           {/* Azioni utente + Notifiche */}
           <div className="flex items-center gap-2 relative">
+            <a
+              href={MANUAL_PDF_URL}
+              download="Manuale_Calcio_Lab.pdf"
+              title="Scarica il Manuale d'Uso (PDF)"
+              className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-sky-300 transition inline-flex items-center gap-1.5"
+            >
+              <BookOpen className="w-4 h-4" />
+              <span className="hidden xl:inline text-xs font-semibold">Manuale</span>
+            </a>
+
             <button
               onClick={toggleTheme}
               title={theme === 'dark' ? 'Passa al tema chiaro' : 'Passa al tema scuro'}
@@ -312,6 +326,15 @@ export default function App() {
                 </button>
               );
             })}
+            <a
+              href={MANUAL_PDF_URL}
+              download="Manuale_Calcio_Lab.pdf"
+              onClick={() => setMobileNavOpen(false)}
+              className="col-span-2 flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold bg-sky-500/15 border border-sky-500/35 text-sky-200 hover:bg-sky-500/25 transition"
+            >
+              <FileDown className="w-4 h-4" />
+              Scarica Manuale d&apos;Uso (PDF)
+            </a>
           </div>
         )}
       </header>

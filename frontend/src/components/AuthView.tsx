@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Lock, User as UserIcon, KeyRound, Trophy, ArrowRight, Sparkles, Sun, Moon } from 'lucide-react';
+import { ShieldCheck, Lock, User as UserIcon, KeyRound, Trophy, ArrowRight, Sparkles, Sun, Moon, FileDown } from 'lucide-react';
 import { API_BASE_URL, apiFetch, IS_STATIC_MODE, setToken } from '../api';
 import { AppTheme } from '../theme';
 import { User } from '../types';
@@ -11,6 +11,7 @@ interface Props {
 }
 
 const BOOKMAKERS = ['Snai', 'Sisal', 'Bet365', 'Eurobet', 'Lottomatica', 'GoldBet', 'Betflag'];
+const MANUAL_PDF_URL = `${import.meta.env.BASE_URL}Manuale_Calcio_Lab.pdf`;
 
 export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onToggleTheme }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -71,8 +72,17 @@ export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onTog
       {/* Sfondo radiale elegante */}
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.12),_transparent_55%)]" />
 
-      {onToggleTheme && (
-        <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+        <a
+          href={MANUAL_PDF_URL}
+          download="Manuale_Calcio_Lab.pdf"
+          title="Scarica il Manuale d'Uso (PDF)"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-sky-300 transition shadow"
+        >
+          <FileDown className="w-4 h-4" />
+          Manuale PDF
+        </a>
+        {onToggleTheme && (
           <button
             type="button"
             onClick={onToggleTheme}
@@ -91,8 +101,8 @@ export const AuthView: React.FC<Props> = ({ onAuthSuccess, theme = 'dark', onTog
               </>
             )}
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
       <div className="max-w-5xl w-full mx-auto my-auto grid lg:grid-cols-12 gap-8 items-center relative z-10">
         {/* Colonna sinistra: Presentazione */}
