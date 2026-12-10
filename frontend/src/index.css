@@ -112,3 +112,77 @@ html.theme-light ::-webkit-scrollbar-thumb {
 html.theme-light ::-webkit-scrollbar-thumb:hover {
   background: #64748b;
 }
+
+/* ==================== ANIMAZIONI FUMETTO POST-LOGIN ==================== */
+@keyframes mascotSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateY(70px) scale(0.72) rotate(-6deg);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-10px) scale(1.04) rotate(2deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotate(0deg);
+  }
+}
+
+@keyframes mascotSlideOut {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(60px) scale(0.82);
+  }
+}
+
+@keyframes mascotToastWobble {
+  0%, 100% {
+    transform: translateY(0px) rotate(-2deg);
+  }
+  25% {
+    transform: translateY(-9px) rotate(2.5deg);
+  }
+  50% {
+    transform: translateY(-2px) rotate(-1.5deg);
+  }
+  75% {
+    transform: translateY(-7px) rotate(3deg);
+  }
+}
+
+@keyframes comicBubblePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.55) translateY(18px);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.04) translateY(-3px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-mascot-in {
+  animation: mascotSlideIn 0.55s cubic-bezier(0.22, 1.28, 0.36, 1) forwards;
+}
+
+.animate-mascot-out {
+  animation: mascotSlideOut 0.32s ease-in forwards;
+}
+
+.animate-mascot-wobble {
+  animation: mascotToastWobble 2.4s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+
+.animate-comic-bubble {
+  animation: comicBubblePop 0.45s cubic-bezier(0.22, 1.25, 0.36, 1) 0.18s both;
+}

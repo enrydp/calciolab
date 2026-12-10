@@ -29,6 +29,7 @@ import { BacktestView } from './components/BacktestView';
 import { QuickBetPrefill, RegisterView } from './components/RegisterView';
 import { GroupView } from './components/GroupView';
 import { AiAssistantView } from './components/AiAssistantView';
+import { WelcomeMascotOverlay } from './components/WelcomeMascotOverlay';
 
 type TabId = 'matches' | 'movements' | 'backtest' | 'register' | 'group' | 'ai';
 
@@ -61,6 +62,7 @@ export default function App() {
   const [quickPrefill, setQuickPrefill] = useState<QuickBetPrefill | null>(null);
   const [openSettingsCounter, setOpenSettingsCounter] = useState(0);
   const [theme, setTheme] = useState<AppTheme>(() => getSavedTheme());
+  const [showWelcomeMascot, setShowWelcomeMascot] = useState(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -130,6 +132,7 @@ export default function App() {
   const handleLogout = () => {
     setToken(null);
     setUser(null);
+    setShowWelcomeMascot(false);
     setActiveTab('matches');
   };
 
@@ -144,7 +147,10 @@ export default function App() {
   if (!user) {
     return (
       <AuthView
-        onAuthSuccess={(u) => setUser(u)}
+        onAuthSuccess={(u) => {
+          setUser(u);
+          setShowWelcomeMascot(true);
+        }}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
@@ -389,6 +395,12 @@ export default function App() {
           />
         )}
       </main>
+      {showWelcomeMascot && (
+        <WelcomeMascotOverlay
+          username={user.username}
+          onClose={() => setShowWelcomeMascot(false)}
+        />
+      )}
     </div>
   );
 }
