@@ -23,14 +23,32 @@ import {
   RefreshCw,
   Users,
   ExternalLink,
+  Lock,
+  HelpCircle,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AppTheme } from '../theme';
-import { BoardItem, GroupSettings, InviteCode, LeaderboardEntry, User } from '../types';
+import {
+  BoardItem,
+  GroupSettings,
+  InviteCode,
+  LeaderboardEntry,
+  PasswordResetCodeInfo,
+  User,
+} from '../types';
 import { PersonalAiKeysCard } from './PersonalAiKeysCard';
+
+const SECURITY_QUESTIONS = [
+  'Qual è la tua squadra del cuore?',
+  'Qual è il nome del tuo primo animale domestico?',
+  'In quale città sei nato?',
+  'Qual è il tuo giocatore preferito di sempre?',
+  'Qual è il tuo soprannome tra amici?',
+];
 
 interface Props {
   currentUser: User;
+  onUserUpdated?: (user: User) => void;
   onEnablePush: () => void;
   pushPermission: string;
   openSettingsCounter?: number;
@@ -40,6 +58,7 @@ interface Props {
 
 export const GroupView: React.FC<Props> = ({
   currentUser,
+  onUserUpdated,
   onEnablePush,
   pushPermission,
   openSettingsCounter = 0,
@@ -58,6 +77,26 @@ export const GroupView: React.FC<Props> = ({
   const [settings, setSettings] = useState<GroupSettings | null>(null);
   const [commentInputs, setCommentInputs] = useState<Record<number, string>>({});
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  // Gestione Membri (Admin: Reset password & Eliminazione utenti)
+  const [generatedResetCodes, setGeneratedResetCodes] = useState<Record<number, PasswordResetCodeInfo>>({});
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<number | null>(null);
+  const [busyMemberId, setBusyMemberId] = useState<number | null>(null);
+  const [memberActionMsg, setMemberActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Sicurezza Account personale (Cambio password & Domanda di recupero)
+  const [curPwdForChange, setCurPwdForChange] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmNewPwd, setConfirmNewPwd] = useState('');
+  const [pwdChangeMsg, setPwdChangeMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [savingPwd, setSavingPwd] = useState(false);
+
+  const [curPwdForSecQ, setCurPwdForSecQ] = useState('');
+  const [secQChoice, setSecQChoice] = useState(SECURITY_QUESTIONS[0]);
+  const [secQCustom, setSecQCustom] = useState('');
+  const [secAnswer, setSecAnswer] = useState('');
+  const [secQMsg, setSecQMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [savingSecQ, setSavingSecQ] = useState(false);
 
   // Telegram & Settings form
   const [tgToken, setTgToken] = useState('');
@@ -166,6 +205,122 @@ export const GroupView: React.FC<Props> = ({
       await loadInvitesAndSettings();
     } catch (err: any) {
       alert(err.message);
+    }
+  };
+
+  const handleGenerateResetCode = async (member: User) => {
+    setMemberActionMsg(null);
+    setBusyMemberId(member.id);
+    try {
+      const res = await apiFetch<PasswordResetCodeInfo>(`/api/auth/members/${member.id}/reset-code`, {
+        method: 'POST',
+      });
+      setGeneratedResetCodes((prev) => ({ ...prev, [member.id]: res }));
+      setMemberActionMsg({
+        type: 'ok',
+        text: `Codice di reset generato per ${member.username}: ${res.code} (valido 24 ore, monouso). Invialo all'utente per reimpostare la password dalla schermata di login.`,
+      });
+    } catch (err: any) {
+      setMemberActionMsg({
+        type: 'err',
+        text: err.message || 'Errore nella generazione del codice di reset.',
+      });
+    } finally {
+      setBusyMemberId(null);
+    }
+  };
+
+  const handleDeleteMember = async (member: User) => {
+    setMemberActionMsg(null);
+    setBusyMemberId(member.id);
+    try {
+      await apiFetch(`/api/auth/members/${member.id}`, { method: 'DELETE' });
+      setConfirmDeleteUserId(null);
+      setGeneratedResetCodes((prev) => {
+        const next = { ...prev };
+        delete next[member.id];
+        return next;
+      });
+      setMemberActionMsg({
+        type: 'ok',
+        text: `Utente "${member.username}" eliminato definitivamente insieme alle sue giocate e commenti.`,
+      });
+      await Promise.all([loadInvitesAndSettings(), loadLeaderboard(), loadBoard()]);
+    } catch (err: any) {
+      setMemberActionMsg({
+        type: 'err',
+        text: err.message || "Errore durante l'eliminazione dell'utente.",
+      });
+    } finally {
+      setBusyMemberId(null);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdChangeMsg(null);
+    if (newPwd.length < 6) {
+      setPwdChangeMsg({ type: 'err', text: 'La nuova password deve contenere almeno 6 caratteri.' });
+      return;
+    }
+    if (newPwd !== confirmNewPwd) {
+      setPwdChangeMsg({ type: 'err', text: 'Le due nuove password non coincidono.' });
+      return;
+    }
+    setSavingPwd(true);
+    try {
+      await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          current_password: curPwdForChange,
+          new_password: newPwd,
+        }),
+      });
+      setCurPwdForChange('');
+      setNewPwd('');
+      setConfirmNewPwd('');
+      setPwdChangeMsg({ type: 'ok', text: 'Password aggiornata con successo.' });
+    } catch (err: any) {
+      setPwdChangeMsg({ type: 'err', text: err.message || 'Errore durante il cambio password.' });
+    } finally {
+      setSavingPwd(false);
+    }
+  };
+
+  const handleSaveSecurityQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSecQMsg(null);
+    const chosenQ = secQChoice === '__custom__' ? secQCustom.trim() : secQChoice.trim();
+    if (chosenQ.length < 3) {
+      setSecQMsg({ type: 'err', text: 'Inserisci una domanda valida (almeno 3 caratteri).' });
+      return;
+    }
+    if (secAnswer.trim().length < 2) {
+      setSecQMsg({ type: 'err', text: 'Inserisci una risposta di almeno 2 caratteri.' });
+      return;
+    }
+    setSavingSecQ(true);
+    try {
+      const updatedUser = await apiFetch<User>('/api/auth/security-question', {
+        method: 'PUT',
+        body: JSON.stringify({
+          current_password: curPwdForSecQ,
+          security_question: chosenQ,
+          security_answer: secAnswer.trim(),
+        }),
+      });
+      setCurPwdForSecQ('');
+      setSecAnswer('');
+      setSecQMsg({
+        type: 'ok',
+        text: 'Domanda di recupero salvata! Ora puoi reimpostare la password in autonomia se la dimentichi.',
+      });
+      onUserUpdated?.(updatedUser);
+      await loadInvitesAndSettings();
+    } catch (err: any) {
+      setSecQMsg({ type: 'err', text: err.message || 'Errore nel salvataggio della domanda di recupero.' });
+    } finally {
+      setSavingSecQ(false);
     }
   };
 
@@ -1466,46 +1621,353 @@ export const GroupView: React.FC<Props> = ({
           </div>
 
           <div className="grid lg:grid-cols-2 gap-5">
+            {/* Sicurezza Account & Recupero Password (per tutti gli utenti) */}
+            <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-4 lg:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-emerald-400" />
+                    Sicurezza Account &amp; Recupero Password
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Cambia la tua password o imposta la domanda segreta per recuperare l&apos;accesso in autonomia.
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                    currentUser.has_security_question
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                  }`}
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  {currentUser.has_security_question
+                    ? 'Recupero autonomo attivo'
+                    : 'Domanda di recupero non impostata'}
+                </span>
+              </div>
+
+              <div className="grid lg:grid-cols-2 gap-4 text-xs">
+                {/* Domanda di recupero */}
+                <form
+                  onSubmit={handleSaveSecurityQuestion}
+                  className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3"
+                >
+                  <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    {currentUser.has_security_question
+                      ? 'Aggiorna Domanda di Recupero'
+                      : 'Imposta Domanda di Recupero'}
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Domanda segreta</label>
+                    <select
+                      value={secQChoice}
+                      onChange={(e) => setSecQChoice(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    >
+                      {SECURITY_QUESTIONS.map((q) => (
+                        <option key={q} value={q}>
+                          {q}
+                        </option>
+                      ))}
+                      <option value="__custom__">Scrivi una domanda personalizzata...</option>
+                    </select>
+                  </div>
+                  {secQChoice === '__custom__' && (
+                    <div>
+                      <label className="block text-slate-400 mb-1">Domanda personalizzata</label>
+                      <input
+                        type="text"
+                        required
+                        minLength={3}
+                        maxLength={200}
+                        value={secQCustom}
+                        onChange={(e) => setSecQCustom(e.target.value)}
+                        placeholder="Es. Qual è stata la mia prima partita allo stadio?"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-slate-400 mb-1">Risposta segreta</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={120}
+                      value={secAnswer}
+                      onChange={(e) => setSecAnswer(e.target.value)}
+                      placeholder="La tua risposta (non distingue maiuscole/minuscole)"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Password attuale (per conferma)</label>
+                    <input
+                      type="password"
+                      required
+                      value={curPwdForSecQ}
+                      onChange={(e) => setCurPwdForSecQ(e.target.value)}
+                      placeholder="Inserisci la tua password attuale"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  {secQMsg && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-xs ${
+                        secQMsg.type === 'ok'
+                          ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                          : 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                      }`}
+                    >
+                      {secQMsg.text}
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingSecQ}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold transition"
+                  >
+                    {savingSecQ ? 'Salvataggio...' : 'Salva Domanda di Recupero'}
+                  </button>
+                </form>
+
+                {/* Cambio Password */}
+                <form
+                  onSubmit={handleChangePassword}
+                  className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3"
+                >
+                  <div className="font-bold text-sky-300 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Cambia la tua Password
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Password attuale</label>
+                    <input
+                      type="password"
+                      required
+                      value={curPwdForChange}
+                      onChange={(e) => setCurPwdForChange(e.target.value)}
+                      placeholder="Password attuale"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Nuova password (min. 6 caratteri)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={newPwd}
+                      onChange={(e) => setNewPwd(e.target.value)}
+                      placeholder="Nuova password"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Conferma nuova password</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={confirmNewPwd}
+                      onChange={(e) => setConfirmNewPwd(e.target.value)}
+                      placeholder="Ripeti nuova password"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  {pwdChangeMsg && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-xs ${
+                        pwdChangeMsg.type === 'ok'
+                          ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                          : 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                      }`}
+                    >
+                      {pwdChangeMsg.text}
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingPwd}
+                    className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold transition"
+                  >
+                    {savingPwd ? 'Aggiornamento...' : 'Aggiorna Password'}
+                  </button>
+                </form>
+              </div>
+            </div>
+
             {/* Membri del Gruppo */}
             <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 space-y-3 lg:col-span-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
                     <Users className="w-4 h-4 text-emerald-400" />
                     Membri Registrati ({members.length})
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Tutti gli utenti iscritti nel gruppo condiviso (nome utente, ruolo e bookmaker preferito).
+                    {currentUser.is_admin
+                      ? 'Gestisci gli utenti iscritti: genera un codice di reset password (valido 24h) o elimina un utente.'
+                      : 'Tutti gli utenti iscritti nel gruppo condiviso (nome utente, ruolo e bookmaker preferito).'}
                   </p>
                 </div>
               </div>
+
+              {memberActionMsg && (
+                <div
+                  className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
+                    memberActionMsg.type === 'ok'
+                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                      : 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                  }`}
+                >
+                  {memberActionMsg.type === 'ok' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  )}
+                  <span>{memberActionMsg.text}</span>
+                </div>
+              )}
+
               <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {members.map((m) => (
-                  <div
-                    key={m.id}
-                    className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="w-8 h-8 rounded-full inline-flex items-center justify-center text-xs font-bold text-white shrink-0"
-                        style={{ backgroundColor: m.avatar_color }}
-                      >
-                        {m.username.slice(0, 1).toUpperCase()}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white truncate flex items-center gap-1.5">
-                          <span>{m.username}</span>
-                          {m.is_admin && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
-                              Admin
-                            </span>
-                          )}
+                {members.map((m) => {
+                  const resetInfo = generatedResetCodes[m.id];
+                  const isConfirmingDelete = confirmDeleteUserId === m.id;
+                  const isSelf = m.id === currentUser.id;
+                  const isBusy = busyMemberId === m.id;
+
+                  return (
+                    <div
+                      key={m.id}
+                      className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-2.5 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="w-8 h-8 rounded-full inline-flex items-center justify-center text-xs font-bold text-white shrink-0"
+                            style={{ backgroundColor: m.avatar_color }}
+                          >
+                            {m.username.slice(0, 1).toUpperCase()}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-semibold text-white truncate flex items-center gap-1.5">
+                              <span className="truncate">{m.username}</span>
+                              {m.is_admin && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0">
+                                  Admin
+                                </span>
+                              )}
+                              {isSelf && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] shrink-0">
+                                  Tu
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                              <span>{m.favorite_bookmaker}</span>
+                              {m.has_security_question && (
+                                <span
+                                  title="Domanda di recupero password configurata"
+                                  className="text-emerald-400 text-[10px]"
+                                >
+                                  • Recupero attivo
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-400">{m.favorite_bookmaker}</div>
+
+                        {currentUser.is_admin && !isConfirmingDelete && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleGenerateResetCode(m)}
+                              title={`Genera codice reset password per ${m.username}`}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-amber-500/20 text-amber-300 hover:text-amber-200 disabled:opacity-50 transition"
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                            </button>
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmDeleteUserId(m.id);
+                                  setMemberActionMsg(null);
+                                }}
+                                title={`Elimina utente ${m.username}`}
+                                className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/25 text-slate-400 hover:text-rose-300 disabled:opacity-50 transition"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
+
+                      {/* Codice di reset appena generato dall'Admin */}
+                      {currentUser.is_admin && resetInfo && (
+                        <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/35 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-amber-300 font-semibold">
+                              Codice reset (24h):
+                            </div>
+                            <div className="font-mono-num font-bold text-white text-xs">
+                              {resetInfo.code}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(resetInfo.code);
+                              setCopiedCode(resetInfo.code);
+                              setTimeout(() => setCopiedCode(null), 2000);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] shrink-0"
+                          >
+                            {copiedCode === resetInfo.code ? (
+                              <Check className="w-3 h-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            {copiedCode === resetInfo.code ? 'Copiato' : 'Copia'}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Conferma eliminazione inline */}
+                      {currentUser.is_admin && isConfirmingDelete && !isSelf && (
+                        <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/40 space-y-2">
+                          <p className="text-[11px] text-rose-200 leading-snug">
+                            Eliminare definitivamente <strong>{m.username}</strong> e tutte le sue giocate?
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleDeleteMember(m)}
+                              className="flex-1 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold text-[11px] transition"
+                            >
+                              {isBusy ? 'Eliminazione...' : 'Conferma Elimina'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteUserId(null)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-[11px] transition"
+                            >
+                              Annulla
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 

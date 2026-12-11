@@ -53,6 +53,8 @@ def ensure_schema_columns() -> None:
         ("the_odds_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("football_data_api_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
         ("api_football_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+        ("security_question", "VARCHAR(200) NOT NULL DEFAULT ''"),
+        ("security_answer_hash", "VARCHAR(255) NOT NULL DEFAULT ''"),
     ]
     news_cols = [
         ("requested_by_username", "VARCHAR(100) NOT NULL DEFAULT ''"),

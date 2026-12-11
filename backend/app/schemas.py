@@ -9,6 +9,8 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     invite_code: str = Field(default="", max_length=64)
     favorite_bookmaker: str = Field(default="Snai", max_length=60)
+    security_question: str = Field(default="", max_length=200)
+    security_answer: str = Field(default="", max_length=120)
 
 
 class LoginRequest(BaseModel):
@@ -22,6 +24,7 @@ class UserOut(BaseModel):
     is_admin: bool
     avatar_color: str
     favorite_bookmaker: str
+    has_security_question: bool = False
     created_at: datetime
 
     class Config:
@@ -32,6 +35,39 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserOut
+
+
+class RecoveryQuestionResponse(BaseModel):
+    found: bool
+    has_security_question: bool
+    question: str | None = None
+
+
+class PasswordResetRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=60)
+    new_password: str = Field(min_length=6, max_length=128)
+    reset_code: str = Field(default="", max_length=64)
+    security_answer: str = Field(default="", max_length=120)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class SecurityQuestionUpdateRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    security_question: str = Field(min_length=3, max_length=200)
+    security_answer: str = Field(min_length=2, max_length=120)
+
+
+class PasswordResetCodeOut(BaseModel):
+    id: int
+    user_id: int
+    username: str
+    code: str
+    expires_at: datetime
+    created_at: datetime
 
 
 class InviteCreateRequest(BaseModel):

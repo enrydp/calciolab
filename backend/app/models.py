@@ -41,11 +41,29 @@ class User(Base):
     the_odds_api_key = Column(String(255), default="", nullable=False)
     football_data_api_key = Column(String(255), default="", nullable=False)
     api_football_key = Column(String(255), default="", nullable=False)
+    security_question = Column(String(200), default="", nullable=False)
+    security_answer_hash = Column(String(255), default="", nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     bets = relationship("Bet", back_populates="user", cascade="all, delete-orphan")
     comments = relationship("BetComment", back_populates="user", cascade="all, delete-orphan")
     reactions = relationship("BetReaction", back_populates="user", cascade="all, delete-orphan")
+
+    @property
+    def has_security_question(self) -> bool:
+        return bool((self.security_question or "").strip() and (self.security_answer_hash or "").strip())
+
+
+class PasswordResetCode(Base):
+    __tablename__ = "password_reset_codes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    code = Column(String(32), unique=True, index=True, nullable=False)
+    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class InviteCode(Base):

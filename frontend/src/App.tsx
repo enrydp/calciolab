@@ -377,6 +377,7 @@ export default function App() {
         {activeTab === 'group' && (
           <GroupView
             currentUser={user}
+            onUserUpdated={setUser}
             onEnablePush={handleEnablePush}
             pushPermission={pushPermission}
             openSettingsCounter={openSettingsCounter}

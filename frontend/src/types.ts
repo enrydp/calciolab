@@ -4,6 +4,22 @@ export interface User {
   is_admin: boolean;
   avatar_color: string;
   favorite_bookmaker: string;
+  has_security_question?: boolean;
+  created_at: string;
+}
+
+export interface RecoveryQuestionResponse {
+  found: boolean;
+  has_security_question: boolean;
+  question: string | null;
+}
+
+export interface PasswordResetCodeInfo {
+  id: number;
+  user_id: number;
+  username: string;
+  code: string;
+  expires_at: string;
   created_at: string;
 }
 

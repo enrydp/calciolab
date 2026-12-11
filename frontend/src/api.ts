@@ -22,7 +22,12 @@ export function setToken(token: string | null) {
 }
 
 function handleUnauthorized(path: string, sentToken: string | null) {
-  if (path.startsWith('/api/auth/login') || path.startsWith('/api/auth/register')) {
+  if (
+    path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/auth/register') ||
+    path.startsWith('/api/auth/password-reset') ||
+    path.startsWith('/api/auth/recovery-question')
+  ) {
     return;
   }
   // Cancella il token solo se corrisponde a quello inviato (evita di cancellare un login più recente)

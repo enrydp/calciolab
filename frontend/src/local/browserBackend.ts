@@ -117,6 +117,8 @@ const BUNDESLIGA_TEAMS: [string, number, number, number, number, number, string]
 
 interface StoredUser extends User {
   password_hash: string;
+  security_question?: string;
+  security_answer_hash?: string;
   gemini_api_key?: string;
   gemini_model?: string;
   openrouter_api_key?: string;
@@ -204,10 +206,21 @@ interface StoredNews {
   expires_at: string;
 }
 
+interface StoredResetCode {
+  id: number;
+  user_id: number;
+  code: string;
+  created_by_id: number | null;
+  expires_at: string;
+  used_at: string | null;
+  created_at: string;
+}
+
 interface BrowserDb {
   nextId: number;
   users: StoredUser[];
   invites: InviteCode[];
+  resetCodes?: StoredResetCode[];
   teamStats: TeamStatRow[];
   matches: StoredMatch[];
   snapshots: StoredSnapshot[];
@@ -2146,6 +2159,7 @@ function stripUser(u: StoredUser): User {
     is_admin: u.is_admin,
     avatar_color: u.avatar_color,
     favorite_bookmaker: u.favorite_bookmaker,
+    has_security_question: Boolean((u.security_question || '').trim() && (u.security_answer_hash || '').trim()),
     created_at: u.created_at,
   };
 }
@@ -2212,6 +2226,18 @@ export async function handleLocalApi<T = any>(
       }
     }
 
+    const secQ = String(body.security_question || '').trim();
+    const secA = String(body.security_answer || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    if (secQ && secA.length < 2) {
+      throw new ApiError(400, 'Se imposti una domanda di recupero, inserisci una risposta di almeno 2 caratteri.');
+    }
+    if (secA && secQ.length < 3) {
+      throw new ApiError(400, 'Inserisci una domanda di recupero valida (almeno 3 caratteri).');
+    }
+
     const newUser: StoredUser = {
       id: db.nextId++,
       username: uname,
@@ -2219,6 +2245,8 @@ export async function handleLocalApi<T = any>(
       is_admin: isFirst,
       avatar_color: AVATAR_COLORS[db.users.length % AVATAR_COLORS.length],
       favorite_bookmaker: String(body.favorite_bookmaker || 'Snai').trim() || 'Snai',
+      security_question: secQ && secA ? secQ : '',
+      security_answer_hash: secQ && secA ? await hashPassword(secA) : '',
       created_at: new Date().toISOString(),
     };
     db.users.push(newUser);
@@ -2239,8 +2267,112 @@ export async function handleLocalApi<T = any>(
     return { access_token: `local_user_${user.id}`, token_type: 'bearer', user: stripUser(user) } as T;
   }
 
+  if (path === '/api/auth/recovery-question' && method === 'GET') {
+    const uname = String(qp.get('username') || '').trim().toLowerCase();
+    const user = db.users.find((u) => u.username.toLowerCase() === uname);
+    if (!user) {
+      return { found: false, has_security_question: false, question: null } as T;
+    }
+    const hasQ = Boolean((user.security_question || '').trim() && (user.security_answer_hash || '').trim());
+    return {
+      found: true,
+      has_security_question: hasQ,
+      question: hasQ ? user.security_question || null : null,
+    } as T;
+  }
+
+  if (path === '/api/auth/password-reset' && method === 'POST') {
+    const body = readBody();
+    const uname = String(body.username || '').trim().toLowerCase();
+    const newPwd = String(body.new_password || '');
+    const resetCode = String(body.reset_code || '').trim().toUpperCase();
+    const secAnswer = String(body.security_answer || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    if (newPwd.length < 6) {
+      throw new ApiError(400, 'La nuova password deve contenere almeno 6 caratteri.');
+    }
+    if (!resetCode && !secAnswer) {
+      throw new ApiError(
+        400,
+        "Inserisci il codice di reset fornito dall'amministratore oppure la risposta alla domanda di recupero."
+      );
+    }
+    const user = db.users.find((u) => u.username.toLowerCase() === uname);
+    if (!user) {
+      throw new ApiError(400, 'Account non trovato o credenziali di recupero non valide.');
+    }
+    if (!db.resetCodes) db.resetCodes = [];
+    if (resetCode) {
+      const row = db.resetCodes.find((r) => r.user_id === user.id && r.code === resetCode && !r.used_at);
+      if (!row) {
+        throw new ApiError(400, 'Codice di reset non valido o già utilizzato.');
+      }
+      if (Date.parse(row.expires_at) < Date.now()) {
+        throw new ApiError(400, "Codice di reset scaduto. Chiedi un nuovo codice all'amministratore.");
+      }
+      const nowIso = new Date().toISOString();
+      for (const r of db.resetCodes) {
+        if (r.user_id === user.id && !r.used_at) r.used_at = nowIso;
+      }
+    } else {
+      if (!user.security_question || !user.security_answer_hash) {
+        throw new ApiError(
+          400,
+          "Questo account non ha una domanda di recupero impostata. Chiedi un codice di reset all'amministratore."
+        );
+      }
+      const ansHash = await hashPassword(secAnswer);
+      if (user.security_answer_hash !== ansHash) {
+        throw new ApiError(400, 'Risposta alla domanda di recupero non corretta.');
+      }
+    }
+    user.password_hash = await hashPassword(newPwd);
+    saveDb(db);
+    return { access_token: `local_user_${user.id}`, token_type: 'bearer', user: stripUser(user) } as T;
+  }
+
   // Tutti gli altri endpoint richiedono autenticazione
   const currentUser = getAuthUser(db, token);
+
+  if (path === '/api/auth/change-password' && method === 'POST') {
+    const body = readBody();
+    const curPwd = String(body.current_password || '');
+    const newPwd = String(body.new_password || '');
+    if (newPwd.length < 6) {
+      throw new ApiError(400, 'La nuova password deve contenere almeno 6 caratteri.');
+    }
+    if (currentUser.password_hash !== (await hashPassword(curPwd))) {
+      throw new ApiError(400, 'La password attuale non è corretta.');
+    }
+    if (curPwd === newPwd) {
+      throw new ApiError(400, 'La nuova password deve essere diversa da quella attuale.');
+    }
+    currentUser.password_hash = await hashPassword(newPwd);
+    saveDb(db);
+    return { ok: true, message: 'Password aggiornata con successo.' } as T;
+  }
+
+  if (path === '/api/auth/security-question' && method === 'PUT') {
+    const body = readBody();
+    const curPwd = String(body.current_password || '');
+    const secQ = String(body.security_question || '').trim();
+    const secA = String(body.security_answer || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    if (currentUser.password_hash !== (await hashPassword(curPwd))) {
+      throw new ApiError(400, 'La password attuale non è corretta.');
+    }
+    if (secQ.length < 3 || secA.length < 2) {
+      throw new ApiError(400, 'Inserisci una domanda (min. 3 caratteri) e una risposta (min. 2 caratteri) valide.');
+    }
+    currentUser.security_question = secQ;
+    currentUser.security_answer_hash = await hashPassword(secA);
+    saveDb(db);
+    return stripUser(currentUser) as T;
+  }
 
   if (path === '/api/auth/me' && method === 'GET') {
     return stripUser(currentUser) as T;
@@ -2248,6 +2380,64 @@ export async function handleLocalApi<T = any>(
 
   if (path === '/api/auth/members' && method === 'GET') {
     return db.users.map(stripUser) as T;
+  }
+
+  const resetCodeMatch = path.match(/^\/api\/auth\/members\/(\d+)\/reset-code$/);
+  if (resetCodeMatch && method === 'POST') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const targetId = Number(resetCodeMatch[1]);
+    const target = db.users.find((u) => u.id === targetId);
+    if (!target) throw new ApiError(404, 'Utente non trovato.');
+    if (!db.resetCodes) db.resetCodes = [];
+    const nowIso = new Date().toISOString();
+    for (const r of db.resetCodes) {
+      if (r.user_id === target.id && !r.used_at) r.used_at = nowIso;
+    }
+    const rand = Math.random().toString(16).slice(2, 8).toUpperCase().padEnd(6, '0');
+    const row: StoredResetCode = {
+      id: db.nextId++,
+      user_id: target.id,
+      code: `RST-${rand}`,
+      created_by_id: currentUser.id,
+      expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+      used_at: null,
+      created_at: nowIso,
+    };
+    db.resetCodes.push(row);
+    saveDb(db);
+    return {
+      id: row.id,
+      user_id: target.id,
+      username: target.username,
+      code: row.code,
+      expires_at: row.expires_at,
+      created_at: row.created_at,
+    } as T;
+  }
+
+  const deleteMemberMatch = path.match(/^\/api\/auth\/members\/(\d+)$/);
+  if (deleteMemberMatch && method === 'DELETE') {
+    if (!currentUser.is_admin) throw new ApiError(403, 'Permessi amministratore richiesti.');
+    const targetId = Number(deleteMemberMatch[1]);
+    const target = db.users.find((u) => u.id === targetId);
+    if (!target) throw new ApiError(404, 'Utente non trovato.');
+    if (target.id === currentUser.id) {
+      throw new ApiError(400, 'Non puoi eliminare il tuo stesso account amministratore.');
+    }
+    if (target.is_admin && db.users.filter((u) => u.is_admin).length <= 1) {
+      throw new ApiError(400, "Impossibile eliminare l'unico amministratore del gruppo.");
+    }
+    const deletedUsername = target.username;
+    const deletedBetIds = new Set(db.bets.filter((b) => b.user_id === targetId).map((b) => b.id));
+    db.bets = db.bets.filter((b) => b.user_id !== targetId);
+    db.comments = db.comments.filter((c) => c.user_id !== targetId && !deletedBetIds.has(c.bet_id));
+    db.reactions = db.reactions.filter((r) => r.user_id !== targetId && !deletedBetIds.has(r.bet_id));
+    if (db.resetCodes) {
+      db.resetCodes = db.resetCodes.filter((r) => r.user_id !== targetId);
+    }
+    db.users = db.users.filter((u) => u.id !== targetId);
+    saveDb(db);
+    return { ok: true, deleted_user_id: targetId, deleted_username: deletedUsername } as T;
   }
 
   if (path === '/api/auth/invites' && method === 'GET') {

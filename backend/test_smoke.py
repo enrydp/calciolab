@@ -1025,6 +1025,134 @@ def run_tests():
                 ai_mod._call_llm_with_fallback = orig_call_llm
                 ai_mod._enrich_news_and_injuries_for_matches = orig_enrich
 
+            # 16. Recupero Password (Domanda segreta + Codice Admin monouso), Cambio Password ed Eliminazione Utenti
+            # 16a. Registra un terzo utente con domanda di recupero opzionale
+            r_inv_rec = client.post("/api/auth/invites", headers=headers, json={"max_uses": 5, "expires_days": 7})
+            assert r_inv_rec.status_code == 200, r_inv_rec.text
+            rec_inv_code = r_inv_rec.json()["code"]
+
+            r_u3 = client.post(
+                "/api/auth/register",
+                json={
+                    "username": "Amico3",
+                    "password": "oldpassword3",
+                    "invite_code": rec_inv_code,
+                    "favorite_bookmaker": "Sisal",
+                    "security_question": "Qual è la tua squadra del cuore?",
+                    "security_answer": "  Inter Milano  ",
+                },
+            )
+            assert r_u3.status_code == 200, r_u3.text
+            u3_data = r_u3.json()
+            u3_id = u3_data["user"]["id"]
+            assert u3_data["user"]["has_security_question"] is True
+            headers_u3 = {"Authorization": f"Bearer {u3_data['access_token']}"}
+
+            # Crea anche una giocata condivisa per Amico3 così verifichiamo la cancellazione pulita a cascata
+            r_u3_bet = client.post(
+                "/api/bets",
+                headers=headers_u3,
+                json={
+                    "league_name": "Serie A",
+                    "match_label": "Inter - Juve",
+                    "market": "1X2",
+                    "selection": "1",
+                    "odds": 2.0,
+                    "stake": 10.0,
+                    "bookmaker": "Sisal",
+                    "is_shared": True,
+                },
+            )
+            assert r_u3_bet.status_code == 200, r_u3_bet.text
+
+            # Lookup domanda di recupero
+            r_rq = client.get("/api/auth/recovery-question?username=amico3")
+            assert r_rq.status_code == 200, r_rq.text
+            assert r_rq.json()["found"] is True
+            assert r_rq.json()["has_security_question"] is True
+            assert r_rq.json()["question"] == "Qual è la tua squadra del cuore?"
+
+            # Risposta errata -> 400
+            r_rst_bad = client.post(
+                "/api/auth/password-reset",
+                json={"username": "Amico3", "new_password": "newpassword3", "security_answer": "juventus"},
+            )
+            assert r_rst_bad.status_code == 400, r_rst_bad.text
+
+            # Risposta corretta (case-insensitive e spazi normalizzati) -> 200 + token valido
+            r_rst_ok = client.post(
+                "/api/auth/password-reset",
+                json={"username": "Amico3", "new_password": "newpassword3", "security_answer": "INTER   milano"},
+            )
+            assert r_rst_ok.status_code == 200, r_rst_ok.text
+            assert r_rst_ok.json()["user"]["username"] == "Amico3"
+
+            # Vecchia password rifiutata, nuova password accettata
+            assert client.post("/api/auth/login", json={"username": "Amico3", "password": "oldpassword3"}).status_code == 401
+            assert client.post("/api/auth/login", json={"username": "Amico3", "password": "newpassword3"}).status_code == 200
+
+            # 16b. Cambio password da loggato + impostazione domanda di recupero per utente già registrato (Amico1)
+            r_sq_u2 = client.put(
+                "/api/auth/security-question",
+                headers=headers_u2,
+                json={
+                    "current_password": "password123",
+                    "security_question": "In quale città sei nato?",
+                    "security_answer": "Roma",
+                },
+            )
+            assert r_sq_u2.status_code == 200, r_sq_u2.text
+            assert r_sq_u2.json()["has_security_question"] is True
+
+            r_chg_u2 = client.post(
+                "/api/auth/change-password",
+                headers=headers_u2,
+                json={"current_password": "password123", "new_password": "password456"},
+            )
+            assert r_chg_u2.status_code == 200, r_chg_u2.text
+
+            # 16c. Codice di reset monouso generato dall'Admin
+            # Non-admin -> 403
+            r_rc_forbid = client.post(f"/api/auth/members/{u3_id}/reset-code", headers=headers_u2)
+            assert r_rc_forbid.status_code == 403, r_rc_forbid.text
+
+            # Admin -> genera codice RST-...
+            r_rc_ok = client.post(f"/api/auth/members/{u3_id}/reset-code", headers=headers)
+            assert r_rc_ok.status_code == 200, r_rc_ok.text
+            reset_code = r_rc_ok.json()["code"]
+            assert reset_code.startswith("RST-")
+
+            # Usa il codice di reset -> successo
+            r_rst_code = client.post(
+                "/api/auth/password-reset",
+                json={"username": "Amico3", "new_password": "resetviacode99", "reset_code": reset_code.lower()},
+            )
+            assert r_rst_code.status_code == 200, r_rst_code.text
+            headers_u3_new = {"Authorization": f"Bearer {r_rst_code.json()['access_token']}"}
+
+            # Riutilizzo dello stesso codice monouso -> 400
+            r_rst_reuse = client.post(
+                "/api/auth/password-reset",
+                json={"username": "Amico3", "new_password": "anotherpwd99", "reset_code": reset_code},
+            )
+            assert r_rst_reuse.status_code == 400, r_rst_reuse.text
+
+            # 16d. Eliminazione utenti da parte dell'Admin
+            admin_id = data["user"]["id"]
+            # Non-admin non può eliminare
+            assert client.delete(f"/api/auth/members/{u3_id}", headers=headers_u2).status_code == 403
+            # Admin non può eliminare sé stesso
+            assert client.delete(f"/api/auth/members/{admin_id}", headers=headers).status_code == 400
+            # Admin elimina Amico3 -> 200
+            r_del_u3 = client.delete(f"/api/auth/members/{u3_id}", headers=headers)
+            assert r_del_u3.status_code == 200, r_del_u3.text
+            assert r_del_u3.json()["deleted_username"] == "Amico3"
+
+            # Il token di Amico3 ora è rifiutato (401) e Amico3 non compare più tra i membri
+            assert client.get("/api/auth/me", headers=headers_u3_new).status_code == 401
+            members_after = client.get("/api/auth/members", headers=headers).json()
+            assert all(m["id"] != u3_id for m in members_after)
+
             # Pulizia finale chiavi fittizie
             client.patch(
                 "/api/group/settings",
