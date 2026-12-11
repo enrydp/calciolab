@@ -77,11 +77,11 @@ export const WelcomeMascotOverlay: React.FC<Props> = ({ username, onClose }) => 
     return () => window.clearInterval(interval);
   }, [fullText]);
 
-  // Chiusura automatica dolce dopo 7.5 secondi dall'ultima frase
+  // Chiusura automatica dolce dopo 12 secondi dall'ultima frase
   useEffect(() => {
     const timer = window.setTimeout(() => {
       triggerClose();
-    }, 7500);
+    }, 12000);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quoteIdx]);
